@@ -9,6 +9,9 @@ endif()
 
 # The recompiled code is generated from the user's own copy of the game.
 set(IGI_EXE "${CMAKE_SOURCE_DIR}/gamedata/pc/IGI.exe" CACHE FILEPATH "Path to the retail IGI.exe")
+if(NOT EXISTS "${IGI_EXE}" AND EXISTS "${CMAKE_SOURCE_DIR}/Project IGI/IGI.exe")
+    set(IGI_EXE "${CMAKE_SOURCE_DIR}/Project IGI/IGI.exe" CACHE FILEPATH "Path to the retail IGI.exe" FORCE)
+endif()
 if(NOT EXISTS "${IGI_EXE}")
     message(FATAL_ERROR "IGI.exe not found at ${IGI_EXE}; pass -DIGI_EXE=/path/to/IGI.exe")
 endif()

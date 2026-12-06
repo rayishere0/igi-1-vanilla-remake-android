@@ -22,6 +22,32 @@ const char *android_storage_path(void)
 {
     if (s_storage_ok)
         return s_storage;
+
+    static const char *candidates[] = {
+        "/sdcard/ProjectIGI",
+        "/sdcard/igi",
+        "/storage/emulated/0/ProjectIGI",
+        "/storage/emulated/0/igi",
+        "/sdcard/Download/ProjectIGI",
+        "/sdcard/Download/igi",
+        "/storage/emulated/0/Download/ProjectIGI",
+        "/storage/emulated/0/Download/igi",
+        NULL
+    };
+
+    for (int i = 0; candidates[i]; i++) {
+        char test_path[1100];
+        snprintf(test_path, sizeof(test_path), "%s/pc/IGI.exe", candidates[i]);
+        FILE *f = fopen(test_path, "rb");
+        if (f) {
+            fclose(f);
+            snprintf(s_storage, sizeof(s_storage), "%s", candidates[i]);
+            s_storage_ok = 1;
+            rt_log("android: found game data at %s", s_storage);
+            return s_storage;
+        }
+    }
+
     const char *ext = SDL_AndroidGetExternalStoragePath();
     if (!ext || !*ext)
         return NULL;

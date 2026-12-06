@@ -1,7 +1,15 @@
 # Retail game data and anything derived from it never goes into the repo.
 /gamedata/
+/Project IGI/
 /build*/
 *.log
 __pycache__/
 .DS_Store
+.idea/
 /deps/
+/lib/
+/android/local.properties
+/android/.gradle/
+/android/.cxx/
+/android/app/build/
+/android/app/.cxx/
