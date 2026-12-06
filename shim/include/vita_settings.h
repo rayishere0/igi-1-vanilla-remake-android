@@ -18,7 +18,8 @@
 #ifndef VITA_SETTINGS_H
 #define VITA_SETTINGS_H
 
-/* Setting ids, in the order the options screen shows them. */
+/* Setting ids, in the order the screens show them (Vita rows first, then the
+ * Cheats rows, which live on the Cheats screen, not the Options screen). */
 typedef enum VitaSetting {
     VS_ASPECT,            /* 0 fill (16:9), 1 keep (4:3) */
     VS_TOUCH_MODE,        /* 0 drag, 1 split */
@@ -28,6 +29,10 @@ typedef enum VitaSetting {
     VS_SENSITIVITY,       /* index into the sensitivity steps */
     VS_OVERLAY,           /* 0 off, 1 on */
     VS_UPDATE_CHECK,      /* 0 off, 1 on */
+    VS_CHEAT_HEALTH,      /* 0 off, 1 on (Cheats screen; runtime/src/igi_cheats.c) */
+    VS_CHEAT_AMMO,        /* 0 off, 1 on */
+    VS_CHEAT_NORELOAD,    /* 0 off, 1 on */
+    VS_CHEAT_WEAPONS,     /* 0 off, 1 on */
     VS_COUNT
 } VitaSetting;
 

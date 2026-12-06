@@ -22,6 +22,7 @@
  * themselves (and igi.cfg) are owned by shim/src/vita_settings.c. */
 #include "vita_menu.h"
 
+#include "android_customize.h"
 #include "recomp.h"
 #include "runtime.h"
 #include "vita_settings.h"
@@ -79,6 +80,16 @@ static const Row rows[] = {
     { VS_SENSITIVITY,      ROW_LIST,   "Vita_GetSensitivity", "Vita_SetSensitivity", "Vita_FillSensitivity", "Vita_Sensitivity" },
     { VS_OVERLAY,          ROW_TOGGLE, "Vita_GetOverlay",     "Vita_SetOverlay",     NULL,                   "Vita_Overlay" },
     { VS_UPDATE_CHECK,     ROW_TOGGLE, "Vita_GetUpdateCheck", "Vita_SetUpdateCheck", NULL,                   "Vita_UpdateCheck" },
+    /* The Cheats rows live on the Cheats screen (screen 979,
+     * tools/vita_menu/build_menu.py), not the Vita screen -- but the
+     * registration is screen-agnostic (a script function is looked up by
+     * name), so they register here with the same generic handlers. Their
+     * state is the VS_CHEAT_* settings (shim/src/vita_settings.c); the
+     * effects themselves are applied by runtime/src/igi_cheats.c. */
+    { VS_CHEAT_HEALTH,     ROW_TOGGLE, "Cheat_GetHealth",     "Cheat_SetHealth",     NULL,                   "Cheat_Health" },
+    { VS_CHEAT_AMMO,       ROW_TOGGLE, "Cheat_GetAmmo",       "Cheat_SetAmmo",       NULL,                   "Cheat_Ammo" },
+    { VS_CHEAT_NORELOAD,   ROW_TOGGLE, "Cheat_GetNoReload",   "Cheat_SetNoReload",   NULL,                   "Cheat_NoReload" },
+    { VS_CHEAT_WEAPONS,    ROW_TOGGLE, "Cheat_GetWeapons",    "Cheat_SetWeapons",    NULL,                   "Cheat_Weapons" },
 };
 #define N_ROWS (int)(sizeof(rows) / sizeof(rows[0]))
 
@@ -93,6 +104,11 @@ static const struct {
 } fixed_titles[] = {
     { "Vita",          { "Vita",          "Vita" } },
     { "Vita Settings", { "Vita Settings", "Ajustes do Vita" } },
+    { "Cheats",        { "Cheats",        "Cheats" } },   /* Cheats entry + screen title */
+    /* Customise Controls (the menu rows' text, served by the hook like the
+     * Vita texts above; tools/vita_menu/build_menu.py adds the rows). */
+    { "Customise Controls", { "Customise Controls", "Personalizar controles" } },
+    { "Reset Controls",     { "Reset Controls",     "Redefinir controles" } },
 };
 #define N_FIXED_TITLES (int)(sizeof(fixed_titles) / sizeof(fixed_titles[0]))
 
@@ -193,10 +209,26 @@ static void do_fill(Ctx *c, int r)
     handler_return(c, ret);
 }
 
+/* The Customise Controls menu actions (no rows: they open the touch-layer
+ * customise mode / restore the defaults, they do not read or write a
+ * setting). Registered alongside the Vita rows below. */
+static uint32_t customise_open_addr, customise_reset_addr;
+
 /* One dispatcher: find the calling thunk (g_current_thunk) in the table. */
 static void dispatch(Ctx *c)
 {
     uint32_t t = g_current_thunk;
+    if (t == customise_open_addr || t == customise_reset_addr) {
+        uint32_t ret = RET_CELL(c);
+        if (t == customise_reset_addr)
+            android_customize_reset();
+        else
+            android_customize_open();
+        rt_log("customise: %s", t == customise_reset_addr ? "reset" : "open");
+        write_number(ret, 1.0);
+        handler_return(c, ret);
+        return;
+    }
     for (int r = 0; r < N_ROWS; r++) {
         if (t == row_thunk[r].get_addr) {
             do_get(c, r);
@@ -294,6 +326,10 @@ void vita_menu_probe(Ctx *c, uint32_t func, uint32_t sp)
                 choice_label_ptr[r][i] = scratch_strdup(vita_setting_choice_label(rows[r].setting, i));
         }
     }
+    /* Customise Controls / Reset Controls: zero-arg native functions called
+     * from the menu rows' Click scripts (tools/vita_menu/build_menu.py). */
+    customise_open_addr = register_func(c, sp, "Customise_Open", 0u);
+    customise_reset_addr = register_func(c, sp, "Customise_Reset", 0u);
     register_titles();
     rt_log("vita_menu: %d option rows registered", N_ROWS);
 }

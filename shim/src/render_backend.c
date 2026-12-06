@@ -27,9 +27,17 @@ extern uint64_t win32_perf_counter(void);   /* microseconds (the game's clock: s
 
 static FrameParams B;
 
+/* The fitted menu rect (GL space, y up, like B.vp): the render target's
+ * aspect fitted inside the game viewport, centred. Used for pre-transformed
+ * (2D) art and for the menu touch transform while a menu is up over
+ * gameplay (B.menu_fit); recomputed whenever the frame params change. */
+static int menu_x, menu_y, menu_w, menu_h;
+static void fit_2d_rect(int vx, int vy, int vw, int vh, int *ox, int *oy, int *ow, int *oh);
+
 void bk_params(const void *p)
 {
     B = *(const FrameParams *)p;
+    fit_2d_rect(B.vp_x, B.vp_y, B.vp_w, B.vp_h, &menu_x, &menu_y, &menu_w, &menu_h);
 }
 
 /* State setup and draw-call time (single thread with timing on). */
@@ -73,19 +81,31 @@ static void fit_2d_rect(int vx, int vy, int vw, int vh, int *ox, int *oy, int *o
 }
 
 /* The menu transform (see render_backend.h): game coords (y down) to
- * drawable pixels (y down), uniform scale, via the same fitted rect. */
+ * drawable pixels (y down), uniform scale, via the same fitted rect.
+ * While a menu is up over gameplay (B.menu_fit) the menu rect is the fitted
+ * near-4:3 rect -- the same rect load_screen_ortho draws the menu's 2D art
+ * in -- so drawing and hit-testing cannot drift apart. Otherwise the menu
+ * rect is the whole game viewport, as before. */
 void render_backend_menu_transform(float *scale_x, float *scale_y, float *offset_x, float *offset_y)
 {
     /* B.vp is already the rect the game is drawn in (update_letterbox
-     * computed it: fill = whole drawable, keep = pillarboxed). Do NOT
-     * re-fit it here — fit_2d_rect would re-impose pillarbox on a
-     * stretched (fill) viewport and the touch hit-test would drift
-     * away from the drawn menu. */
+     * computed it: fill = whole drawable, keep = pillarboxed). Outside the
+     * menu-fit case, do NOT re-fit it here -- fit_2d_rect would re-impose
+     * pillarbox on a stretched (fill) viewport and the touch hit-test
+     * would drift away from the drawn menu. The fitted rect itself is
+     * computed once in bk_params, not here. */
     if (B.rt_w <= 0 || B.rt_h <= 0 || B.vp_w <= 0 || B.vp_h <= 0) {
         *scale_x = 1.0f;
         *scale_y = 1.0f;
         *offset_x = 0.0f;
         *offset_y = 0.0f;
+        return;
+    }
+    if (B.menu_fit && menu_w > 0 && menu_h > 0) {
+        *scale_x = (float)menu_w / (float)B.rt_w;
+        *scale_y = (float)menu_h / (float)B.rt_h;
+        *offset_x = (float)menu_x;
+        *offset_y = (float)(B.fb_h - (menu_y + menu_h));   /* GL rect is y up; the transform is y down */
         return;
     }
     *scale_x = (float)B.vp_w / (float)B.rt_w;
@@ -612,7 +632,16 @@ static void d3d_depth_range(float minz, float maxz)
  * and to the right. */
 static void load_screen_ortho(int texel_snap)
 {
-    c_viewport(B.vp_x, B.vp_y, B.vp_w, B.vp_h);
+    /* While a menu is up over gameplay, pre-transformed (2D) art is drawn
+     * into the fitted menu rect, not the whole viewport: the menu (green
+     * panel, text, cursor) sits centred at near-4:3 while the 3D scene
+     * behind it -- drawn with the full viewport -- still fills the screen.
+     * The ortho stays over the whole render target in both cases, so only
+     * the viewport changes. 3D draws never come through here. */
+    if (B.menu_fit && menu_w > 0 && menu_h > 0)
+        c_viewport(menu_x, menu_y, menu_w, menu_h);
+    else
+        c_viewport(B.vp_x, B.vp_y, B.vp_w, B.vp_h);
     double off = texel_snap && (B.vp_w != B.rt_w || B.vp_h != B.rt_h) ? 0.0 : 0.5;
     float m[16];
     ortho_matrix(-off, B.rt_w - off, B.rt_h - off, -off, 0.0, -1.0, m);
@@ -704,6 +733,9 @@ void bk_quad(const void *p)
     }
     glDisable(GL_BLEND);
     load_screen_ortho(0);
+    /* A blit covers the whole render target (loading screens, video): never
+     * the fitted menu rect, even if one happened to be live. */
+    c_viewport(B.vp_x, B.vp_y, B.vp_w, B.vp_h);
     float m[16];
     ortho_matrix(0, B.rt_w, B.rt_h, 0, -1, 1, m);
     c_load_matrix(GL_PROJECTION, m);
@@ -1495,7 +1527,9 @@ void bk_overlay(const void *p)
  * buffer (the `first` offset only shifts the vertex stream), GL_TRIANGLES maps
  * straight to a native sceGxm draw. On the real Vita the GL_QUADS path closed the
  * game when the buttons were enabled; the native triangle path draws them fine. */
-#define BTN_MAX_VERTS 8192   /* Android circles/icons/text need more than the Vita rects */
+#define BTN_MAX_VERTS 16384  /* Android discs+rings+solid icons need more than the Vita rects:
+                              * a ring button is ~60 (disc) + ~168 (ring) + ~250 (solid icon)
+                              * vertices worst case, x12 buttons; 8192 was too close. */
 static float btn_verts[BTN_MAX_VERTS * 2];
 static int btn_count;
 
@@ -1525,11 +1559,16 @@ static void btn_label(char ch, float cx, float cy, float px)
 }
 
 /* ---- Android on-screen buttons (style 1) ----------------------------------
- * Ray's 1:1 reference: thin white circle outlines with a line-drawn icon, or
- * plain white text, no filled body, no background, no glow. Everything is
+ * Ray's 1:1 reference (image-a6076f75.png): a dark translucent disc, a thin
+ * light circle outline, and a SOLID white filled icon inside. Everything is
  * built from triangles into btn_verts like the Vita path (gl4es/GLES has no
  * reliable line width), so a "line" is a thin quad and a circle is a ring of
- * quads. Coordinates are drawable pixels, y down. */
+ * quads. Coordinates are drawable pixels, y down. "Solid" here means thick
+ * strokes (limbs ~7-8u wide, u = s/100) plus filled heads / tips, which read
+ * as a filled silhouette at button scale; the disc and the ring are drawn by
+ * bk_buttons, not here. The joystick (AND_ICON_STICK) is NOT drawn here at
+ * all: bk_buttons draws it in three colour groups (green ring, red figure,
+ * grey knob), because btn_icon's group is single-colour white. */
 
 static void btn_tri(float ax, float ay, float bx, float by, float cx, float cy)
 {
@@ -1574,6 +1613,36 @@ static void btn_circle_outline(float cx, float cy, float r, float t)
     }
 }
 
+/* A ring arc from angle a0 to a1 (radians, y down: 0 = right, PI/2 = down),
+ * radius r, thickness t, as quads -- for the reload circular arrows, which
+ * are two arcs, not a full ring. */
+static void btn_arc_outline(float cx, float cy, float r, float t, float a0, float a1)
+{
+    if (r <= 0.0f || t <= 0.0f)
+        return;
+    const int N = 16;
+    float ri = r - t;
+    if (ri < 0.0f)
+        ri = 0.0f;
+    for (int i = 0; i < N; i++) {
+        float f0 = (float)i / (float)N, f1 = (float)(i + 1) / (float)N;
+        float ang0 = a0 + (a1 - a0) * f0, ang1 = a0 + (a1 - a0) * f1;
+        float c0 = cosf(ang0), s0 = sinf(ang0), c1 = cosf(ang1), s1 = sinf(ang1);
+        btn_quad4(cx + c0 * r, cy + s0 * r, cx + c1 * r, cy + s1 * r,
+                  cx + c1 * ri, cy + s1 * ri, cx + c0 * ri, cy + s0 * ri);
+    }
+}
+
+/* A filled arrowhead triangle at (ex, ey), pointing along the unit tangent
+ * (tx, ty): tip `len` ahead, base `wid` wide, centred `len * 0.3` behind. */
+static void btn_arrowhead(float ex, float ey, float tx, float ty, float len, float wid)
+{
+    float px = -ty, py = tx;   /* perpendicular */
+    btn_tri(ex + tx * len, ey + ty * len,
+            ex - tx * len * 0.3f + px * wid * 0.5f, ey - ty * len * 0.3f + py * wid * 0.5f,
+            ex - tx * len * 0.3f - px * wid * 0.5f, ey - ty * len * 0.3f - py * wid * 0.5f);
+}
+
 /* A filled circle of radius r (triangle fan). */
 static void btn_circle_fill(float cx, float cy, float r)
 {
@@ -1614,39 +1683,42 @@ static float btn_text_w(const char *s, float px)
 }
 
 /* One Android icon, centred at (cx,cy) in a button of diameter s; px is the
- * font-pixel size (line thickness). kx,ky is the joystick knob offset (only
- * AND_ICON_STICK uses it). All icons are thin white line shapes. */
+ * font-pixel size. kx,ky is the joystick knob offset (only AND_ICON_STICK
+ * uses it, and that icon is drawn by bk_buttons, not here). All icons are
+ * SOLID white filled shapes. u = s/100 is the icon unit. */
 static void btn_icon(uint8_t icon, float cx, float cy, float s, float px, float kx, float ky)
 {
     float r = s * 0.5f, t = px * 0.5f;   /* button radius, line thickness (half a glyph pixel, as in the reference) */
     float u = s / 100.0f;         /* icon unit: 1/100 of the button diameter */
     switch (icon) {
-    case AND_ICON_BULLET:        /* fire: a diagonal rifle bullet (capsule + pointed tip, up-right) */
-        btn_line(cx - 18 * u, cy + 18 * u, cx + 8 * u, cy - 8 * u, 12 * u);
-        btn_tri(cx + 12 * u, cy - 4 * u, cx + 4 * u, cy - 12 * u, cx + 24 * u, cy - 24 * u);
+    case AND_ICON_BULLET:        /* fire: a SOLID diagonal rifle bullet (thick body + pointed tip, up-right) */
+        btn_line(cx - 16 * u, cy + 16 * u, cx + 6 * u, cy - 6 * u, 14 * u);      /* body */
+        btn_circle_fill(cx - 17 * u, cy + 17 * u, 7 * u);                       /* rounded base */
+        btn_tri(cx + 10 * u, cy - 2 * u, cx + 2 * u, cy - 10 * u, cx + 26 * u, cy - 26 * u);  /* tip */
         break;
-    case AND_ICON_CROSSHAIR:     /* aim: centre dot + four ticks */
-        btn_circle_fill(cx, cy, r * 0.10f);
-        btn_line(cx - r * 0.78f, cy, cx - r * 0.34f, cy, t);
-        btn_line(cx + r * 0.34f, cy, cx + r * 0.78f, cy, t);
-        btn_line(cx, cy - r * 0.78f, cx, cy - r * 0.34f, t);
-        btn_line(cx, cy + r * 0.34f, cx, cy + r * 0.78f, t);
+    case AND_ICON_CROSSHAIR:     /* aim: ring + four thick ticks + centre dot, solid white */
+        btn_circle_outline(cx, cy, r * 0.60f, t * 2.0f);
+        btn_circle_fill(cx, cy, r * 0.11f);
+        btn_line(cx - r * 0.80f, cy, cx - r * 0.30f, cy, t * 2.0f);
+        btn_line(cx + r * 0.30f, cy, cx + r * 0.80f, cy, t * 2.0f);
+        btn_line(cx, cy - r * 0.80f, cx, cy - r * 0.30f, t * 2.0f);
+        btn_line(cx, cy + r * 0.30f, cx, cy + r * 0.80f, t * 2.0f);
         break;
-    case AND_ICON_RUN:           /* sprint: an upright running figure, mid-stride */
-        btn_circle_fill(cx + 2 * u, cy - 32 * u, 6 * u);                        /* head */
-        btn_line(cx + 2 * u, cy - 24 * u, cx, cy + 2 * u, t);                  /* torso, upright */
-        btn_line(cx + 2 * u, cy - 18 * u, cx + 20 * u, cy - 2 * u, t);         /* arm front, swinging forward */
-        btn_line(cx + 2 * u, cy - 18 * u, cx - 16 * u, cy - 4 * u, t);         /* arm back, swinging back */
-        btn_line(cx, cy + 2 * u, cx + 22 * u, cy + 26 * u, t);                 /* leg front, stride forward */
-        btn_line(cx, cy + 2 * u, cx - 20 * u, cy + 28 * u, t);                 /* leg back, stride back */
+    case AND_ICON_RUN:           /* sprint: a solid running figure, mid-stride */
+        btn_circle_fill(cx + 2 * u, cy - 30 * u, 6.5f * u);                     /* head */
+        btn_line(cx + 2 * u, cy - 22 * u, cx, cy + 4 * u, 8 * u);               /* torso, upright */
+        btn_line(cx + 2 * u, cy - 16 * u, cx + 20 * u, cy, 7 * u);              /* arm front, swinging forward */
+        btn_line(cx + 2 * u, cy - 16 * u, cx - 16 * u, cy - 2 * u, 7 * u);      /* arm back, swinging back */
+        btn_line(cx, cy + 4 * u, cx + 22 * u, cy + 28 * u, 8 * u);              /* leg front, stride forward */
+        btn_line(cx, cy + 4 * u, cx - 20 * u, cy + 28 * u, 8 * u);              /* leg back, stride back */
         break;
-    case AND_ICON_JUMP:          /* jump: a leaping figure, mid-stride (as in the reference) */
-        btn_circle_fill(cx + 10 * u, cy - 34 * u, 6 * u);                       /* head */
-        btn_line(cx + 8 * u, cy - 26 * u, cx - 2 * u, cy + 2 * u, t);           /* torso, leaning forward */
-        btn_line(cx + 6 * u, cy - 18 * u, cx + 24 * u, cy - 8 * u, t);          /* arm front */
-        btn_line(cx + 6 * u, cy - 18 * u, cx - 14 * u, cy - 2 * u, t);          /* arm back */
-        btn_line(cx - 2 * u, cy + 2 * u, cx + 18 * u, cy + 26 * u, t);          /* leg front, extended */
-        btn_line(cx - 2 * u, cy + 2 * u, cx - 20 * u, cy + 28 * u, t);          /* leg back */
+    case AND_ICON_JUMP:          /* jump: a solid leaping figure, mid-stride */
+        btn_circle_fill(cx + 10 * u, cy - 32 * u, 6.5f * u);                    /* head */
+        btn_line(cx + 8 * u, cy - 24 * u, cx - 2 * u, cy + 4 * u, 8 * u);        /* torso, leaning forward */
+        btn_line(cx + 6 * u, cy - 16 * u, cx + 24 * u, cy - 6 * u, 7 * u);       /* arm front */
+        btn_line(cx + 6 * u, cy - 16 * u, cx - 14 * u, cy, 7 * u);               /* arm back */
+        btn_line(cx - 2 * u, cy + 4 * u, cx + 18 * u, cy + 28 * u, 8 * u);       /* leg front, extended */
+        btn_line(cx - 2 * u, cy + 4 * u, cx - 20 * u, cy + 30 * u, 8 * u);       /* leg back */
         break;
     case AND_ICON_HAMBURGER:     /* menu: three lines */
         btn_line(cx - 20 * u, cy - 16 * u, cx + 20 * u, cy - 16 * u, t);
@@ -1660,35 +1732,74 @@ static void btn_icon(uint8_t icon, float cx, float cy, float s, float px, float 
         btn_line(cx - 15 * u, cy + 9 * u, cx - 22 * u, cy + 22 * u, t);       /* barrel L */
         btn_line(cx + 15 * u, cy + 9 * u, cx + 22 * u, cy + 22 * u, t);       /* barrel R */
         break;
-    case AND_ICON_RELOAD:        /* reload: three slanted bars + a small arrow (as in the reference) */
-        btn_line(cx - 16 * u, cy - 18 * u, cx - 12 * u, cy + 18 * u, t * 1.5f);
-        btn_line(cx - 2 * u, cy - 18 * u, cx + 2 * u, cy + 18 * u, t * 1.5f);
-        btn_line(cx + 12 * u, cy - 18 * u, cx + 16 * u, cy + 18 * u, t * 1.5f);
-        btn_line(cx + 14 * u, cy - 24 * u, cx + 24 * u, cy - 30 * u, t);
-        btn_line(cx + 24 * u, cy - 30 * u, cx + 24 * u, cy - 20 * u, t);
+    case AND_ICON_RELOAD:        /* reload: two solid circular arrows chasing each other.
+                                  * Angles are y-down (0 = right, PI/2 = down): the top arc
+                                  * runs 3.8..5.7 rad through the top, the bottom arc
+                                  * 0.7..2.6 rad through the bottom; each arrowhead points
+                                  * along its arc's direction of travel. */
+        btn_arc_outline(cx, cy, r * 0.62f, t * 2.5f, 3.8f, 5.7f);
+        btn_arrowhead(cx + cosf(5.7f) * r * 0.62f, cy + sinf(5.7f) * r * 0.62f,
+                      -sinf(5.7f), cosf(5.7f), 11 * u, 10 * u);
+        btn_arc_outline(cx, cy, r * 0.62f, t * 2.5f, 0.7f, 2.6f);
+        btn_arrowhead(cx + cosf(2.6f) * r * 0.62f, cy + sinf(2.6f) * r * 0.62f,
+                      -sinf(2.6f), cosf(2.6f), 11 * u, 10 * u);
         break;
-    case AND_ICON_USE:           /* use: a door with an arrow leaving to the right (as in the reference) */
-        btn_line(cx - 16 * u, cy - 22 * u, cx - 16 * u, cy + 22 * u, t);        /* door, left edge */
-        btn_line(cx - 16 * u, cy - 22 * u, cx + 4 * u, cy - 22 * u, t);         /* door, top */
-        btn_line(cx - 16 * u, cy + 22 * u, cx + 4 * u, cy + 22 * u, t);         /* door, bottom */
-        btn_line(cx - 4 * u, cy, cx + 20 * u, cy, t);                           /* arrow shaft */
-        btn_line(cx + 20 * u, cy, cx + 10 * u, cy - 8 * u, t);                  /* arrowhead */
-        btn_line(cx + 20 * u, cy, cx + 10 * u, cy + 8 * u, t);
+    case AND_ICON_USE:           /* use: a solid white hand (palm + four fingers + thumb) */
+        btn_line(cx - 13 * u, cy - 4 * u, cx - 13 * u, cy - 20 * u, 6 * u);     /* fingers */
+        btn_line(cx - 5 * u, cy - 6 * u, cx - 5 * u, cy - 24 * u, 6 * u);
+        btn_line(cx + 3 * u, cy - 6 * u, cx + 3 * u, cy - 24 * u, 6 * u);
+        btn_line(cx + 11 * u, cy - 4 * u, cx + 11 * u, cy - 18 * u, 6 * u);
+        btn_quad4(cx - 16 * u, cy - 2 * u, cx + 16 * u, cy - 2 * u,
+                  cx + 14 * u, cy + 22 * u, cx - 14 * u, cy + 22 * u);          /* palm */
+        btn_line(cx + 14 * u, cy + 6 * u, cx + 26 * u, cy - 8 * u, 7 * u);      /* thumb */
         break;
-    case AND_ICON_WEAPON:        /* next weapon: two opposing arrows */
-        btn_line(cx - 20 * u, cy - 10 * u, cx + 14 * u, cy - 10 * u, t);
-        btn_line(cx + 20 * u, cy - 10 * u, cx + 8 * u, cy - 18 * u, t);
-        btn_line(cx + 20 * u, cy - 10 * u, cx + 8 * u, cy - 2 * u, t);
-        btn_line(cx + 20 * u, cy + 10 * u, cx - 14 * u, cy + 10 * u, t);
-        btn_line(cx - 20 * u, cy + 10 * u, cx - 8 * u, cy + 2 * u, t);
-        btn_line(cx - 20 * u, cy + 10 * u, cx - 8 * u, cy + 18 * u, t);
+    case AND_ICON_WEAPON:        /* next weapon: two solid opposing arrows */
+        btn_line(cx - 20 * u, cy - 10 * u, cx + 14 * u, cy - 10 * u, t * 2.5f);
+        btn_line(cx + 20 * u, cy - 10 * u, cx + 8 * u, cy - 18 * u, t * 2.5f);
+        btn_line(cx + 20 * u, cy - 10 * u, cx + 8 * u, cy - 2 * u, t * 2.5f);
+        btn_line(cx + 20 * u, cy + 10 * u, cx - 14 * u, cy + 10 * u, t * 2.5f);
+        btn_line(cx - 20 * u, cy + 10 * u, cx - 8 * u, cy + 2 * u, t * 2.5f);
+        btn_line(cx - 20 * u, cy + 10 * u, cx - 8 * u, cy + 18 * u, t * 2.5f);
         break;
-    case AND_ICON_STICK:         /* joystick: a solid white dot (the knob); no ring in the reference */
-        btn_circle_fill(cx + kx, cy + ky, r * 0.95f);
+    case AND_ICON_DOOR:          /* menu/exit: a solid door slab + frame + arrow leaving right */
+        btn_quad4(cx - 20 * u, cy - 24 * u, cx - 4 * u, cy - 24 * u,
+                  cx - 4 * u, cy + 24 * u, cx - 20 * u, cy + 24 * u);           /* door slab */
+        btn_line(cx - 20 * u, cy - 24 * u, cx + 8 * u, cy - 24 * u, t * 2.0f);  /* frame, top */
+        btn_line(cx - 20 * u, cy + 24 * u, cx + 8 * u, cy + 24 * u, t * 2.0f);  /* frame, bottom */
+        btn_line(cx - 2 * u, cy, cx + 18 * u, cy, 7 * u);                       /* arrow shaft */
+        btn_tri(cx + 26 * u, cy, cx + 14 * u, cy - 8 * u, cx + 14 * u, cy + 8 * u);  /* arrowhead */
+        break;
+    case AND_ICON_CROUCH:        /* crouch: a solid crouching person, facing right */
+        btn_circle_fill(cx - 8 * u, cy - 28 * u, 7 * u);                        /* head */
+        btn_line(cx - 6 * u, cy - 20 * u, cx + 4 * u, cy + 2 * u, 8 * u);        /* torso, leaning forward */
+        btn_line(cx - 4 * u, cy - 14 * u, cx + 16 * u, cy + 6 * u, 7 * u);       /* arm, reaching to the knee */
+        btn_line(cx + 4 * u, cy + 2 * u, cx + 24 * u, cy + 12 * u, 8 * u);       /* front thigh */
+        btn_line(cx + 24 * u, cy + 12 * u, cx + 20 * u, cy + 30 * u, 7 * u);     /* front shin */
+        btn_line(cx + 4 * u, cy + 2 * u, cx - 14 * u, cy + 14 * u, 8 * u);       /* back thigh */
+        btn_line(cx - 14 * u, cy + 14 * u, cx - 20 * u, cy + 30 * u, 7 * u);     /* back shin */
+        break;
+    case AND_ICON_STICK:         /* joystick: drawn by bk_buttons in its own green/red/grey
+                                  * groups (btn_icon's group is single-colour white, and the
+                                  * stick needs three colours). Nothing here. */
+        (void)kx; (void)ky; (void)r;
         break;
     default:
         break;
     }
+}
+
+/* The joystick's red standing figure, centred at (cx,cy) in a button of
+ * diameter s (u = s/100). Drawn by bk_buttons into the red colour group.
+ * Static upright pose: the knob (grey, drawn last, on top) is what moves. */
+static void btn_stick_figure(float cx, float cy, float s)
+{
+    float u = s / 100.0f;
+    btn_circle_fill(cx, cy - 26 * u, 6 * u);                        /* head */
+    btn_line(cx, cy - 18 * u, cx, cy + 8 * u, 7 * u);               /* torso */
+    btn_line(cx, cy - 12 * u, cx - 13 * u, cy + 8 * u, 6 * u);      /* arm L */
+    btn_line(cx, cy - 12 * u, cx + 13 * u, cy + 8 * u, 6 * u);      /* arm R */
+    btn_line(cx, cy + 8 * u, cx - 11 * u, cy + 30 * u, 7 * u);      /* leg L */
+    btn_line(cx, cy + 8 * u, cx + 11 * u, cy + 30 * u, 7 * u);      /* leg R */
 }
 
 void bk_buttons(const void *p)
@@ -1725,8 +1836,12 @@ void bk_buttons(const void *p)
     /* All vertices are built once into btn_verts in contiguous groups; each
      * group is then drawn from the start of its own vertex pointer (first = 0).
      * Groups 1-3 are the Vita look (style 0, unchanged); groups 4-5 are the
-     * Android look (style 1): thin white circle outlines + line icons, and
-     * plain white text -- no filled body, no background, no glow. */
+     * Android look (style 1): 4d = the dark translucent disc behind each ring
+     * button, 4 = the thin light ring + solid white icon, 5 = plain white
+     * text; the joystick is groups 6/7/8 (green ring / red figure / grey
+     * knob, single pass -- the stick is never "pressed"). Discs are drawn
+     * before their rings/icons, the knob last so it sits on top of the
+     * figure. A group is one glColor, so every colour gets its own group. */
     btn_count = 0;
     /* Group 1: filled bodies (Vita only; Android buttons have no fill). */
     int g1_first = btn_count;
@@ -1761,8 +1876,24 @@ void bk_buttons(const void *p)
             btn_label(b->label, b->x + b->w * 0.5f, b->y + b->h * 0.5f, px);
     }
     int g3_n = btn_count - g3_first;
-    /* Groups 4a/4b: Android circle outlines + icons (+ the pill outline), idle
-     * then pressed. Text is group 5. */
+    /* Groups 4d-a/4d-b: the dark translucent disc behind each ring button,
+     * idle then pressed. Text buttons and the joystick have no disc. */
+    int g4d_first[2], g4d_n[2];
+    for (int pass = 0; pass < 2; pass++) {
+        g4d_first[pass] = btn_count;
+        for (int i = 0; i < c->n; i++) {
+            const OnscreenButton *b = &c->b[i];
+            if (!b->style || (int)b->pressed != pass)
+                continue;
+            if (!b->ring || b->icon == AND_ICON_NONE || b->icon == AND_ICON_STICK)
+                continue;
+            btn_circle_fill(b->x + b->w * 0.5f, b->y + b->h * 0.5f, b->w * 0.5f);
+        }
+        g4d_n[pass] = btn_count - g4d_first[pass];
+    }
+    /* Groups 4a/4b: Android circle outlines + solid white icons (+ the pill
+     * outline), idle then pressed. Text is group 5. The joystick is skipped
+     * here -- it is groups 6/7/8 below, in its own colours. */
     int g4_first[2], g4_n[2];
     for (int pass = 0; pass < 2; pass++) {
         g4_first[pass] = btn_count;
@@ -1772,8 +1903,10 @@ void bk_buttons(const void *p)
                 continue;
             float cx = b->x + b->w * 0.5f, cy = b->y + b->h * 0.5f;
             if (b->icon != AND_ICON_NONE) {
-                /* The ring is only on the round buttons (fire, aim, use, jump,
-                 * sprint, reload, weapon). The hamburger, the stance figure
+                if (b->icon == AND_ICON_STICK)
+                    continue;
+                /* The ring is on every round button (fire, aim, use, jump,
+                 * sprint, reload, weapon, crouch, door/menu). Text buttons
                  * and the joystick are bare in the reference -- no ring. */
                 if (b->ring)
                     btn_circle_outline(cx, cy, b->w * 0.5f, abw);
@@ -1800,6 +1933,35 @@ void bk_buttons(const void *p)
         btn_text(b->text, tx, ty, px);
     }
     int g5_n = btn_count - g5_first;
+    /* Groups 6/7/8: the joystick, single pass (never pressed): green ring,
+     * red standing figure, grey knob at (cx + kx, cy + ky). The knob is
+     * clamped to 70% of the ring radius by the touch layer
+     * (AT_KNOB_CLAMP in android_touch.c), so it stays inside the ring. */
+    int g6_first = btn_count;
+    for (int i = 0; i < c->n; i++) {
+        const OnscreenButton *b = &c->b[i];
+        if (!b->style || b->icon != AND_ICON_STICK)
+            continue;
+        btn_circle_outline(b->x + b->w * 0.5f, b->y + b->h * 0.5f, b->w * 0.5f, abw * 2.0f);
+    }
+    int g6_n = btn_count - g6_first;
+    int g7_first = btn_count;
+    for (int i = 0; i < c->n; i++) {
+        const OnscreenButton *b = &c->b[i];
+        if (!b->style || b->icon != AND_ICON_STICK)
+            continue;
+        btn_stick_figure(b->x + b->w * 0.5f, b->y + b->h * 0.5f, b->w);
+    }
+    int g7_n = btn_count - g7_first;
+    int g8_first = btn_count;
+    for (int i = 0; i < c->n; i++) {
+        const OnscreenButton *b = &c->b[i];
+        if (!b->style || b->icon != AND_ICON_STICK)
+            continue;
+        btn_circle_fill(b->x + b->w * 0.5f + b->kx, b->y + b->h * 0.5f + b->ky,
+                        b->w * 0.5f * 0.38f);
+    }
+    int g8_n = btn_count - g8_first;
 
     glEnableClientState(GL_VERTEX_ARRAY);
     if (g1_n) {
@@ -1826,16 +1988,28 @@ void bk_buttons(const void *p)
         glColor4f(1.0f, 1.0f, 1.0f, 0.95f);
         glDrawArrays(GL_TRIANGLES, 0, g3_n);
     }
+    if (g4d_n[0]) {
+        glVertexPointer(2, GL_FLOAT, 0, &btn_verts[g4d_first[0] * 2]);
+        ptr_cache_reset();
+        glColor4f(0.05f, 0.05f, 0.06f, 0.38f);   /* Android disc idle: dark translucent */
+        glDrawArrays(GL_TRIANGLES, 0, g4d_n[0]);
+    }
+    if (g4d_n[1]) {
+        glVertexPointer(2, GL_FLOAT, 0, &btn_verts[g4d_first[1] * 2]);
+        ptr_cache_reset();
+        glColor4f(0.05f, 0.05f, 0.06f, 0.55f);   /* Android disc pressed: darker */
+        glDrawArrays(GL_TRIANGLES, 0, g4d_n[1]);
+    }
     if (g4_n[0]) {
         glVertexPointer(2, GL_FLOAT, 0, &btn_verts[g4_first[0] * 2]);
         ptr_cache_reset();
-        glColor4f(1.0f, 1.0f, 1.0f, 0.55f);       /* Android idle: subtle white */
+        glColor4f(1.0f, 1.0f, 1.0f, 0.85f);       /* Android idle: solid white icons */
         glDrawArrays(GL_TRIANGLES, 0, g4_n[0]);
     }
     if (g4_n[1]) {
         glVertexPointer(2, GL_FLOAT, 0, &btn_verts[g4_first[1] * 2]);
         ptr_cache_reset();
-        glColor4f(1.0f, 1.0f, 1.0f, 0.90f);       /* Android pressed: brighter white */
+        glColor4f(1.0f, 1.0f, 1.0f, 1.0f);        /* Android pressed: full white */
         glDrawArrays(GL_TRIANGLES, 0, g4_n[1]);
     }
     if (g5_n) {
@@ -1843,6 +2017,24 @@ void bk_buttons(const void *p)
         ptr_cache_reset();
         glColor4f(1.0f, 1.0f, 1.0f, 0.85f);       /* Android text: plain white */
         glDrawArrays(GL_TRIANGLES, 0, g5_n);
+    }
+    if (g6_n) {
+        glVertexPointer(2, GL_FLOAT, 0, &btn_verts[g6_first * 2]);
+        ptr_cache_reset();
+        glColor4f(0.15f, 0.85f, 0.25f, 0.95f);   /* joystick ring: green */
+        glDrawArrays(GL_TRIANGLES, 0, g6_n);
+    }
+    if (g7_n) {
+        glVertexPointer(2, GL_FLOAT, 0, &btn_verts[g7_first * 2]);
+        ptr_cache_reset();
+        glColor4f(0.95f, 0.15f, 0.15f, 0.95f);   /* joystick figure: red */
+        glDrawArrays(GL_TRIANGLES, 0, g7_n);
+    }
+    if (g8_n) {
+        glVertexPointer(2, GL_FLOAT, 0, &btn_verts[g8_first * 2]);
+        ptr_cache_reset();
+        glColor4f(0.78f, 0.78f, 0.78f, 0.95f);   /* joystick knob: grey */
+        glDrawArrays(GL_TRIANGLES, 0, g8_n);
     }
     glDisable(GL_BLEND);   /* leave blend off, as every 2D path here expects on entry */
     glColor4f(1, 1, 1, 1);

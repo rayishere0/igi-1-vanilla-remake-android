@@ -1,6 +1,7 @@
 /* Game-specific behaviour fixes applied through entry hooks (rt_probe) that the
  * recompiler inserts into the functions listed in tools/recomp/gen.py GAME_HOOKS. */
 #include "igi_fixes.h"
+#include "igi_cheats.h"
 #include "igi_controls.h"
 #include "bench.h"
 #include "runtime.h"
@@ -27,7 +28,8 @@
  * text visible. igi_skip_cutscene_2d() is the single authority; the draw backend
  * (shim/src/d3d7.c) calls it for every pre-transformed 2D draw. */
 
-#define WINDOW_STATE_CUTSCENE 16u
+/* WINDOW_STATE_CUTSCENE (16u) lives in runtime/include/igi_fixes.h now --
+ * the platform layer needs it too (Skip button). */
 #define WINDOW_STATE_GAMEPLAY 9u     /* the gameplay HUD window */
 #define WINDOW_NODE_OFFSET 0x266Cu   /* 2D queue node embedded in the window */
 #define NODE_STATE_OFFSET 0xCu       /* argument passed to the per-node setup */
@@ -80,6 +82,44 @@ static uint32_t flushing_state;      /* node state of the 2D queue entry being d
 static uint32_t computer_frames = 3; /* frames presented since the map computer last updated */
 #define COMPUTER_SEEN_FRAMES 2u
 
+uint32_t win32_tick_count(void);   /* shim/src/kernel32.c (also declared below, by save_config) */
+
+/* ---- remembered menu window (pause-menu cursor fix) -----------------------
+ * The probe below overwrites ui_window/ui_state on EVERY window render, so
+ * while the pause menu is up over gameplay the gameplay HUD window (state 9)
+ * can render after it and steal "last rendered" -- and after >2 presented
+ * frames without any window render ui_state falls back to IGI_UI_NONE. Both
+ * make igi_menu_cursor() fail intermittently, which flips the front touch
+ * between menu and gameplay mode (each flip resets the touch layer and
+ * releases the mouse button) and makes raw_menu_place fall back to the stale
+ * g_mouse anchor -- the pause-menu cursor jitter. The main menu has no HUD
+ * window rendering behind it, so it never sees this; the pause menu does.
+ * (pad_input.c menu_seek already works around the same phenomenon for the
+ * D-pad: "a dialog over gameplay whose gameplay window drew last".)
+ *
+ * So the menu window is remembered separately from the last-rendered window:
+ * any render in a menu state (anything but gameplay 9 / cutscene 16)
+ * refreshes it, and it stays live for MENU_GRACE_MS after that render. The
+ * HUD rendering after the menu no longer erases it, and a few missed frames
+ * no longer drop the cursor. A menu window renders at least once per game
+ * tick (30 Hz in gameplay, 60 Hz in menus), so 300 ms is many ticks of slack
+ * and still expires promptly once the menu is really gone (Resume/quit),
+ * after which input is gameplay again. The cutscene window clears it
+ * positively (a cutscene is never a menu). */
+#define MENU_GRACE_MS 300u
+static uint32_t menu_window;      /* last window rendered in a menu state */
+static uint32_t menu_state;       /* its state */
+static uint32_t menu_last_ms;     /* win32_tick_count() at that render */
+static uint32_t gameplay_last_ms; /* win32_tick_count() at the last state-9 (gameplay HUD) render */
+
+/* 1 while a menu window was rendered recently (see above). */
+static int menu_live(void)
+{
+    if (!menu_window)
+        return 0;
+    return win32_tick_count() - menu_last_ms <= MENU_GRACE_MS;   /* unsigned: wrap-safe */
+}
+
 int igi_skip_cutscene_2d(void)
 {
     if (!cutscene_window || !flushing_state)
@@ -101,7 +141,29 @@ void igi_end_frame(void)
 
 uint32_t igi_ui_state(void)
 {
+    /* The effective UI state: a menu window rendered recently wins over
+     * whatever rendered last (see the remembered-menu note above). So while
+     * the pause menu is up, the state reads as the menu's even on frames
+     * where the gameplay HUD window rendered after it -- pad_in_gameplay()
+     * stays false, the front touch stays in menu mode, and the on-screen
+     * buttons stay hidden. Once the menu is really gone the raw
+     * last-rendered state shows through again. */
+    if (menu_live())
+        return menu_state;
     return ui_state;
+}
+
+/* 1 while a menu window is up OVER gameplay (the pause menu, its options and
+ * its dialogs): a menu window rendered recently AND the gameplay HUD window
+ * rendered recently too. The main menu has no HUD window rendering behind
+ * it, so this is false there. The renderer uses it to draw menus that sit
+ * over a 3D scene in the fitted (near-4:3) menu rect while the scene itself
+ * still fills the screen. */
+int igi_menu_over_gameplay(void)
+{
+    if (!menu_live())
+        return 0;
+    return win32_tick_count() - gameplay_last_ms <= MENU_GRACE_MS;   /* unsigned: wrap-safe */
 }
 
 int igi_computer_active(void)
@@ -110,18 +172,23 @@ int igi_computer_active(void)
 }
 
 /* The current menu window's own mouse cursor (window+0x27CC+0xC/+0x10), in
- * game-screen coordinates, when a menu screen is up (the last window rendered is
- * a live menu window, not gameplay, a cutscene or none). 1 on success. Used by
- * the front touch to move the cursor to the touched point by a relative delta
- * (shim/src/platform_vita.c), so a tap lands exactly where the finger is with no
- * drift, whatever the resolution or aspect. */
+ * game-screen coordinates, when a menu screen is up (a menu window rendered
+ * recently -- the remembered menu window, not necessarily the one rendered
+ * last: while the pause menu is up the gameplay HUD window may render after
+ * it). 1 on success. Used by the front touch to move the cursor to the
+ * touched point by a relative delta (shim/src/platform_vita.c), so a tap
+ * lands exactly where the finger is with no drift, whatever the resolution
+ * or aspect. */
 int igi_menu_cursor(int32_t *x, int32_t *y)
 {
-    if (!ui_window || ui_state == IGI_UI_NONE || ui_state == WINDOW_STATE_GAMEPLAY ||
-        ui_state == WINDOW_STATE_CUTSCENE)
+    /* The cursor of the REMEMBERED menu window, not the last-rendered one:
+     * while the pause menu is up the gameplay HUD window may render after
+     * it, and the cursor still belongs to the menu window (it is the one
+     * the game's hit-test uses). */
+    if (!menu_live())
         return 0;
-    *x = (int32_t)RD32(ui_window + WINDOW_MOUSE + WINDOW_MOUSE_X);
-    *y = (int32_t)RD32(ui_window + WINDOW_MOUSE + WINDOW_MOUSE_Y);
+    *x = (int32_t)RD32(menu_window + WINDOW_MOUSE + WINDOW_MOUSE_X);
+    *y = (int32_t)RD32(menu_window + WINDOW_MOUSE + WINDOW_MOUSE_Y);
     return 1;
 }
 
@@ -140,11 +207,11 @@ void igi_menu_activate_widget(uint32_t widget)
     if (!widget || !igi_menu_cursor(&cx, &cy))
         return;
     /* Confirm the object is still a focusable widget of the live window. */
-    uint32_t count = RD32(ui_window + WINDOW_WIDGET_COUNT);
+    uint32_t count = RD32(menu_window + WINDOW_WIDGET_COUNT);
     if (count > WIDGET_MAX)
         return;
     for (uint32_t i = 0; i < count; i++)
-        if (RD32(ui_window + WINDOW_WIDGETS + i * 4u) == widget) {
+        if (RD32(menu_window + WINDOW_WIDGETS + i * 4u) == widget) {
             WR32(widget + WIDGET_COMMAND, WIDGET_CMD_ACTIVATE);
             return;
         }
@@ -159,17 +226,19 @@ void igi_menu_activate_widget(uint32_t widget)
  * instead of the one the focus happened to sit on (the first option). */
 void igi_menu_focus_widget(int index)
 {
-    if (!ui_window || index < 0)
+    /* The remembered menu window, not the last-rendered one (which may be
+     * the gameplay HUD window while the pause menu is up). */
+    if (!menu_live() || index < 0)
         return;
-    uint32_t count = RD32(ui_window + WINDOW_WIDGET_COUNT);
+    uint32_t count = RD32(menu_window + WINDOW_WIDGET_COUNT);
     if (count == 0u || count > WIDGET_MAX || (uint32_t)index >= count)
         return;
-    uint32_t old = RD32(ui_window + WINDOW_FOCUSED_WIDGET);
+    uint32_t old = RD32(menu_window + WINDOW_FOCUSED_WIDGET);
     if (old)
         WR8(old + WIDGET_FOCUSED, 0);
-    uint32_t widget = RD32(ui_window + WINDOW_WIDGETS + (uint32_t)index * 4u);
-    WR32(ui_window + WINDOW_FOCUS_INDEX, (uint32_t)index);
-    WR32(ui_window + WINDOW_FOCUSED_WIDGET, widget);
+    uint32_t widget = RD32(menu_window + WINDOW_WIDGETS + (uint32_t)index * 4u);
+    WR32(menu_window + WINDOW_FOCUS_INDEX, (uint32_t)index);
+    WR32(menu_window + WINDOW_FOCUSED_WIDGET, widget);
     if (widget)
         WR8(widget + WIDGET_FOCUSED, 1);
 }
@@ -186,13 +255,13 @@ int igi_menu_widgets(IgiMenuWidget *out, int max, int *focus)
     int32_t cx, cy;
     if (!igi_menu_cursor(&cx, &cy))
         return 0;
-    uint32_t count = RD32(ui_window + WINDOW_WIDGET_COUNT);
+    uint32_t count = RD32(menu_window + WINDOW_WIDGET_COUNT);
     if (count == 0u || count > WIDGET_MAX)
         return 0;
-    int focus_idx = (int)RD32(ui_window + WINDOW_FOCUS_INDEX);
+    int focus_idx = (int)RD32(menu_window + WINDOW_FOCUS_INDEX);
     int n = 0;
     for (uint32_t i = 0; i < count && n < max; i++) {
-        uint32_t w = RD32(ui_window + WINDOW_WIDGETS + i * 4u);
+        uint32_t w = RD32(menu_window + WINDOW_WIDGETS + i * 4u);
         if (!w)
             continue;
         int32_t ww = (int32_t)RD32(w + WIDGET_W), wh = (int32_t)RD32(w + WIDGET_H);
@@ -418,6 +487,21 @@ void rt_probe(Ctx *c, uint32_t func)
         ui_window = obj;
         ui_state = state;
         ui_frames = 0;
+        if (state == WINDOW_STATE_CUTSCENE) {
+            /* A cutscene is never a menu: drop the remembered menu window
+             * positively (its first render), so the cutscene is never
+             * mistaken for a menu even within the grace period. */
+            menu_window = 0;
+        } else if (state == WINDOW_STATE_GAMEPLAY) {
+            gameplay_last_ms = win32_tick_count();
+        } else {
+            /* A menu-state render refreshes the remembered menu window (see
+             * the note by menu_window): the HUD window rendering after it
+             * must not erase it. */
+            menu_window = obj;
+            menu_state = state;
+            menu_last_ms = win32_tick_count();
+        }
         break;
     }
     case 0x00402820u: {
@@ -462,7 +546,16 @@ void rt_probe(Ctx *c, uint32_t func)
         return;   /* frequent: kept out of the probe log */
     case 0x00402FF0u:
         vita_menu_probe(c, func, sp);
-        break;   /* once at start-up: register the Vita options script functions */
+        break;   /* once at start-up: register the Vita options script functions
+                  * (the Cheat_* functions register in the same call, from the
+                  * same rows table in runtime/src/vita_menu.c) */
+    case 0x00454EE0u:
+        /* HumanPlayer/HumanSoldier* update: the cheats applier
+         * (runtime/src/igi_cheats.c). Added to GAME_HOOKS in
+         * tools/recomp/gen.py; the probe itself checks the node is the
+         * player. Fires every step; idle when all cheats are off. */
+        igi_cheats_probe(c, func, sp);
+        break;
     default:
         break;
     }

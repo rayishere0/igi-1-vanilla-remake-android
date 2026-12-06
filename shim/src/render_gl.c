@@ -296,8 +296,16 @@ static int params_sent_valid;
 
 static void send_params(void)
 {
+    /* menu_fit: a menu up over gameplay (pause menu, its options, its
+     * dialogs) -- the backend draws that menu's 2D art in the fitted
+     * near-4:3 rect while the 3D scene behind it still fills the screen.
+     * False on the main menu (no HUD window renders behind it) and in
+     * gameplay, so the main-menu background stays stretched full-width
+     * with no black bars and the HUD is untouched. Read fresh on every
+     * send: the probe state behind igi_menu_over_gameplay() is stable
+     * across a frame, so every draw of the frame agrees. */
     FrameParams f = { rt_w, rt_h, fb_w, fb_h, vp_x, vp_y, vp_w, vp_h, diag_mode, cull_override, z_remap,
-                      fine_timing > 0 && !rq_on };
+                      fine_timing > 0 && !rq_on, igi_menu_over_gameplay() };
     const int *a = (const int *)(const void *)&f, *b = (const int *)(const void *)&params_sent;
     int diff = !params_sent_valid;
     for (size_t i = 0; i < sizeof(f) / sizeof(int); i++)
