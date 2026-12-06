@@ -78,7 +78,7 @@
 #define AT_STICK_ENGAGE 0.40f
 #define AT_STICK_RELEASE 0.22f
 /* Menu tap: finger margin around a widget rect, game pixels. */
-#define AT_WIDGET_MARGIN 8
+#define AT_WIDGET_MARGIN 14
 /* Deferred click: polls the click is held / polls before giving up. */
 #define AT_TAP_CLICK_HOLD 8
 #define AT_SEEK_GIVE_UP 60
@@ -264,6 +264,7 @@ static int menu_click_pending;      /* a steered click is travelling */
 static int menu_click_x, menu_click_y;  /* game coords */
 static int menu_click_wait;
 static int menu_click_computer;     /* 1 = computer counts, 0 = game pixels */
+static int menu_move_only;          /* pending seek is a cursor move, no click */
 static int menu_seek_posted;
 static int32_t menu_seek_from_x, menu_seek_from_y;
 static float menu_acc_x, menu_acc_y;    /* computer drag remainder */
@@ -326,12 +327,14 @@ static int menu_seek_step(const AtFrame *in, AtOut *out, int32_t gx, int32_t gy,
         if (dy == 0)
             dy = ey < 0 ? -1 : 1;
     } else {
-        dx = ex / 2;
-        dy = ey / 2;
-        if (dx == 0)
-            dx = ex;
-        if (dy == 0)
-            dy = ey;
+        /* Menu (dialog) click: jump to the target in one step instead
+         * of halving toward it. Halving + waiting for the game cursor
+         * to move each step takes many polls and the tap is re-issued
+         * (restarting the seek) before it ever arrives, so the click
+         * rarely fires. One full step lands on the target; the
+         * posted-wait above still prevents stacked-delta overshoot. */
+        dx = ex;
+        dy = ey;
     }
     emit(out, AT_EV_MOUSE_MOVE, dx, dy, 0);
     menu_seek_from_x = cx;
@@ -358,6 +361,7 @@ static int menu_tap_activate(const AtFrame *in, AtOut *out, int32_t gx, int32_t 
                 menu_click_x = v->x + v->w / 2;
                 menu_click_y = v->y + v->h / 2;
                 menu_click_wait = 0;
+                menu_move_only = 0;
                 return 2;
             }
             if (v->is_value) {
@@ -663,6 +667,18 @@ static void menu_poll(const AtFrame *in, AtOut *out, int computer)
                     at_dbg_tap_gx = gx;
                     at_dbg_tap_gy = gy;
                     at_dbg_tap_hit = menu_tap_activate(in, out, gx, gy);
+                    if (at_dbg_tap_hit == 0) {
+                        /* Tap missed every widget: still move the cursor
+                         * to the tap point so it follows the touch
+                         * everywhere, not only on buttons. Move only,
+                         * no click when the seek arrives. */
+                        menu_click_pending = 1;
+                        menu_click_computer = 0;
+                        menu_click_x = gx;
+                        menu_click_y = gy;
+                        menu_click_wait = 0;
+                        menu_move_only = 1;
+                    }
                 } else {
                     /* Computer: converge the pointer on the tap, click on
                      * arrival (deferred click below). */
@@ -675,6 +691,7 @@ static void menu_poll(const AtFrame *in, AtOut *out, int computer)
                         menu_click_x = gx;
                         menu_click_y = gy;
                         menu_click_wait = 0;
+                        menu_move_only = 0;
                     }
                 }
             }
@@ -686,8 +703,10 @@ static void menu_poll(const AtFrame *in, AtOut *out, int computer)
          * supersedes it. */
         if (menu_click_pending && !tap_click) {
             if (menu_seek_step(in, out, menu_click_x, menu_click_y, menu_click_computer)) {
-                emit(out, AT_EV_MOUSE_BUTTON, 0, 1, 0);
-                tap_click = AT_TAP_CLICK_HOLD;
+                if (!menu_move_only) {
+                    emit(out, AT_EV_MOUSE_BUTTON, 0, 1, 0);
+                    tap_click = AT_TAP_CLICK_HOLD;
+                }
                 menu_click_pending = 0;
             } else if (++menu_click_wait > AT_SEEK_GIVE_UP) {
                 menu_click_pending = 0;
