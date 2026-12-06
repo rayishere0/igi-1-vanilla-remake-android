@@ -1,0 +1,758 @@
+/* Android-native touch layer. See shim/include/android_touch.h for the
+ * design and the contract with the game. Pure C: no SDL, no guest memory,
+ * no renderer -- so tools/android_touch_harness builds it on Linux and
+ * proves it with synthetic touch events.
+ *
+ * Parameters -- every one derived from a source in this tree, none guessed:
+ *
+ * LOOK (drag to aim). The game turns by relative mouse counts; the counts
+ * then pass through the game's own Mouse Sensitivity. The conversion the
+ * game applies is anchored by this tree's own bench (shim/src/bench.c
+ * TURN_UNITS): 2400 counts per full turn at the default sensitivity 0.4,
+ * i.e. 2*PI/2400 = 0.002618 rad/count. The feel to preserve is the old
+ * port's full-width drag: its LookCountsPerPixel was 4.5 counts per
+ * back-buffer pixel at its 720p first-run tier (back-buffer 1280 wide),
+ * so a full-width drag was 4.5 * 1280 = 5760 old counts; the old port's
+ * own rate (MouseLookSettings: 0.000175 * 20^sensitivity, at 0.4 that is
+ * 0.000175 * 3.314 = 0.000580 rad/count) turns those into
+ * 5760 * 0.000580 = 3.34 rad = 191 degrees. The same 191 degrees in THIS
+ * tree needs 3.34 / 0.002618 = 1276 counts per full-width drag. That is
+ * LOOK_COUNTS_PER_FULL_WIDTH. The old platform_android.c used 5760
+ * directly (2.4 turns per drag); the comment there already showed the
+ * arithmetic was wrong, and this value replaces it. Degrees per
+ * full-width drag is the harness's first assertion.
+ *
+ * SMOOTHING. The old port's 2-frame look average ((look + lastLook) * 0.5)
+ * is kept: it removes the quantisation jitter that made a drag stutter.
+ * It is applied per aim source (aim finger, fire finger) separately.
+ *
+ * STICK. Per-direction hysteresis (old port TouchControls StickDeadZone
+ * 0.35 / StickReleaseZone 0.22): engage at 0.40 of radius, release under
+ * 0.22 -- the 0.40 engage is kept from the fresh tree (within 0.05 of the
+ * old 0.35) and floored at the dead zone in pixels. Radius: the on-screen
+ * joystick's ring radius from its laid-out rect; the SPLIT anchored stick
+ * uses 0.094 of drawable width (the Vita's 90 px on its 960-wide panel,
+ * carried over as the Android value) with a 0.038-width dead-zone floor.
+ * The joystick knob is clamped to 0.70 of the ring radius (drawing only).
+ *
+ * TAP. A tap is a touch that moves at most max(8 px, 0.05 * drawable
+ * width) and lasts at most 60 polls (~1 s). A tap click is held 8 polls
+ * so the game's once-per-frame poll sees it; a value-widget arrow key is
+ * held 2 polls for the same reason.
+ *
+ * COMPUTER (map computer). Retail 0x46AC30 moves half its 640 px width
+ * for 255 counts at the profile's sensitivity, so a game pixel is
+ * 2 * 255 / (640 * sensitivity) counts; the profile sensitivity is not
+ * readable from guest memory here, so the retail default 0.4 is used
+ * (2 * 255 / (640 * 0.4) = 1.992 counts/px), divided by the menu
+ * transform scale to get counts per drawable pixel. A tap seeks the
+ * pointer in half-gap steps (2 px tolerance) and clicks on arrival.
+ *
+ * MENU TAP. A tap activates the widget under it directly (exact
+ * containment + 8 px finger margin; a tap on empty space does NOTHING --
+ * no cursor steering, no deferred click). Focus moves to the tapped
+ * widget first, so a value row's arrow key changes THAT row. Value rows
+ * take DIK_LEFT (left third) / DIK_RIGHT (rest). Dialog buttons ignore
+ * the -7 activate, so they get a steered real click instead (same seek
+ * machinery as the computer, in game pixels).
+ */
+#include "android_touch.h"
+
+#include <math.h>
+#include <string.h>
+
+#define AT_DI_K_LEFT 0xCBu
+#define AT_DI_K_RIGHT 0xCDu
+
+/* Look: counts per full-width drag (derived above). */
+#define AT_LOOK_COUNTS_PER_FULL_WIDTH 1276.0f
+/* Tap tolerance: fraction of drawable width, floored at 8 px. */
+#define AT_TAP_MOVE_FRAC 0.05f
+#define AT_TAP_FRAMES 60
+/* SPLIT anchored stick: radius / dead-zone floor, fractions of width. */
+#define AT_STICK_RADIUS_FRAC 0.094f
+#define AT_STICK_DEADZONE_FRAC 0.038f
+/* Joystick knob clamp, fraction of ring radius. */
+#define AT_KNOB_CLAMP 0.70f
+/* Stick hysteresis: engage / release, fractions of radius. */
+#define AT_STICK_ENGAGE 0.40f
+#define AT_STICK_RELEASE 0.22f
+/* Menu tap: finger margin around a widget rect, game pixels. */
+#define AT_WIDGET_MARGIN 8
+/* Deferred click: polls the click is held / polls before giving up. */
+#define AT_TAP_CLICK_HOLD 8
+#define AT_SEEK_GIVE_UP 60
+#define AT_ARROW_HOLD_POLLS 2
+
+/* ---- ingestion -------------------------------------------------------- */
+
+typedef struct {
+    int64_t id;
+    float x, y;         /* drawable pixels */
+    float down_x, down_y;
+    int active;
+    int released;       /* lifted since the last poll */
+    int frames;         /* polls since finger-down */
+} AtFinger;
+
+static AtFinger fingers[AT_MAX_FINGERS];
+
+static AtFinger *finger_find(int64_t id)
+{
+    for (int i = 0; i < AT_MAX_FINGERS; i++)
+        if (fingers[i].active && fingers[i].id == id)
+            return &fingers[i];
+    return NULL;
+}
+
+void at_finger_down(int64_t id, float nx, float ny, int dw, int dh)
+{
+    AtFinger *f = finger_find(id);
+    if (f) {
+        f->x = nx * dw;
+        f->y = ny * dh;
+        if (f->released) {
+            f->down_x = f->x;
+            f->down_y = f->y;
+            f->frames = 0;
+        }
+        f->released = 0;
+        return;
+    }
+    for (int i = 0; i < AT_MAX_FINGERS; i++) {
+        if (!fingers[i].active) {
+            fingers[i].active = 1;
+            fingers[i].id = id;
+            fingers[i].x = nx * dw;
+            fingers[i].y = ny * dh;
+            fingers[i].down_x = fingers[i].x;
+            fingers[i].down_y = fingers[i].y;
+            fingers[i].released = 0;
+            fingers[i].frames = 0;
+            return;
+        }
+    }
+}
+
+void at_finger_move(int64_t id, float nx, float ny, int dw, int dh)
+{
+    /* Motion never creates a finger, and late motion after UP cannot
+     * resurrect a released tap as a stuck active finger. */
+    AtFinger *f = finger_find(id);
+    if (f && !f->released) {
+        f->x = nx * dw;
+        f->y = ny * dh;
+    }
+}
+
+void at_finger_up(int64_t id)
+{
+    AtFinger *f = finger_find(id);
+    if (f)
+        f->released = 1;
+}
+
+void at_touch_report(TouchReport *t)
+{
+    t->n = 0;
+    for (int i = 0; i < AT_MAX_FINGERS; i++) {
+        if (!fingers[i].active)
+            continue;
+        t->r[t->n].id = fingers[i].id;
+        t->r[t->n].x = (int)fingers[i].x;
+        t->r[t->n].y = (int)fingers[i].y;
+        t->r[t->n].released = fingers[i].released;
+        t->n++;
+    }
+}
+
+void at_poll_end(void)
+{
+    for (int i = 0; i < AT_MAX_FINGERS; i++)
+        if (fingers[i].active && fingers[i].released)
+            fingers[i].active = 0;
+}
+
+/* ---- shared helpers --------------------------------------------------- */
+
+int at_stick_dir_hold(uint8_t *held, float along, float radius, float engage_floor)
+{
+    float engage = AT_STICK_ENGAGE * radius;
+    if (engage < engage_floor)
+        engage = engage_floor;
+    float release = AT_STICK_RELEASE * radius;
+    if (*held) {
+        if (along < release)
+            *held = 0;
+    } else if (along > engage) {
+        *held = 1;
+    }
+    return *held;
+}
+
+static void emit(AtOut *out, AtEventKind kind, int a, int b, uint32_t w)
+{
+    if (out->n_events >= AT_MAX_EVENTS)
+        return;
+    out->ev[out->n_events].kind = kind;
+    out->ev[out->n_events].a = a;
+    out->ev[out->n_events].b = b;
+    out->ev[out->n_events].w = w;
+    out->n_events++;
+}
+
+static float look_scale(const AtFrame *in)
+{
+    return in->dw > 0 ? AT_LOOK_COUNTS_PER_FULL_WIDTH / (float)in->dw : 0.5f;
+}
+
+/* Drawable pixels -> game coords, through the menu transform the backend
+ * draws with (screen = game * scale + offset). Clamped to 640x480. */
+static void to_game(const AtFrame *in, int dx, int dy, int32_t *gx, int32_t *gy)
+{
+    float scale = in->menu_scale > 0.0f ? in->menu_scale : 1.0f;
+    int x = (int)(((float)dx - in->menu_ox) / scale);
+    int y = (int)(((float)dy - in->menu_oy) / scale);
+    *gx = x < 0 ? 0 : x >= 640 ? 639 : x;
+    *gy = y < 0 ? 0 : y >= 480 ? 479 : y;
+}
+
+/* Counts per drawable pixel for the map computer's pointer. */
+static float computer_counts_per_pixel(void)
+{
+    return 2.0f * 255.0f / (640.0f * 0.4f); /* retail default sensitivity 0.4 */
+}
+
+static float computer_scale(const AtFrame *in)
+{
+    float scale = in->menu_scale > 0.0f ? in->menu_scale : 1.0f;
+    return computer_counts_per_pixel() / scale;
+}
+
+/* ---- gesture state ---------------------------------------------------- */
+
+/* Gameplay roles: a finger's role is decided once, at finger-down, by
+ * where it lands, and never changes while it is down. */
+static int64_t gp_aim_id = -1, gp_fire_id = -1, gp_stick_id = -1, gp_joy_id = -1;
+static int gp_aim_active;
+static int gp_aim_x, gp_aim_y, gp_fire_x, gp_fire_y, gp_stick_ax, gp_stick_ay;
+static float gp_acc_x, gp_acc_y, gp_prev_dx, gp_prev_dy, gp_fire_prev_dx, gp_fire_prev_dy;
+static uint8_t gp_stick_held[4];   /* latched per-direction state */
+static uint8_t gp_btn_held[AT_MAX_BUTTONS];
+
+/* Menu / computer state. */
+static int tap_click;               /* polls left holding a tap click */
+static int arrow_key_held;          /* DIK code, 0 = none */
+static int arrow_key_frames;
+static int menu_click_pending;      /* a steered click is travelling */
+static int menu_click_x, menu_click_y;  /* game coords */
+static int menu_click_wait;
+static int menu_click_computer;     /* 1 = computer counts, 0 = game pixels */
+static int menu_seek_posted;
+static int32_t menu_seek_from_x, menu_seek_from_y;
+static float menu_acc_x, menu_acc_y;    /* computer drag remainder */
+static int menu_dragging;           /* computer: finger down, tracking */
+static int menu_last_x, menu_last_y;
+static int menu_moved, menu_frames;
+
+int at_mouse_button_held(void) { return tap_click > 0; }
+int at_arrow_key_held(void) { return arrow_key_held; }
+
+void at_reset(void)
+{
+    gp_aim_id = gp_fire_id = gp_stick_id = gp_joy_id = -1;
+    gp_aim_active = 0;
+    gp_acc_x = gp_acc_y = 0.0f;
+    gp_prev_dx = gp_prev_dy = 0.0f;
+    gp_fire_prev_dx = gp_fire_prev_dy = 0.0f;
+    memset(gp_stick_held, 0, sizeof(gp_stick_held));
+    memset(gp_btn_held, 0, sizeof(gp_btn_held));
+    tap_click = 0;
+    arrow_key_held = 0;
+    arrow_key_frames = 0;
+    menu_click_pending = 0;
+    menu_click_wait = 0;
+    menu_seek_posted = 0;
+    menu_acc_x = menu_acc_y = 0.0f;
+    menu_dragging = 0;
+    menu_moved = menu_frames = 0;
+}
+
+/* ---- menu seek / tap -------------------------------------------------- */
+
+/* One closed-loop step steering the menu cursor toward (gx, gy) in game
+ * coords. Posts about half the gap (the menu scales the motion it reads)
+ * and re-reads the game's own cursor each poll so the correction
+ * converges. Returns 1 when the cursor is on the goal (within 2 px).
+ * For the computer the half-gap is converted to mouse counts (the
+ * computer's pointer moves by counts alone); for dialog buttons the
+ * unconverted half-gap stays (the menu window's cursor scales it). */
+static int menu_seek_step(const AtFrame *in, AtOut *out, int32_t gx, int32_t gy, int computer)
+{
+    int32_t cx = in->cursor_x, cy = in->cursor_y;
+    if (menu_seek_posted) {
+        /* Wait until the last step's motion has actually moved the cursor
+         * before posting the next one, or the deltas stack and overshoot. */
+        if (cx == menu_seek_from_x && cy == menu_seek_from_y)
+            return 0;   /* still in flight (cursor has not moved yet) */
+        menu_seek_posted = 0;
+    }
+    int32_t ex = gx - cx, ey = gy - cy;
+    if ((ex < 0 ? -ex : ex) <= 2 && (ey < 0 ? -ey : ey) <= 2)
+        return 1;
+    int32_t dx, dy;
+    if (computer) {
+        float cpp = computer_counts_per_pixel();
+        dx = (int32_t)((float)ex * 0.5f * cpp);
+        dy = (int32_t)((float)ey * 0.5f * cpp);
+        if (dx == 0)
+            dx = ex < 0 ? -1 : 1;
+        if (dy == 0)
+            dy = ey < 0 ? -1 : 1;
+    } else {
+        dx = ex / 2;
+        dy = ey / 2;
+        if (dx == 0)
+            dx = ex;
+        if (dy == 0)
+            dy = ey;
+    }
+    emit(out, AT_EV_MOUSE_MOVE, dx, dy, 0);
+    menu_seek_from_x = cx;
+    menu_seek_from_y = cy;
+    menu_seek_posted = 1;
+    return 0;
+}
+
+/* Press the live widget under a tap point (game coords), if any.
+ * Returns 1 if a widget was pressed, 2 if a dialog button was tapped (a
+ * real click is pending), 0 if the tap hit no widget. Focus moves to the
+ * tapped widget first, so the action lands on THAT widget. */
+static int menu_tap_activate(const AtFrame *in, AtOut *out, int32_t gx, int32_t gy)
+{
+    for (int i = 0; i < in->n_widgets; i++) {
+        const AtWidget *v = &in->widgets[i];
+        int32_t x0 = v->x, x1 = v->x + v->w;
+        if (gx >= x0 - AT_WIDGET_MARGIN && gx < x1 + AT_WIDGET_MARGIN &&
+            gy >= v->y - AT_WIDGET_MARGIN && gy < v->y + v->h + AT_WIDGET_MARGIN) {
+            emit(out, AT_EV_MENU_FOCUS, v->index, 0, 0);
+            if (v->is_dialog) {
+                menu_click_pending = 1;
+                menu_click_computer = 0;
+                menu_click_x = v->x + v->w / 2;
+                menu_click_y = v->y + v->h / 2;
+                menu_click_wait = 0;
+                return 2;
+            }
+            if (v->is_value) {
+                int dik = (gx < v->x + v->w / 3) ? AT_DI_K_LEFT : AT_DI_K_RIGHT;
+                if (arrow_key_held)
+                    emit(out, AT_EV_KEY, arrow_key_held, 0, 0);
+                emit(out, AT_EV_KEY, dik, 1, 0);
+                arrow_key_held = dik;
+                arrow_key_frames = AT_ARROW_HOLD_POLLS;
+                return 1;
+            }
+            emit(out, AT_EV_MENU_ACTIVATE, 0, 0, v->widget);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* ---- per-mode polls --------------------------------------------------- */
+
+static const AtButton *button_by_id(const AtFrame *in, int id)
+{
+    for (int i = 0; i < in->n_buttons; i++)
+        if (in->buttons[i].id == id)
+            return &in->buttons[i];
+    return NULL;
+}
+
+/* Nearest-centre hit test over the visible buttons (10% pad on the rect,
+ * as before: hit half-extent 0.60d vs the old port's 0.575d hit circle,
+ * so the fresh rect contains the old hit circle). */
+static int button_hit(const AtFrame *in, float x, float y)
+{
+    int best = -1;
+    float best_d2 = 1e30f;
+    for (int i = 0; i < in->n_buttons; i++) {
+        const AtButton *b = &in->buttons[i];
+        if (!b->visible)
+            continue;
+        float padx = b->w * 0.10f, pady = b->h * 0.10f;
+        if (x < b->x - padx || x >= b->x + b->w + padx ||
+            y < b->y - pady || y >= b->y + b->h + pady)
+            continue;
+        float dx = x - b->cx, dy = y - b->cy;
+        float d2 = dx * dx + dy * dy;
+        if (d2 < best_d2) {
+            best_d2 = d2;
+            best = b->id;
+        }
+    }
+    return best;
+}
+
+static void button_set(AtOut *out, int id, int down)
+{
+    if (id < 0 || id >= AT_MAX_BUTTONS)
+        return;
+    if ((int)gp_btn_held[id] == down)
+        return;
+    gp_btn_held[id] = (uint8_t)down;
+    emit(out, AT_EV_BUTTON, id, down, 0);
+}
+
+static void gameplay_poll(const AtFrame *in, AtOut *out)
+{
+    float scale = look_scale(in);
+    int stick_radius = (int)(AT_STICK_RADIUS_FRAC * in->dw);
+    int stick_dead = (int)(AT_STICK_DEADZONE_FRAC * in->dw);
+    if (stick_radius < 40)
+        stick_radius = 40;
+    if (stick_dead < 10)
+        stick_dead = 10;
+
+    /* Classify fingers by role: roles already owned are recognised by id
+     * first and never re-hit-tested; only a new finger is hit-tested. A
+     * Look finger stays Look even if it drags over a button (a Look drag
+     * must never fire); the FIRE finger is the exception -- it keeps
+     * firing AND its drag aims. */
+    int new_aim_id = -1, new_aim_x = 0, new_aim_y = 0;
+    int new_fire_id = -1, new_fire_x = 0, new_fire_y = 0;
+    int new_stick_id = -1, stick_x = 0, stick_y = 0, have_stick = 0;
+    int joy_id = -1;
+    float joy_x = 0.0f, joy_y = 0.0f;
+    uint8_t want[AT_MAX_BUTTONS];
+    memset(want, 0, sizeof(want));
+
+    for (int i = 0; i < AT_MAX_FINGERS; i++) {
+        if (!fingers[i].active || fingers[i].released)
+            continue;
+        int64_t id = fingers[i].id;
+        int px = (int)fingers[i].x, py = (int)fingers[i].y;
+        if (gp_aim_active && id == gp_aim_id) {
+            new_aim_id = (int)id;
+            new_aim_x = px;
+            new_aim_y = py;
+            continue;
+        }
+        if (gp_fire_id >= 0 && id == gp_fire_id) {
+            new_fire_id = (int)id;
+            new_fire_x = px;
+            new_fire_y = py;
+            continue;
+        }
+        if (gp_stick_id >= 0 && id == gp_stick_id) {
+            new_stick_id = (int)id;
+            stick_x = px;
+            stick_y = py;
+            have_stick = 1;
+            continue;
+        }
+        if (gp_joy_id >= 0 && id == gp_joy_id) {
+            joy_id = (int)id;
+            joy_x = (float)px;
+            joy_y = (float)py;
+            continue;
+        }
+        if (in->buttons_on) {
+            int hit = button_hit(in, (float)px, (float)py);
+            if (hit >= 0) {
+                const AtButton *b = button_by_id(in, hit);
+                if (b && b->is_stick) {
+                    joy_id = (int)id;
+                    joy_x = (float)px;
+                    joy_y = (float)py;
+                } else if (b && b->is_fire) {
+                    new_fire_id = (int)id;
+                    new_fire_x = px;
+                    new_fire_y = py;
+                }
+                want[hit] = 1;
+                continue;
+            }
+        }
+        int left = !in->buttons_on && in->split_mode && px < in->dw / 2;
+        if (left) {
+            if (new_stick_id < 0) {
+                new_stick_id = (int)id;
+                stick_x = px;
+                stick_y = py;
+                have_stick = 1;
+            }
+        } else {
+            if (new_aim_id < 0) {
+                new_aim_id = (int)id;
+                new_aim_x = px;
+                new_aim_y = py;
+            }
+        }
+    }
+    /* The FIRE finger keeps firing while down (its want is set here, not
+     * by hit-testing: it was classified by id above). */
+    if (new_fire_id >= 0) {
+        for (int i = 0; i < in->n_buttons; i++)
+            if (in->buttons[i].is_fire)
+                want[in->buttons[i].id] = 1;
+    }
+    if (joy_id >= 0) {
+        for (int i = 0; i < in->n_buttons; i++)
+            if (in->buttons[i].is_stick)
+                want[in->buttons[i].id] = 1;
+    }
+    if (in->buttons_on) {
+        for (int i = 0; i < in->n_buttons; i++)
+            button_set(out, in->buttons[i].id, want[in->buttons[i].id]);
+    }
+
+    /* Aim: relative motion of the aim finger (and of the FIRE finger),
+     * applied only when the SAME finger drove the view last frame too; a
+     * finger newly promoted to aim just re-anchors. 2-frame smoothing per
+     * source; the accumulated delta is flushed once, so the two sources
+     * add instead of fighting. */
+    int aim_moved = new_aim_id >= 0 && gp_aim_active && new_aim_id == (int)gp_aim_id;
+    int fire_moved = new_fire_id >= 0 && gp_fire_id >= 0 && new_fire_id == (int)gp_fire_id;
+    if (aim_moved) {
+        float fdx = (float)(new_aim_x - gp_aim_x) * scale;
+        float fdy = (float)(new_aim_y - gp_aim_y) * scale;
+        gp_acc_x += (fdx + gp_prev_dx) * 0.5f;
+        gp_acc_y += (fdy + gp_prev_dy) * 0.5f;
+        gp_prev_dx = fdx;
+        gp_prev_dy = fdy;
+    } else {
+        gp_prev_dx = gp_prev_dy = 0.0f;
+    }
+    if (fire_moved) {
+        float fdx = (float)(new_fire_x - gp_fire_x) * scale;
+        float fdy = (float)(new_fire_y - gp_fire_y) * scale;
+        gp_acc_x += (fdx + gp_fire_prev_dx) * 0.5f;
+        gp_acc_y += (fdy + gp_fire_prev_dy) * 0.5f;
+        gp_fire_prev_dx = fdx;
+        gp_fire_prev_dy = fdy;
+    } else {
+        gp_fire_prev_dx = gp_fire_prev_dy = 0.0f;
+    }
+    if (!aim_moved && !fire_moved)
+        gp_acc_x = gp_acc_y = 0.0f;
+    {
+        int32_t mx = (int32_t)gp_acc_x, my = (int32_t)gp_acc_y;
+        gp_acc_x -= (float)mx;
+        gp_acc_y -= (float)my;
+        if (mx || my)
+            emit(out, AT_EV_MOUSE_MOVE, mx, my, 0);
+    }
+    gp_aim_active = new_aim_id >= 0;
+    gp_aim_id = new_aim_id;
+    gp_aim_x = new_aim_x;
+    gp_aim_y = new_aim_y;
+    gp_fire_id = new_fire_id;
+    gp_fire_x = new_fire_x;
+    gp_fire_y = new_fire_y;
+
+    /* Virtual movement stick (SPLIT left half): anchored where it landed. */
+    if (have_stick) {
+        if (new_stick_id != (int)gp_stick_id) {
+            gp_stick_ax = stick_x;
+            gp_stick_ay = stick_y;
+        }
+        gp_stick_id = new_stick_id;
+        int ox = stick_x - gp_stick_ax, oy = stick_y - gp_stick_ay;
+        out->stick_want[0] = (uint8_t)at_stick_dir_hold(&gp_stick_held[0], (float)-oy, (float)stick_radius, (float)stick_dead);
+        out->stick_want[1] = (uint8_t)at_stick_dir_hold(&gp_stick_held[1], (float)oy, (float)stick_radius, (float)stick_dead);
+        out->stick_want[2] = (uint8_t)at_stick_dir_hold(&gp_stick_held[2], (float)-ox, (float)stick_radius, (float)stick_dead);
+        out->stick_want[3] = (uint8_t)at_stick_dir_hold(&gp_stick_held[3], (float)ox, (float)stick_radius, (float)stick_dead);
+    } else {
+        gp_stick_id = -1;
+        /* Do NOT clear the latch here: the on-screen joystick below
+         * shares it (only one stick is ever active), and clearing it in
+         * this branch every poll would wipe the joystick's hysteresis.
+         * The latch is cleared once, below, when NO stick is active. */
+    }
+
+    /* On-screen joystick (buttons on): anchored at its centre, knob
+     * clamped inside the ring; directions flip at ~40% deflection. */
+    if (in->buttons_on) {
+        if (joy_id >= 0) {
+            const AtButton *stick = NULL;
+            for (int i = 0; i < in->n_buttons; i++)
+                if (in->buttons[i].is_stick)
+                    stick = &in->buttons[i];
+            if (stick) {
+                float r = stick->w * 0.5f;
+                float dx = joy_x - stick->cx, dy = joy_y - stick->cy;
+                float len = sqrtf(dx * dx + dy * dy);
+                float cl = len > r * AT_KNOB_CLAMP ? r * AT_KNOB_CLAMP : len;
+                if (len > 0.001f) {
+                    out->stick_kx = dx / len * cl;
+                    out->stick_ky = dy / len * cl;
+                }
+                out->stick_active = 1;
+                /* Engage floor 0: the engage point is purely 0.40 of the
+                 * ring radius. The old code passed the width-based dead
+                 * zone here (0.038 * drawable width = 91 px on a 2400-wide
+                 * screen) against a ring radius of 0.063 * height / 2 =
+                 * 34 px -- the floor exceeded the whole ring, so the
+                 * joystick could never engage a direction at all (a
+                 * Vita-carryover unit mismatch: floor in width px, radius
+                 * in height px). The width floor is kept only for the
+                 * SPLIT stick below, whose radius IS width-based (there
+                 * 0.038*dw = 0.40 of radius, so it changes nothing). */
+                out->stick_want[0] = (uint8_t)at_stick_dir_hold(&gp_stick_held[0], -dy, r, 0.0f);
+                out->stick_want[1] = (uint8_t)at_stick_dir_hold(&gp_stick_held[1], dy, r, 0.0f);
+                out->stick_want[2] = (uint8_t)at_stick_dir_hold(&gp_stick_held[2], -dx, r, 0.0f);
+                out->stick_want[3] = (uint8_t)at_stick_dir_hold(&gp_stick_held[3], dx, r, 0.0f);
+            }
+            gp_joy_id = joy_id;
+        } else {
+            gp_joy_id = -1;
+            out->stick_kx = out->stick_ky = 0.0f;
+            out->stick_active = 0;
+        }
+    }
+    /* No stick active at all: drop the latched directions. */
+    if (!have_stick && gp_joy_id < 0)
+        memset(gp_stick_held, 0, sizeof(gp_stick_held));
+}
+
+static void menu_poll(const AtFrame *in, AtOut *out, int computer)
+{
+    int tap_move = (int)(AT_TAP_MOVE_FRAC * in->dw);
+    if (tap_move < 8)
+        tap_move = 8;
+
+    int any_down = 0;
+    for (int i = 0; i < AT_MAX_FINGERS; i++)
+        if (fingers[i].active && !fingers[i].released)
+            any_down = 1;
+
+    if (!any_down) {
+        /* Let go of any button a lifted finger held (computer: Map). */
+        for (int i = 0; i < in->n_buttons; i++)
+            button_set(out, in->buttons[i].id, 0);
+        /* Released fingers: a tap (short, still touch) activates on
+         * release. Only when no finger is still down: a second finger
+         * lifting mid-touch must not fire a tap. */
+        for (int i = 0; i < AT_MAX_FINGERS; i++) {
+            if (!fingers[i].active || !fingers[i].released)
+                continue;
+            float moved = fabsf(fingers[i].x - fingers[i].down_x) + fabsf(fingers[i].y - fingers[i].down_y);
+            if (moved <= (float)tap_move && fingers[i].frames <= AT_TAP_FRAMES && !in->capturing_key) {
+                int32_t gx, gy;
+                to_game(in, (int)fingers[i].x, (int)fingers[i].y, &gx, &gy);
+                if (!computer) {
+                    menu_tap_activate(in, out, gx, gy);
+                } else {
+                    /* Computer: converge the pointer on the tap, click on
+                     * arrival (deferred click below). */
+                    if (menu_seek_step(in, out, gx, gy, 1)) {
+                        emit(out, AT_EV_MOUSE_BUTTON, 0, 1, 0);
+                        tap_click = AT_TAP_CLICK_HOLD;
+                    } else {
+                        menu_click_pending = 1;
+                        menu_click_computer = 1;
+                        menu_click_x = gx;
+                        menu_click_y = gy;
+                        menu_click_wait = 0;
+                    }
+                }
+            }
+        }
+        menu_dragging = 0;
+        /* Deferred click: keep steering to the tap point and fire once
+         * the cursor is on it; give up after a short wait so a stale tap
+         * never clicks later. Only while no finger is down -- a new touch
+         * supersedes it. */
+        if (menu_click_pending && !tap_click) {
+            if (menu_seek_step(in, out, menu_click_x, menu_click_y, menu_click_computer)) {
+                emit(out, AT_EV_MOUSE_BUTTON, 0, 1, 0);
+                tap_click = AT_TAP_CLICK_HOLD;
+                menu_click_pending = 0;
+            } else if (++menu_click_wait > AT_SEEK_GIVE_UP) {
+                menu_click_pending = 0;
+            }
+        }
+        return;
+    }
+
+    /* A finger is down. In a menu a drag does nothing (taps activate on
+     * release); on the computer it is a relative trackpad drag. A finger
+     * on a visible button (Map, to close the computer) drives that button
+     * instead of the trackpad. */
+    if (!computer)
+        return;
+    const AtFinger *f0 = NULL;
+    for (int i = 0; i < AT_MAX_FINGERS; i++)
+        if (fingers[i].active && !fingers[i].released) {
+            f0 = &fingers[i];
+            break;
+        }
+    if (!f0)
+        return;
+    int hit = in->buttons_on ? button_hit(in, f0->x, f0->y) : -1;
+    if (hit >= 0) {
+        /* On a button: drive it, swallow the trackpad. */
+        for (int i = 0; i < in->n_buttons; i++)
+            button_set(out, in->buttons[i].id, in->buttons[i].id == hit);
+        menu_dragging = 0;
+        return;
+    }
+    for (int i = 0; i < in->n_buttons; i++)
+        button_set(out, in->buttons[i].id, 0);
+    if (!menu_dragging) {
+        menu_dragging = 1;
+        menu_last_x = (int)f0->x;
+        menu_last_y = (int)f0->y;
+        menu_moved = menu_frames = 0;
+        menu_acc_x = menu_acc_y = 0.0f;
+        menu_click_pending = 0; /* a new touch supersedes a deferred tap */
+        menu_seek_posted = 0;
+        return;
+    }
+    int dx = (int)f0->x - menu_last_x, dy = (int)f0->y - menu_last_y;
+    menu_moved += (dx < 0 ? -dx : dx) + (dy < 0 ? -dy : dy);
+    menu_frames++;
+    float scale = computer_scale(in);
+    menu_acc_x += (float)dx * scale;
+    menu_acc_y += (float)dy * scale;
+    menu_last_x = (int)f0->x;
+    menu_last_y = (int)f0->y;
+    int32_t mx = (int32_t)menu_acc_x, my = (int32_t)menu_acc_y;
+    menu_acc_x -= (float)mx;
+    menu_acc_y -= (float)my;
+    if (mx || my)
+        emit(out, AT_EV_MOUSE_MOVE, mx, my, 0);
+}
+
+/* ---- one pump --------------------------------------------------------- */
+
+void at_poll(const AtFrame *in, AtOut *out)
+{
+    memset(out, 0, sizeof(*out));
+    /* Age every active finger one poll (tap duration). */
+    for (int i = 0; i < AT_MAX_FINGERS; i++)
+        if (fingers[i].active && !fingers[i].released)
+            fingers[i].frames++;
+    /* Release a held tap click once the game has had polls to see it. */
+    if (tap_click && --tap_click == 0)
+        emit(out, AT_EV_MOUSE_BUTTON, 0, 0, 0);
+    /* Release a value-widget arrow key after 2 polls. */
+    if (arrow_key_held && --arrow_key_frames <= 0) {
+        emit(out, AT_EV_KEY, arrow_key_held, 0, 0);
+        arrow_key_held = 0;
+    }
+    switch (in->mode) {
+    case AT_MODE_GAMEPLAY:
+        gameplay_poll(in, out);
+        break;
+    case AT_MODE_COMPUTER:
+        menu_poll(in, out, 1);
+        break;
+    case AT_MODE_MENU:
+    default:
+        menu_poll(in, out, 0);
+        break;
+    }
+}

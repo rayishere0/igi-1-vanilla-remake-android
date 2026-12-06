@@ -1,0 +1,1036 @@
+/* Android implementation of the platform layer (SDL2).
+ *
+ * SDL2's Android port owns the window, the OpenGL ES context, the audio
+ * device, the activity lifecycle and the input (hardware keyboard,
+ * touchscreen, Bluetooth mouse). The game's fixed function desktop GL runs
+ * on top of that context through gl4es -- the same role vitaGL plays on
+ * the Vita, so the renderer (render_gl.c / render_backend.c) is unchanged
+ * except for the touch-button drawing (bk_buttons style 1) and the
+ * platform_android_draw_overlays() hook in render_gl.c.
+ *
+ * Controls:
+ *   - Bluetooth / USB keyboard: the shared SDL scancode tables
+ *     (platform_common.c), exactly like the desktop build. The Android
+ *     BACK key posts one Escape (see handle_key_event).
+ *   - Touchscreen: the Android-native touch layer
+ *     (shim/src/android_touch.c, proven by
+ *     tools/android_touch_harness). SDL finger events feed it directly;
+ *     it maps them to game actions with no Vita/button/mouse-emulation
+ *     layer in between: on-screen buttons + virtual joystick, a drag
+ *     aims (relative mouse look), a tap clicks in the menus; SPLIT mode
+ *     (igi.cfg touch_mode=split) makes the left half a virtual movement
+ *     stick and the right half the aim pad when the buttons are off.
+ *     This file only adapts: it builds one AtFrame per pump (button
+ *     rects, live menu widgets, game cursor) and applies the AtOut
+ *     events through the game's own sinks.
+ *   - Bluetooth / USB mouse: relative motion and buttons, like the desktop.
+ *
+ * On-screen buttons (layout 1:1 from Ray's screenshot, parent conversation
+ * 2026-12-06 01:23 IST, image-416dfcc9.png, cropped 1280x720; the old
+ * repo's button table supplies the fractions and diameters, the screenshot
+ * wins on any conflict): hamburger top-left for the pause menu, "Map" text
+ * top-right, virtual joystick bottom-left, LARGE circular FIRE bottom-right,
+ * AIM / SPRINT / USE in a vertical column on the right, WEAPON / RELOAD /
+ * JUMP in a small cluster below Fire. Plain subtle white thin outlines, no
+ * padding, no glow, no glass. Drawn by the game's own HUD (bk_buttons
+ * style 1) via platform_android_draw_overlays(), hit-tested against the
+ * same rects. No Goggles/Binoculars button is drawn (none is visible in
+ * the screenshot). The perf overlay ("fps: 30.04") and the cropped debug
+ * text ("Z YT") are not buttons.
+ *
+ * The buttons drive the game's own actions through igi_button_action()
+ * (runtime/src/igi_controls.c, OpenIGI defaults): Fire HOLD, Aim HOLD
+ * (AlternateFire -- the weapon's second use, sights -- never the zoom
+ * action, never right mouse), Reload / Jump / Use / Weapon / Map / Sprint
+ * TAP (~100 ms hold so the 30 Hz tick sees the key). Sprint is the ONE
+ * mapping not from OpenIGI (its TouchButton enum has no Sprint) and drives
+ * ToggleWalkRun. Fire and Aim fall back to the real mouse buttons (left /
+ * right) when the player has no keyboard key bound for the action -- a
+ * fresh retail config binds both to mouse buttons only, and
+ * igi_action_press would otherwise do nothing; the fallback is decided
+ * per press from igi_action_key, never from an assumed binding-table
+ * device value. A finger dragging on FIRE keeps firing AND aims (thumb
+ * aims and shoots at once).
+ *
+ * Menus: raw touches, no cursor steering. A tap is converted through
+ * to_game() -- render_backend_menu_transform(), the SAME transform the
+ * backend draws the menu with, so drawing and hit-testing cannot drift
+ * -- then the touch layer focuses + activates the widget under it
+ * (exact containment + 8px margin, nothing wider: a tap on the side bars
+ * outside the menu rect activates nothing). A tap hitting no widget does
+ * NOTHING. A steered real click survives only where the game demands
+ * one: dialog buttons (which ignore the -7 activate) and the map
+ * computer (a relative trackpad, not an absolute pointer).
+ *
+ * Cursor: SDL_ShowCursor(SDL_DISABLE) hides the host cursor. The game's
+ * OWN cursor sprite is NOT suppressed by the render backend (there is no
+ * backend suppression -- the old comment claiming one was stale and has
+ * been corrected), so it stays visible in the menus; no platform-side
+ * suppression hack is invented here.
+ *
+ * Suspend / resume mirrors the Vita: on SDL_APP_WILLENTERBACKGROUND the
+ * audio is paused and the game loop parks at the input checkpoint (no new
+ * GPU work while backgrounded); on SDL_APP_DIDENTERFOREGROUND it resumes
+ * where it was. */
+#if defined(__ANDROID__)
+#include "platform.h"
+#include "android_settings.h"
+#include "android_touch.h"
+#include "bench.h"
+#include "igi_controls.h"
+#include "igi_fixes.h"
+#include "pad_input.h"
+#include <GL/gl.h>
+#include "render_backend.h"
+#include "runtime.h"
+
+#include <SDL.h>
+#include <math.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static SDL_Window *window;
+static SDL_GLContext gl;
+static int mode_w = 640, mode_h = 480;
+static int window_shown;
+static int gl_ready;
+
+/* Forward declarations for functions defined in later sections of this file. */
+static void mouse_motion(int32_t mx, int32_t my);
+
+/* ---- suspend / resume --------------------------------------------------- */
+
+static _Atomic int g_suspended;   /* 1 while the app is backgrounded */
+
+static void android_power_checkpoint(void)
+{
+    /* Park the game loop while suspended (no new GPU work is queued) and
+     * keep pumping SDL events so the resume is seen. Mirrors the Vita's
+     * vita_power_checkpoint. */
+    while (atomic_load(&g_suspended)) {
+        SDL_Event e;
+        if (SDL_WaitEventTimeout(&e, 50)) {
+            if (e.type == SDL_APP_DIDENTERFOREGROUND) {
+                atomic_store(&g_suspended, 0);
+                dsound_audio_pause(0);
+                rt_log("android: resume -- continuing");
+            } else if (e.type == SDL_APP_TERMINATING) {
+                platform_shutdown();
+                exit(0);
+            }
+        }
+    }
+}
+
+/* ---- settings ----------------------------------------------------------- */
+
+static int front_touch_on = 1;
+static int touch_mode = PAD_TOUCH_DRAG;
+/* The visible on-screen buttons (drawn by the game's own HUD).
+ * On by default (igi.cfg onscreen_buttons=0 turns them off); the layout,
+ * drawing (bk_buttons style 1) and hit-testing are the "on-screen touch
+ * buttons" section below.
+ *
+ * TOUCH-CONTROL DESIGN (Ray, 2026-12-04; reference
+ * workspace/user/media_library/image/image-18d6a48c.png, re-measured
+ * against image-416dfcc9.png 2026-12-06 -- IGI on a phone, snowy
+ * mission). NOTHING fancy: subtle white only, no extra padding, no
+ * heavy backgrounds, no glass, no glow, plain and simple, 1:1 with the
+ * image. Layout (landscape): top-left a small hamburger/menu icon (thin
+ * white outline); top-right plain white "Map" text; left side a white
+ * circular joystick; right side a large circular fire button with a
+ * bullet icon, a crosshair/aim button, a running-man (sprint) icon, a
+ * door/use icon, and a small bottom-right cluster (jump, reload, next
+ * weapon) -- all thin white outlines, semi-transparent, minimal. Do NOT
+ * reuse the Vita's button look (semi-transparent rounded rects with a
+ * one-letter label); the Android controls use this reference style
+ * instead. Do not invent a different control style. */
+static int onscreen_buttons_on;
+
+/* (Re-)read the settings and apply them to the input state. */
+static void platform_android_apply_settings(void)
+{
+    android_settings_init();
+    front_touch_on = android_settings_front_touch();
+    touch_mode = android_settings_touch_mode();
+    onscreen_buttons_on = android_settings_onscreen_buttons();
+    rt_log("android: touch %s, mode %s, on-screen buttons %s",
+           front_touch_on ? "on" : "off", touch_mode == PAD_TOUCH_SPLIT ? "split" : "drag",
+           onscreen_buttons_on ? "on" : "off");
+}
+
+/* ---- window / GL -------------------------------------------------------- */
+
+void platform_init(void)
+{
+    /* Touch is handled by the finger system (front_touch) directly. SDL's
+     * default touch-to-mouse emulation would also turn every finger-down
+     * into a synthetic left-mouse click -- which fires the gun in gameplay
+     * -- and every drag into synthetic mouse motion, which double-counts
+     * the look. A real Bluetooth/USB mouse still sends its own button and
+     * motion events; only the touch synthesis is off. */
+    SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
+    if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_EVENTS | SDL_INIT_TIMER) != 0)
+        rt_fatal(NULL, "SDL_Init: %s", SDL_GetError());
+    platform_android_apply_settings();
+    /* The first-run check (main.c already verified pc/IGI.exe exists before
+     * the game loads); log where the game data lives so a missing-file report
+     * names the path. */
+    const char *root = android_storage_path();
+    rt_log("android: game data at %s/pc", root ? root : "(unknown)");
+}
+
+void platform_create_window(int w, int h, const char *title)
+{
+    (void)title;
+    if (window)
+        return;
+    /* Use Android's desktop mode rather than the current SDL display mode.
+     * The latter can report the game's old 640x480 mode on Android, which
+     * creates a 4:3 fullscreen surface and makes Android pillarbox the whole
+     * activity on wide phones. */
+    SDL_DisplayMode dm;
+    if (SDL_GetDesktopDisplayMode(0, &dm) != 0) {
+        dm.w = w;
+        dm.h = h;
+    }
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 2);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
+    SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 24);
+    SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
+    window = SDL_CreateWindow("Project IGI", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, dm.w, dm.h,
+                              SDL_WINDOW_OPENGL | SDL_WINDOW_FULLSCREEN_DESKTOP | SDL_WINDOW_ALLOW_HIGHDPI);
+    if (!window)
+        rt_fatal(NULL, "SDL_CreateWindow: %s", SDL_GetError());
+    int ww = 0, wh = 0, dw = 0, dh = 0;
+    SDL_GetWindowSize(window, &ww, &wh);
+    SDL_GL_GetDrawableSize(window, &dw, &dh);
+    rt_log("android: desktop mode %dx%d, window %dx%d, drawable %dx%d", dm.w, dm.h, ww, wh, dw, dh);
+    mode_w = w;
+    mode_h = h;
+}
+
+void platform_show_window(int show)
+{
+    if (!window || show == window_shown)
+        return;
+    window_shown = show;
+    if (show)
+        SDL_ShowWindow(window);
+    else
+        SDL_HideWindow(window);
+}
+
+void platform_set_title(const char *title)
+{
+    if (window)
+        SDL_SetWindowTitle(window, title);
+}
+
+void platform_set_video_mode(int w, int h)
+{
+    if (!window)
+        platform_create_window(w, h, "Project IGI");
+    if (w != mode_w || h != mode_h) {
+        mode_w = w;
+        mode_h = h;
+    }
+    if (!gl) {
+        gl = SDL_GL_CreateContext(window);
+        if (!gl)
+            rt_fatal(NULL, "SDL_GL_CreateContext: %s", SDL_GetError());
+        /* gl4es provides desktop GL on this GLES context; it initialises on
+         * the first GL call, which happens after platform_gl_init makes the
+         * context current on the render thread. */
+        gl_ready = 1;
+    }
+    platform_show_window(1);
+}
+
+void platform_get_video_mode(int *w, int *h)
+{
+    *w = mode_w;
+    *h = mode_h;
+}
+
+void platform_get_drawable_size(int *w, int *h)
+{
+    if (window)
+        SDL_GL_GetDrawableSize(window, w, h);
+    else {
+        *w = mode_w;
+        *h = mode_h;
+    }
+}
+
+void platform_swap(void)
+{
+    if (window)
+        SDL_GL_SwapWindow(window);
+}
+
+void platform_gl_init(void)
+{
+    if (window && gl && SDL_GL_MakeCurrent(window, gl) != 0)
+        rt_fatal(NULL, "SDL_GL_MakeCurrent: %s", SDL_GetError());
+}
+
+void platform_gl_release(void)
+{
+    if (window)
+        SDL_GL_MakeCurrent(window, NULL);
+}
+
+void platform_service_main(void)
+{
+    /* No main-thread servicing needed on Android (unlike macOS). */
+}
+
+void platform_shutdown(void)
+{
+    render_shutdown();
+    SDL_Quit();
+}
+
+void platform_show_cursor(int show)
+{
+    /* The SDL (host) cursor is never enabled on Android: there is no mouse
+     * pointer to show on a touch-only phone. NOTE (corrected 2026-12-06):
+     * the game's OWN cursor sprite is NOT suppressed by the render backend
+     * -- no backend suppression exists -- so the in-menu cursor sprite
+     * stays visible; its position is still tracked for hit-testing and
+     * the D-pad highlight. No platform-side suppression is invented here;
+     * hiding the sprite, if Ray wants it, is a backend change. */
+    (void)show;
+    SDL_ShowCursor(SDL_DISABLE);
+}
+
+static int mouse_capture_wanted;
+
+void platform_capture_mouse(int on)
+{
+    mouse_capture_wanted = on;
+    if (!window)
+        return;
+    /* Relative mouse mode (a Bluetooth / USB mouse); harmless on touch-only. */
+    SDL_SetWindowGrab(window, on ? SDL_TRUE : SDL_FALSE);
+    SDL_SetRelativeMouseMode(on ? SDL_TRUE : SDL_FALSE);
+}
+
+/* ---- mouse -------------------------------------------------------------- */
+
+/* Drawable pixels -> the game's logical menu coordinates, through the SAME
+ * transform the backend draws the menu with (render_backend_menu_transform:
+ * screen = game * scale + offset, uniform scale, both spaces y down).
+ * The inverse is game = (screen - offset) / scale, clamped to the game
+ * rect (mode_w x mode_h, the render target, 640x480). Before the first
+ * frame the transform is the identity (scale 1, offsets 0). Because the
+ * hit test uses this transform, a tap can only land inside the menu rect
+ * the backend drew -- taps on the side bars outside it activate nothing,
+ * and drawing and hit-testing cannot drift apart. */
+static void to_game(int dx, int dy, int32_t *gx, int32_t *gy)
+{
+    float scale, ox, oy;
+    render_backend_menu_transform(&scale, &ox, &oy);
+    if (scale <= 0.0f)
+        scale = 1.0f;
+    int x = (int)(((float)dx - ox) / scale);
+    int y = (int)(((float)dy - oy) / scale);
+    *gx = x < 0 ? 0 : x >= mode_w ? mode_w - 1 : x;
+    *gy = y < 0 ? 0 : y >= mode_h ? mode_h - 1 : y;
+}
+
+static void post_mouse_move(void)
+{
+    user32_post_message(0x0200, 0, ((uint32_t)g_mouse.y << 16) | ((uint32_t)g_mouse.x & 0xFFFFu));
+}
+
+/* SDL mouse events use window coordinates, while finger events above are
+ * normalized to the drawable. Convert mice to the same drawable space before
+ * applying the viewport/UI transform (important on HiDPI Android). */
+static void mouse_to_drawable(int wx, int wy, int *dx, int *dy)
+{
+    int ww = 0, wh = 0, dw = 0, dh = 0;
+    if (window)
+        SDL_GetWindowSize(window, &ww, &wh);
+    platform_get_drawable_size(&dw, &dh);
+    if (ww <= 0 || wh <= 0) {
+        *dx = wx;
+        *dy = wy;
+        return;
+    }
+    *dx = (int)((int64_t)wx * dw / ww);
+    *dy = (int)((int64_t)wy * dh / wh);
+}
+
+/* Relative mouse motion (looking), the cursor kept on the screen. */
+static void mouse_motion(int32_t mx, int32_t my)
+{
+    if (!mx && !my)
+        return;
+    g_mouse.dx += mx;
+    g_mouse.dy += my;
+    g_mouse.x += mx;
+    g_mouse.y += my;
+    if (g_mouse.x < 0) g_mouse.x = 0;
+    if (g_mouse.y < 0) g_mouse.y = 0;
+    if (g_mouse.x >= mode_w) g_mouse.x = mode_w - 1;
+    if (g_mouse.y >= mode_h) g_mouse.y = mode_h - 1;
+    post_mouse_move();
+}
+
+/* ---- on-screen touch buttons --------------------------------------------
+ * Ray's 1:1 design (reference image-416dfcc9.png).
+ * The platform builds the layout (drawable pixels) from one table of
+ * fractions, submits it once per presented frame with
+ * render_onscreen_buttons (drawn over the HUD by the renderer, bk_buttons
+ * style 1: thin white circle outlines + line icons, plain white text, no
+ * fill, no background, no glow), and hit-tests the same rects in the touch
+ * code.
+ *
+ * The buttons drive the game's own actions through igi_button_action()
+ * (runtime/src/igi_controls.c, OpenIGI defaults -- see the file header).
+ * There is NO pad-control key table in this file: no button goes through
+ * a pad control, and nothing here adds, replaces or rewrites bindings.
+ * HOLD vs TAP is this file's job (see android_button_set):
+ *   HOLD: the action is held while the finger is down (Fire, Aim, Menu,
+ *     joystick has no action).
+ *   TAP: one ~100 ms press per fresh finger-down (Reload, Jump, Use,
+ *     Weapon, Map, Sprint). The key is held for ~100 ms so the game's
+ *     30 Hz tick sees it (OpenIGI GamepadEdgeHoldMilliseconds); the
+ *     release is done by android_tap_tick() in front_touch(), even if the
+ *     finger already lifted, and a finger held past the deadline does NOT
+ *     re-press (the game toggles Sprint/Map on the press, so a hold must
+ *     not repeat).
+ *
+ * SPRINT is the one mapping NOT from OpenIGI (its TouchButton enum has no
+ * Sprint) and drives ToggleWalkRun as a TAP; each tap flips walk/run.
+ * Binoculars has an action but no button, and there is still no Peek /
+ * ZoomIn / ZoomOut / left-Fire button: Ray has not decided those, so they
+ * are pending his call, not invented here.
+ *
+ * FIRE / AIM mouse fallback (see android_button_drive): a fresh retail
+ * config binds Fire and AlternateFire to mouse buttons only, so they have
+ * no keyboard key and igi_action_press would do nothing. When
+ * igi_action_key resolves no key for the action, the button drives the
+ * real mouse button instead (pad_mouse_button: left = Fire, right = Aim).
+ * Decided per press from the resolved key -- never from an assumed
+ * binding-table device value -- and the chosen path is remembered until
+ * release so a press/release pair can never split across paths. */
+
+#define DIK_ESCAPE 0x01u      /* DirectInput code for Escape */
+#define TAP_HOLD_MS 100u     /* TAP buttons: hold the synthetic key ~100 ms */
+
+enum AndroidButtonId {
+    AB_MENU, AB_MAP, AB_STICK, AB_FIRE, AB_AIM, AB_SPRINT, AB_JUMP, AB_RELOAD, AB_USE, AB_WEAPON,
+    AB_COUNT
+};
+enum AndroidButtonKind { ABK_ACTION, ABK_KEY, ABK_STICK };
+typedef struct AndroidButtonDef {
+    uint8_t icon;       /* AND_ICON_* (render_backend.h), 0 = text only */
+    uint8_t pill;       /* text in a thin outline; 0 = bare text ("Map") */
+    uint8_t ring;       /* draw the thin circle outline around the icon (0 = bare icon: hamburger, joystick) */
+    const char *text;   /* "Map", or NULL for icon buttons */
+    float cx, cy;       /* centre, fractions of drawable width / height */
+    float d;            /* diameter, fraction of drawable height (0 = text-sized) */
+    int kind;           /* ABK_ACTION / ABK_KEY / ABK_STICK */
+    IgiButtonAction action;   /* ABK_ACTION: the game action (igi_controls.h) */
+    int mouse_button;   /* ABK_ACTION, Fire/Aim only: pad_mouse_button button when the action
+                           has no keyboard key (-1 = keyboard only, never a mouse button) */
+    int tap;            /* ABK_ACTION: 1 = TAP (~100 ms per fresh press), 0 = HOLD */
+    uint8_t dik;        /* ABK_KEY: the DirectInput code (Escape) */
+} AndroidButtonDef;
+/* Layout (landscape, fractions of the drawable), from the old repo's
+ * button table (measured 1:1 from the reference image-94cd741d.png, the
+ * snowy-mission phone shot) against Ray's 2026-12-06 screenshot
+ * image-416dfcc9.png (cropped 1280x720 -- absolute fractions cannot be
+ * read off the crop directly, so the table stands and the screenshot
+ * governs the arrangement). Hamburger top-left (bare lines, no ring);
+ * "Map" top-right (bare text); bottom-left joystick; right side a LARGE
+ * fire circle (diagonal bullet) with the aim crosshair above it, the
+ * door/use icon above that on the right edge at mid-height, and the jump
+ * figure below the aim; a small bottom-right cluster along the very
+ * bottom edge (next weapon, reload, sprint). Fire is the largest button.
+ *
+ * NOTE -- joystick size: the task text calls the joystick a "large
+ * circle", but the old measured table has it small (d 0.063 of drawable
+ * height, ~68 px on a 1080p drawable, vs Fire 0.133). The table value is
+ * kept -- it was measured 1:1 from the earlier reference -- and the
+ * discrepancy is flagged for Ray to confirm on device; if the joystick
+ * reads small next to Fire, grow d (0.10-0.12 keeps it below Fire).
+ *
+ * The table is const: the layout is fixed at the 1:1 defaults.
+ * android_buttons_layout() reads this table, so the layout, hit-testing
+ * and drawing all agree. */
+static const AndroidButtonDef android_buttons[AB_COUNT] = {
+    /*                          icon                    pill ring text    cx      cy      d       kind        action                 mouse tap dik */
+    { AND_ICON_HAMBURGER, 0, 0, NULL,   0.030f, 0.061f, 0.050f, ABK_KEY,   0,                   -1,   0, DIK_ESCAPE },   /* menu */
+    { AND_ICON_NONE,      0, 0, "Map",  0.927f, 0.073f, 0.0f,   ABK_ACTION, IGI_BUTTON_MAP,    -1,   1, 0 },          /* map */
+    { AND_ICON_STICK,     0, 0, NULL,   0.139f, 0.877f, 0.063f, ABK_STICK, 0,                   -1,   0, 0 },          /* joystick */
+    { AND_ICON_BULLET,    0, 1, NULL,   0.867f, 0.758f, 0.133f, ABK_ACTION, IGI_BUTTON_FIRE,    0,   0, 0 },          /* fire */
+    { AND_ICON_CROSSHAIR, 0, 1, NULL,   0.961f, 0.645f, 0.093f, ABK_ACTION, IGI_BUTTON_AIM,     1,   0, 0 },          /* aim */
+    { AND_ICON_RUN,       0, 1, NULL,   0.920f, 0.947f, 0.085f, ABK_ACTION, IGI_BUTTON_SPRINT, -1,   1, 0 },          /* sprint */
+    { AND_ICON_JUMP,      0, 1, NULL,   0.970f, 0.795f, 0.079f, ABK_ACTION, IGI_BUTTON_JUMP,   -1,   1, 0 },          /* jump */
+    { AND_ICON_RELOAD,    0, 1, NULL,   0.855f, 0.948f, 0.079f, ABK_ACTION, IGI_BUTTON_RELOAD, -1,   1, 0 },          /* reload */
+    { AND_ICON_USE,       0, 1, NULL,   0.962f, 0.493f, 0.086f, ABK_ACTION, IGI_BUTTON_USE,    -1,   1, 0 },          /* use */
+    { AND_ICON_WEAPON,    0, 1, NULL,   0.798f, 0.947f, 0.079f, ABK_ACTION, IGI_BUTTON_WEAPON, -1,   1, 0 },          /* weapon */
+};
+
+typedef struct AndroidButtonRect {
+    float x, y, w, h;   /* drawable pixels (hit rect; also what bk_buttons draws) */
+    float cx, cy;       /* centre, drawable pixels */
+} AndroidButtonRect;
+static AndroidButtonRect android_rects[AB_COUNT];
+static uint8_t android_btn_held[AB_COUNT];   /* the button is currently driven down */
+static uint8_t android_btn_want[AB_COUNT];   /* a finger is on the button this frame */
+static uint8_t android_btn_via_mouse[AB_COUNT];  /* this press drives the mouse button, not the key */
+static uint8_t tap_pending[AB_COUNT];        /* a TAP release is due (deadline below) */
+static uint32_t tap_deadline_ms[AB_COUNT];
+static int android_stick_finger = -1;          /* finger id driving the joystick */
+static float android_stick_kx, android_stick_ky;   /* joystick knob offset from centre, px */
+
+/* Fill android_rects from the table for the current drawable. Cheap; called
+ * once per frame and once per input pump so the two always agree. */
+static void android_buttons_layout(void)
+{
+    int dw, dh;
+    platform_get_drawable_size(&dw, &dh);
+    if (dw <= 0 || dh <= 0) {
+        dw = 640;
+        dh = 480;
+    }
+    float px = (float)dh / 181.0f;   /* same glyph scale as bk_buttons */
+    for (int i = 0; i < AB_COUNT; i++) {
+        const AndroidButtonDef *d = &android_buttons[i];
+        float cx = d->cx * (float)dw, cy = d->cy * (float)dh;
+        float w, h;
+        if (d->d > 0.0f) {
+            w = h = d->d * (float)dh;
+        } else {
+            /* Text button: the rect is the text plus padding (the hit area;
+             * the text is centred in it, the pill outline follows the rect). */
+            float tw = ((float)strlen(d->text) * 4.0f - 1.0f) * px;
+            float pad = (d->pill ? 2.5f : 2.0f) * px;
+            w = tw + 2.0f * pad;
+            h = 5.0f * px + 2.0f * pad;
+        }
+        android_rects[i].x = cx - w * 0.5f;
+        android_rects[i].y = cy - h * 0.5f;
+        android_rects[i].w = w;
+        android_rects[i].h = h;
+        android_rects[i].cx = cx;
+        android_rects[i].cy = cy;
+    }
+}
+
+/* 1 when this button is in the currently visible set. The single source of
+ * truth, used by both the drawing and the hit-testing, so a button can never
+ * be drawn but untappable or tappable but invisible. Map only while the map
+ * computer is up, the full set in gameplay, nothing in the menus. */
+static int android_button_visible(int id)
+{
+    if (igi_computer_active())
+        return id == AB_MAP;
+    if (pad_in_gameplay())
+        return 1;
+    return 0;
+}
+
+/* The action names igi_controls.c resolves (its button_action_name table),
+ * for Fire/Aim only: the two actions a fresh retail config binds to mouse
+ * buttons, so the platform checks for a keyboard key before deciding the
+ * path. Kept in sync with runtime/src/igi_controls.c by hand -- only the
+ * two names are duplicated, and only to ask igi_action_key. */
+static const char *android_action_name(IgiButtonAction action)
+{
+    switch (action) {
+    case IGI_BUTTON_FIRE: return "Fire";
+    case IGI_BUTTON_AIM: return "AlternateFire";
+    default: return NULL;
+    }
+}
+
+/* Drive one button's action down (down = 1) or up (down = 0). The path for
+ * Fire/Aim is decided on the press and remembered until the release, so a
+ * press/release pair can never split across the keyboard and mouse paths
+ * if the bindings change mid-press. */
+static void android_button_drive(int id, int down)
+{
+    const AndroidButtonDef *d = &android_buttons[id];
+    switch (d->kind) {
+    case ABK_ACTION: {
+        if (d->mouse_button >= 0) {
+            if (down) {
+                /* Fire / Aim: keyboard key first; no key (fresh retail
+                 * config: mouse-bound only) -> the real mouse button. */
+                const char *name = android_action_name(d->action);
+                uint32_t bit = name ? igi_action_bit(name) : 0;
+                uint8_t key = bit ? igi_action_key(bit) : 0;
+                android_btn_via_mouse[id] = key ? 0 : 1;
+            }
+            if (android_btn_via_mouse[id])
+                pad_mouse_button(d->mouse_button, down);
+            else
+                igi_button_action(d->action, down);
+        } else {
+            igi_button_action(d->action, down);
+        }
+        break;
+    }
+    case ABK_KEY:
+        /* Menu: Escape, the game's own pause key. A plain
+         * keyboard key, not a pad control. */
+        pad_key(d->dik, down);
+        break;
+    default:   /* ABK_STICK: no press action; the deflection drives movement */
+        break;
+    }
+}
+
+/* Press or release a button (edge-triggered: only on change of finger
+ * presence), driving its action. TAP buttons fire once per fresh
+ * finger-down and are released by android_tap_tick() after ~100 ms; HOLD
+ * buttons follow the finger. */
+static void android_button_set(int id, int down)
+{
+    if (id < 0 || id >= AB_COUNT)
+        return;
+    const AndroidButtonDef *d = &android_buttons[id];
+    int was_want = android_btn_want[id];
+    android_btn_want[id] = down ? 1 : 0;
+    if (d->tap) {
+        if (down && !was_want) {
+            android_btn_held[id] = 1;
+            tap_deadline_ms[id] = SDL_GetTicks() + TAP_HOLD_MS;
+            tap_pending[id] = 1;
+            android_button_drive(id, 1);
+        }
+        /* The lift is a no-op here: android_tap_tick() releases the key
+         * at the deadline even if the finger already lifted, and a finger
+         * held past the deadline does not re-press. */
+        return;
+    }
+    if (down == android_btn_held[id])
+        return;
+    android_btn_held[id] = (uint8_t)down;
+    android_button_drive(id, down);
+}
+
+/* Release TAP buttons whose ~100 ms hold has expired. Called every pump
+ * from front_touch(), before the touch-mode dispatch. */
+static void android_tap_tick(void)
+{
+    uint32_t now = SDL_GetTicks();
+    for (int i = 0; i < AB_COUNT; i++) {
+        if (!tap_pending[i])
+            continue;
+        if ((int32_t)(now - tap_deadline_ms[i]) < 0)
+            continue;   /* not due yet (signed compare: SDL_GetTicks wraps) */
+        tap_pending[i] = 0;
+        if (android_btn_held[i]) {
+            android_btn_held[i] = 0;
+            android_button_drive(i, 0);
+        }
+    }
+}
+
+/* Let go of every button at once (mode change, or the game leaving
+ * gameplay). Forces the release even for TAP buttons whose deadline has
+ * not passed yet -- a mode change must never leave a key held. */
+static void android_buttons_release_all(void)
+{
+    for (int i = 0; i < AB_COUNT; i++) {
+        android_btn_want[i] = 0;
+        tap_pending[i] = 0;
+        if (android_btn_held[i]) {
+            android_btn_held[i] = 0;
+            android_button_drive(i, 0);
+        }
+    }
+    android_stick_finger = -1;
+    android_stick_kx = android_stick_ky = 0.0f;
+}
+
+/* Fill one ButtonsCmd entry from the table + layout + held state. */
+static void android_button_to_cmd(int id, OnscreenButton *b)
+{
+    const AndroidButtonDef *d = &android_buttons[id];
+    const AndroidButtonRect *r = &android_rects[id];
+    memset(b, 0, sizeof(*b));
+    b->x = r->x;
+    b->y = r->y;
+    b->w = r->w;
+    b->h = r->h;
+    b->pressed = android_btn_held[id];
+    b->style = 1;
+    b->icon = d->icon;
+    b->pill = d->pill;
+    b->ring = d->ring;
+    if (d->text)
+        strncpy(b->text, d->text, sizeof(b->text) - 1);
+    if (id == AB_STICK) {
+        b->kx = android_stick_kx;
+        b->ky = android_stick_ky;
+    }
+}
+
+/* Called once per presented frame (render_gl.c, next to the Vita's hook):
+ * submit this frame's buttons to the renderer. Map only while the map
+ * computer is up (so it can be tapped to close it), the full set in
+ * gameplay, nothing in the menus. */
+void platform_android_draw_overlays(void)
+{
+    if (!onscreen_buttons_on)
+        return;
+    android_buttons_layout();
+    ButtonsCmd c;
+    memset(&c, 0, sizeof(c));
+    for (int i = 0; i < AB_COUNT && c.n < BUTTONS_MAX; i++) {
+        if (!android_button_visible(i))
+            continue;
+        android_button_to_cmd(i, &c.b[c.n]);
+        c.n++;
+    }
+    if (c.n > 0)
+        render_onscreen_buttons(&c);
+}
+
+/* ---- touchscreen (Android-native layer: adapter only) ------------------
+ * The gesture/mapping work lives in shim/src/android_touch.c (pure C, no
+ * SDL, proven by tools/android_touch_harness). This section only adapts:
+ * SDL finger events go straight into the layer (handle_event), one
+ * AtFrame is built per pump (button rects, live menu widgets, game
+ * cursor, menu transform), and the AtOut events are applied through the
+ * game's own sinks (android_button_set for buttons -- TAP/HOLD and the
+ * Fire/Aim mouse fallback live there -- pad_key, mouse_motion,
+ * pad_mouse_button, igi_menu_focus_widget / igi_menu_activate_widget).
+ * The virtual stick's movement wants are published for platform_pump,
+ * which merges them into the movement pad controls. */
+
+static uint8_t vstick_want[4];   /* touch stick wants, up/down/left/right */
+
+/* Apply one AtOut from the touch layer. */
+static void at_apply(const AtOut *out)
+{
+    for (int i = 0; i < out->n_events; i++) {
+        const AtEvent *e = &out->ev[i];
+        switch (e->kind) {
+        case AT_EV_BUTTON:
+            android_button_set(e->a, e->b);
+            break;
+        case AT_EV_KEY:
+            pad_key((uint8_t)e->a, e->b);
+            break;
+        case AT_EV_MOUSE_MOVE:
+            mouse_motion(e->a, e->b);
+            break;
+        case AT_EV_MOUSE_BUTTON:
+            pad_mouse_button(e->a, e->b);
+            break;
+        case AT_EV_MENU_FOCUS:
+            igi_menu_focus_widget(e->a);
+            break;
+        case AT_EV_MENU_ACTIVATE:
+            igi_menu_activate_widget(e->w);
+            break;
+        }
+    }
+    android_stick_kx = out->stick_kx;
+    android_stick_ky = out->stick_ky;
+    memcpy(vstick_want, out->stick_want, sizeof(vstick_want));
+}
+
+/* Fill one AtFrame for this pump. */
+static void at_build_frame(AtFrame *in, AtMode mode)
+{
+    memset(in, 0, sizeof(*in));
+    int dw, dh;
+    platform_get_drawable_size(&dw, &dh);
+    in->dw = dw;
+    in->dh = dh;
+    in->mode = mode;
+    in->buttons_on = onscreen_buttons_on;
+    in->split_mode = touch_mode == PAD_TOUCH_SPLIT;
+    float scale, ox, oy;
+    render_backend_menu_transform(&scale, &ox, &oy);
+    in->menu_scale = scale;
+    in->menu_ox = ox;
+    in->menu_oy = oy;
+    int32_t cx, cy;
+    if (igi_menu_cursor(&cx, &cy)) {
+        in->cursor_x = cx;
+        in->cursor_y = cy;
+    } else {
+        in->cursor_x = g_mouse.x;
+        in->cursor_y = g_mouse.y;
+    }
+    in->capturing_key = pad_capturing_key();
+    if (onscreen_buttons_on) {
+        android_buttons_layout();
+        for (int i = 0; i < AB_COUNT && in->n_buttons < AT_MAX_BUTTONS; i++) {
+            AtButton *b = &in->buttons[in->n_buttons++];
+            b->id = i;
+            b->x = android_rects[i].x;
+            b->y = android_rects[i].y;
+            b->w = android_rects[i].w;
+            b->h = android_rects[i].h;
+            b->cx = android_rects[i].cx;
+            b->cy = android_rects[i].cy;
+            b->visible = android_button_visible(i);
+            b->is_stick = (i == AB_STICK);
+            b->is_fire = (i == AB_FIRE);
+        }
+    }
+    if (mode != AT_MODE_GAMEPLAY) {
+        int focus = -1;
+        IgiMenuWidget v[64];
+        int n = igi_menu_widgets(v, 64, &focus);
+        for (int i = 0; i < n && in->n_widgets < AT_MAX_WIDGETS; i++) {
+            AtWidget *w = &in->widgets[in->n_widgets++];
+            w->x = v[i].x;
+            w->y = v[i].y;
+            w->w = v[i].w;
+            w->h = v[i].h;
+            w->index = v[i].index;
+            w->widget = v[i].widget;
+            w->is_value = v[i].is_value;
+            w->is_dialog = v[i].is_dialog;
+        }
+    }
+}
+
+static void front_touch(void)
+{
+    /* Release TAP buttons whose ~100 ms hold has expired (see
+     * android_button_set / android_tap_tick). Runs even with touch off. */
+    android_tap_tick();
+    if (!front_touch_on)
+        return;
+    /* Mode: 0 = menus / map computer, 1 = gameplay.
+     * The computer shows only Map (tap it to close the map); gameplay
+     * shows the full set. */
+    int computer = igi_computer_active();
+    int32_t menu_cursor_x = 0, menu_cursor_y = 0;
+    int menu_open = !computer && igi_menu_cursor(&menu_cursor_x, &menu_cursor_y);
+    int mode;
+    /* Pausing does not change the guest's gameplay state. When a menu window
+     * is open over gameplay (pause/options/mission dialogs), route touch to
+     * its click path instead of treating it as camera aim. */
+    if (!computer && pad_in_gameplay() && !menu_open)
+        mode = 1;
+    else
+        mode = 0;
+    /* On a change of mode, let go of anything the old mode held and forget
+     * its touch, so nothing sticks and the new mode starts fresh. */
+    static int last_mode = -1;
+    if (mode != last_mode) {
+        if (at_mouse_button_held())
+            pad_mouse_button(0, 0);
+        int dik = at_arrow_key_held();
+        if (dik)
+            pad_key((uint8_t)dik, 0);
+        at_reset();
+        android_buttons_release_all();
+        last_mode = mode;
+    }
+    AtFrame in;
+    AtOut out;
+    at_build_frame(&in, mode == 1 ? AT_MODE_GAMEPLAY :
+                        (computer ? AT_MODE_COMPUTER : AT_MODE_MENU));
+    at_poll(&in, &out);
+    at_apply(&out);
+}
+
+/* The touch virtual stick's movement directions. platform_pump merges
+ * the touch stick's wants into these four pad controls (cstick_held
+ * latches one press per direction; pad_control is not reference counted). */
+static const PadControl stick_controls[4] = { PAD_LSTICK_UP, PAD_LSTICK_DOWN, PAD_LSTICK_LEFT, PAD_LSTICK_RIGHT };
+static uint8_t cstick_held[4];
+
+/* ---- events ------------------------------------------------------------- */
+
+static void handle_key_event(const SDL_Event *e)
+{
+    int down = e->type == SDL_KEYDOWN;
+    /* P2-5: the Android BACK key is exactly one Escape. SDL delivers it
+     * as one SDL_KEYDOWN / SDL_KEYUP pair (SDL_SCANCODE_AC_BACK) and
+     * consumes the event in SDLActivity.handleKeyEvent, so the system
+     * never also fires onBackPressed -- but the fresh code mapped the
+     * scancode to nothing (platform_sdl_to_dik returns 0 for it), so BACK
+     * did nothing at all. platform_key posts the key the way a real
+     * keyboard Escape does (DirectInput state + buffer + Win32 messages);
+     * the !repeat guard keeps a held BACK from re-opening/re-closing the
+     * pause menu. BACK in gameplay opens pause once; BACK in pause closes
+     * it once; BACK on the main menu is the game's own Escape (no
+     * unexpected exit -- the game handles it). */
+    if (e->key.keysym.scancode == SDL_SCANCODE_AC_BACK) {
+        if (!e->key.repeat)
+            platform_key(DIK_ESCAPE, down);
+        return;
+    }
+    uint8_t dik = platform_sdl_to_dik(e->key.keysym.scancode);
+    if (dik && !e->key.repeat) {
+        g_key_state[dik] = down ? 0x80 : 0;
+        platform_push_key(dik, down);
+    }
+    uint32_t vk = platform_sdl_to_vk(e->key.keysym.scancode);
+    if (vk) {
+        uint32_t lparam = 1u | ((uint32_t)(dik & 0x7F) << 16) | (dik & 0x80 ? 1u << 24 : 0u);
+        if (!down)
+            lparam |= 0xC0000000u;
+        else if (e->key.repeat)
+            lparam |= 0x40000000u;
+        int sys = (e->key.keysym.mod & KMOD_ALT) != 0;
+        user32_post_message(down ? (sys ? 0x0104u : 0x0100u) : (sys ? 0x0105u : 0x0101u), vk, lparam);
+        if (down && (vk == 0x08 || vk == 0x0D || vk == 0x1B || vk == 0x09))
+            user32_post_message(0x0102, vk, lparam);
+    }
+}
+
+static void handle_event(const SDL_Event *e)
+{
+    static int no_host_input = -1;
+    if (no_host_input < 0)
+        no_host_input = bench_enabled();
+    if (no_host_input && e->type != SDL_QUIT && e->type != SDL_APP_TERMINATING &&
+        e->type != SDL_APP_WILLENTERBACKGROUND && e->type != SDL_APP_DIDENTERFOREGROUND)
+        return;
+    switch (e->type) {
+    case SDL_QUIT:
+        user32_post_message(0x0010, 0, 0);   /* WM_CLOSE */
+        break;
+    case SDL_APP_TERMINATING:
+        rt_log("android: terminating");
+        platform_shutdown();
+        exit(0);
+        break;
+    case SDL_APP_WILLENTERBACKGROUND:
+        if (!atomic_exchange(&g_suspended, 1)) {
+            rt_log("android: backgrounded -- pausing");
+            dsound_audio_pause(1);
+        }
+        break;
+    case SDL_APP_DIDENTERFOREGROUND:
+        if (atomic_exchange(&g_suspended, 0)) {
+            rt_log("android: foregrounded -- continuing");
+            dsound_audio_pause(0);
+        }
+        break;
+    case SDL_APP_LOWMEMORY:
+        rt_log("android: low memory warning");
+        break;
+    case SDL_KEYDOWN:
+    case SDL_KEYUP:
+        handle_key_event(e);
+        break;
+    case SDL_TEXTINPUT:
+        for (const unsigned char *p = (const unsigned char *)e->text.text; *p; p++)
+            if (*p >= 0x20 && *p < 0x80)
+                user32_post_message(0x0102, *p, 1);
+        break;
+    case SDL_MOUSEMOTION:
+        {
+            int dx, dy, dw, dh, ww, wh;
+            mouse_to_drawable(e->motion.x, e->motion.y, &dx, &dy);
+            g_mouse.dx += e->motion.xrel;
+            g_mouse.dy += e->motion.yrel;
+            if (window) {
+                SDL_GetWindowSize(window, &ww, &wh);
+                platform_get_drawable_size(&dw, &dh);
+                if (ww > 0 && wh > 0) {
+                    g_mouse.dx += (int)((int64_t)e->motion.xrel * dw / ww) - e->motion.xrel;
+                    g_mouse.dy += (int)((int64_t)e->motion.yrel * dh / wh) - e->motion.yrel;
+                }
+            }
+            to_game(dx, dy, &g_mouse.x, &g_mouse.y);
+        }
+        user32_post_message(0x0200, 0, ((uint32_t)g_mouse.y << 16) | ((uint32_t)g_mouse.x & 0xFFFFu));
+        break;
+    case SDL_MOUSEBUTTONDOWN:
+    case SDL_MOUSEBUTTONUP: {
+        int down = e->type == SDL_MOUSEBUTTONDOWN;
+        int b = e->button.button == SDL_BUTTON_LEFT ? 0 : e->button.button == SDL_BUTTON_RIGHT ? 1 :
+                e->button.button == SDL_BUTTON_MIDDLE ? 2 : 3;
+        g_mouse.buttons[b] = down ? 0x80 : 0;
+        int dx, dy;
+        mouse_to_drawable(e->button.x, e->button.y, &dx, &dy);
+        to_game(dx, dy, &g_mouse.x, &g_mouse.y);
+        static const uint32_t msgs[3][2] = { { 0x0202, 0x0201 }, { 0x0205, 0x0204 }, { 0x0208, 0x0207 } };
+        if (b < 3)
+            user32_post_message(msgs[b][down], 0, ((uint32_t)g_mouse.y << 16) | ((uint32_t)g_mouse.x & 0xFFFFu));
+        break;
+    }
+    case SDL_MOUSEWHEEL:
+        g_mouse.dz += e->wheel.y * 120;
+        break;
+    case SDL_FINGERDOWN: {
+        int dw, dh;
+        platform_get_drawable_size(&dw, &dh);
+        at_finger_down(e->tfinger.fingerId, e->tfinger.x, e->tfinger.y, dw, dh);
+        break;
+    }
+    case SDL_FINGERMOTION: {
+        int dw, dh;
+        platform_get_drawable_size(&dw, &dh);
+        at_finger_move(e->tfinger.fingerId, e->tfinger.x, e->tfinger.y, dw, dh);
+        break;
+    }
+    case SDL_FINGERUP:
+        at_finger_up(e->tfinger.fingerId);
+        break;
+    case SDL_WINDOWEVENT:
+        if (e->window.event == SDL_WINDOWEVENT_FOCUS_GAINED) {
+            user32_post_message(0x001C, 1, 0);   /* WM_ACTIVATEAPP */
+            user32_post_message(0x0006, 1, 0);   /* WM_ACTIVATE */
+        } else if (e->window.event == SDL_WINDOWEVENT_FOCUS_LOST) {
+            memset(g_key_state, 0, sizeof(g_key_state));
+        }
+        break;
+    default:
+        break;
+    }
+}
+
+void platform_pump(void)
+{
+    android_power_checkpoint();   /* park the loop while suspended */
+    platform_scripted_input();
+    if (bench_enabled())
+        return;   /* the benchmark drives the game; real input would disturb it */
+    SDL_Event e;
+    while (SDL_PollEvent(&e))
+        handle_event(&e);
+
+    /* Touch: the Android-native layer (front_touch above) runs every
+     * pump from the finger table it owns. */
+    front_touch();
+    /* Retire lifted fingers only after front_touch has consumed this frame's
+     * report. The next poll then runs the normal release/tap path. */
+    at_poll_end();
+
+
+    /* Touch virtual stick: the on-screen joystick's movement wants
+     * (vstick_want, published by the touch layer) drive the four
+     * movement pad controls, one press per direction (cstick_held
+     * latch; pad_control is not reference counted). */
+    for (int i = 0; i < 4; i++) {
+        uint8_t w = vstick_want[i];
+        if (w != cstick_held[i]) {
+            cstick_held[i] = w;
+            pad_control(stick_controls[i], w);
+        }
+    }
+}
+
+void platform_wait(void)
+{
+    SDL_Event e;
+    if (SDL_WaitEventTimeout(&e, 10))
+        handle_event(&e);
+    platform_pump();
+}
+
+#endif
