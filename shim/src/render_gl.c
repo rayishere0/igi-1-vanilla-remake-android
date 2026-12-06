@@ -240,12 +240,10 @@ static int z_remap = 1;
 
 static void load_aspect_setting(void)
 {
-    /* Aspect comes from the central settings store (vita_settings.c), which owns
-     * igi.cfg: keep = 4:3 with bars, fill = stretch to the display. IGI_ASPECT
-     * on the desktop still overrides it for quick tests. The diagnostic-only
-     * zremap/cull keys are read here from the file directly (they are not part
-     * of the options screen). */
-    aspect_fill = !vita_settings_aspect_keep();
+    /* Always fill the display: no black bars, native-resolution
+     * gameplay, and no 16:9/4:3 setting to fiddle with. The menu
+     * background stretches to fill the void. */
+    aspect_fill = 1;
     const char *v = getenv("IGI_ASPECT");
     const char *cv = getenv("IGI_CULL");
 #if defined(__vita__)

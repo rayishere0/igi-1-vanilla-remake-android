@@ -427,7 +427,7 @@ static void mouse_motion(int32_t mx, int32_t my)
 #define TAP_HOLD_MS 100u     /* TAP buttons: hold the synthetic key ~100 ms */
 
 enum AndroidButtonId {
-    AB_MENU, AB_MAP, AB_STICK, AB_FIRE, AB_AIM, AB_SPRINT, AB_JUMP, AB_RELOAD, AB_USE, AB_WEAPON,
+    AB_MENU, AB_MAP, AB_STICK, AB_FIRE, AB_AIM, AB_SPRINT, AB_JUMP, AB_RELOAD, AB_USE, AB_WEAPON, AB_CROUCH,
     AB_COUNT
 };
 enum AndroidButtonKind { ABK_ACTION, ABK_KEY, ABK_STICK };
@@ -479,6 +479,7 @@ static const AndroidButtonDef android_buttons[AB_COUNT] = {
     { AND_ICON_RELOAD,    0, 1, NULL,   0.855f, 0.948f, 0.079f, ABK_ACTION, IGI_BUTTON_RELOAD, -1,   1, 0 },          /* reload */
     { AND_ICON_USE,       0, 1, NULL,   0.962f, 0.493f, 0.086f, ABK_ACTION, IGI_BUTTON_USE,    -1,   1, 0 },          /* use */
     { AND_ICON_WEAPON,    0, 1, NULL,   0.798f, 0.947f, 0.079f, ABK_ACTION, IGI_BUTTON_WEAPON, -1,   1, 0 },          /* weapon */
+    { AND_ICON_NONE,      0, 0, "Crouch", 0.710f, 0.947f, 0.079f, ABK_ACTION, IGI_BUTTON_CROUCH, -1,   1, 0 },          /* crouch */
 };
 
 typedef struct AndroidButtonRect {
@@ -826,19 +827,22 @@ static int raw_menu_active(void)
     return !pad_in_gameplay();
 }
 
-/* Place the game's mouse cursor at a touch point (normalised 0..1
- * across the drawable), in game coords. The menus move their cursor
- * by relative DirectInput motion, so feed them the delta from where
- * the cursor is (game cursor + motion not yet read) to the tap point,
- * the way the controls screen does (list_cursor_to in pad_input.c).
- * Also sets the Win32 mouse position (g_mouse) and posts WM_MOUSEMOVE,
- * so a button press lands at the tap point too. */
 static void raw_menu_place(float nx, float ny)
 {
     int dw, dh;
     platform_get_drawable_size(&dw, &dh);
     int32_t gx, gy;
     to_game((int)(nx * (float)dw), (int)(ny * (float)dh), &gx, &gy);
+    /* Relative delta only, like the Vita front touch: the game's menu
+     * cursor moves by relative DirectInput motion, so feed it the
+     * delta from where the cursor is (game cursor + motion not yet
+     * read) to the tap point. Do NOT post WM_MOUSEMOVE as well --
+     * posting it double-applies the move and overshoots (that was
+     * the stutter), and do NOT write the cursor directly (the game
+     * overwrites it from its own cursor each tick, so a direct
+     * write is undone and flickers). The Win32 mouse position
+     * (g_mouse) is still set, so a button press lands at the tap
+     * point. */
     int32_t cx, cy;
     if (igi_menu_cursor(&cx, &cy)) {
         cx += g_mouse.dx;
@@ -851,7 +855,6 @@ static void raw_menu_place(float nx, float ny)
     g_mouse.dy += gy - cy;
     g_mouse.x = gx;
     g_mouse.y = gy;
-    post_mouse_move();
 }
 
 static void front_touch(void)
