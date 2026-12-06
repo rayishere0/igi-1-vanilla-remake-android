@@ -74,19 +74,24 @@ static void fit_2d_rect(int vx, int vy, int vw, int vh, int *ox, int *oy, int *o
 
 /* The menu transform (see render_backend.h): game coords (y down) to
  * drawable pixels (y down), uniform scale, via the same fitted rect. */
-void render_backend_menu_transform(float *scale, float *offset_x, float *offset_y)
+void render_backend_menu_transform(float *scale_x, float *scale_y, float *offset_x, float *offset_y)
 {
-    int rx = B.vp_x, ry = B.vp_y, rw = B.vp_w, rh = B.vp_h;
-    fit_2d_rect(B.vp_x, B.vp_y, B.vp_w, B.vp_h, &rx, &ry, &rw, &rh);
-    if (B.rt_w <= 0 || B.rt_h <= 0 || rw <= 0 || rh <= 0) {
-        *scale = 1.0f;
+    /* B.vp is already the rect the game is drawn in (update_letterbox
+     * computed it: fill = whole drawable, keep = pillarboxed). Do NOT
+     * re-fit it here — fit_2d_rect would re-impose pillarbox on a
+     * stretched (fill) viewport and the touch hit-test would drift
+     * away from the drawn menu. */
+    if (B.rt_w <= 0 || B.rt_h <= 0 || B.vp_w <= 0 || B.vp_h <= 0) {
+        *scale_x = 1.0f;
+        *scale_y = 1.0f;
         *offset_x = 0.0f;
         *offset_y = 0.0f;
         return;
     }
-    *scale = (float)rw / (float)B.rt_w;
-    *offset_x = (float)rx;
-    *offset_y = (float)(B.fb_h - (ry + rh));   /* GL rect is y up; the transform is y down */
+    *scale_x = (float)B.vp_w / (float)B.rt_w;
+    *scale_y = (float)B.vp_h / (float)B.rt_h;
+    *offset_x = (float)B.vp_x;
+    *offset_y = (float)(B.fb_h - (B.vp_y + B.vp_h));   /* GL rect is y up; the transform is y down */
 }
 
 

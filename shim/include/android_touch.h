@@ -103,7 +103,8 @@ typedef struct {
     AtWidget widgets[AT_MAX_WIDGETS];
     int32_t cursor_x, cursor_y; /* game's menu cursor, game coords */
     int capturing_key;      /* controls screen waiting for a key: no clicks */
-    float menu_scale;       /* menu transform scale (screen = game*scale+off) */
+    float menu_scale;       /* menu transform scale X (screen = game*scale+off) */
+    float menu_scale_y;     /* menu transform scale Y (may differ: stretched fill) */
     float menu_ox, menu_oy; /* menu transform offsets, drawable pixels */
 } AtFrame;
 
@@ -155,5 +156,11 @@ void at_poll_end(void);
  * movement does not cut out while the thumb is still visibly deflected
  * on the way back. `held` is the direction's latched state. */
 int at_stick_dir_hold(uint8_t *held, float along, float radius, float engage_floor);
+
+/* Debug exports for platform_android.c diagnostic logging. */
+extern int at_dbg_tap_seen;
+extern int32_t at_dbg_tap_gx, at_dbg_tap_gy;
+extern int at_dbg_tap_hit;
+void at_dbg_finger_state(int *active_down, int *active_released);
 
 #endif /* ANDROID_TOUCH_H */

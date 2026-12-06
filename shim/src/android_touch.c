@@ -97,6 +97,10 @@ typedef struct {
 
 static AtFinger fingers[AT_MAX_FINGERS];
 
+int at_dbg_tap_seen = 0;
+int32_t at_dbg_tap_gx = 0, at_dbg_tap_gy = 0;
+int at_dbg_tap_hit = 0;
+
 static AtFinger *finger_find(int64_t id)
 {
     for (int i = 0; i < AT_MAX_FINGERS; i++)
@@ -173,6 +177,17 @@ void at_poll_end(void)
             fingers[i].active = 0;
 }
 
+void at_dbg_finger_state(int *active_down, int *active_released)
+{
+    int d = 0, r = 0;
+    for (int i = 0; i < AT_MAX_FINGERS; i++) {
+        if (fingers[i].active && !fingers[i].released) d++;
+        if (fingers[i].active && fingers[i].released) r++;
+    }
+    *active_down = d;
+    *active_released = r;
+}
+
 /* ---- shared helpers --------------------------------------------------- */
 
 int at_stick_dir_hold(uint8_t *held, float along, float radius, float engage_floor)
@@ -210,9 +225,10 @@ static float look_scale(const AtFrame *in)
  * draws with (screen = game * scale + offset). Clamped to 640x480. */
 static void to_game(const AtFrame *in, int dx, int dy, int32_t *gx, int32_t *gy)
 {
-    float scale = in->menu_scale > 0.0f ? in->menu_scale : 1.0f;
-    int x = (int)(((float)dx - in->menu_ox) / scale);
-    int y = (int)(((float)dy - in->menu_oy) / scale);
+    float sx = in->menu_scale > 0.0f ? in->menu_scale : 1.0f;
+    float sy = in->menu_scale_y > 0.0f ? in->menu_scale_y : sx;
+    int x = (int)(((float)dx - in->menu_ox) / sx);
+    int y = (int)(((float)dy - in->menu_oy) / sy);
     *gx = x < 0 ? 0 : x >= 640 ? 639 : x;
     *gy = y < 0 ? 0 : y >= 480 ? 479 : y;
 }
@@ -643,7 +659,10 @@ static void menu_poll(const AtFrame *in, AtOut *out, int computer)
                 int32_t gx, gy;
                 to_game(in, (int)fingers[i].x, (int)fingers[i].y, &gx, &gy);
                 if (!computer) {
-                    menu_tap_activate(in, out, gx, gy);
+                    at_dbg_tap_seen = 1;
+                    at_dbg_tap_gx = gx;
+                    at_dbg_tap_gy = gy;
+                    at_dbg_tap_hit = menu_tap_activate(in, out, gx, gy);
                 } else {
                     /* Computer: converge the pointer on the tap, click on
                      * arrival (deferred click below). */

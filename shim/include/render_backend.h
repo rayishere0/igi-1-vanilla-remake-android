@@ -169,18 +169,18 @@ void bk_take_timing(uint64_t *state_us, uint64_t *gl_us);
 /* The menu transform: how the backend maps game coordinates to drawable
  * pixels, and how the platform must map a touch back to game coordinates.
  *
- *   screen_x = game_x * (*scale) + (*offset_x)
- *   screen_y = game_y * (*scale) + (*offset_y)
+ *   screen_x = game_x * (*scale_x) + (*offset_x)
+ *   screen_y = game_y * (*scale_y) + (*offset_y)
  *
  * Both spaces are y DOWN from the top-left; game space is 0..rt_w by
  * 0..rt_h (the render target, e.g. 640x480), screen space is drawable
- * pixels (0..fb_w by 0..fb_h). *scale is uniform (the menu is never
- * stretched): it is the menu rect's width / rt_w, which equals its
- * height / rt_h. (*offset_x, *offset_y) is the menu rect's top-left
- * corner in drawable pixels. The inverse (touch to game) is
- * game = (screen - offset) / scale, clamped to the game rect.
- * Before the first frame the transform is the identity (scale 1,
- * offsets 0). */
-void render_backend_menu_transform(float *scale, float *offset_x, float *offset_y);
+ * pixels (0..fb_w by 0..fb_h). The scales are the menu rect's width /
+ * rt_w and height / rt_h; they differ when the menu is stretched to
+ * fill the display (aspect=fill/widescreen) instead of pillarboxed.
+ * (*offset_x, *offset_y) is the menu rect's top-left corner in drawable
+ * pixels. The inverse (touch to game) is game = (screen - offset) /
+ * scale, clamped to the game rect. Before the first frame the transform
+ * is the identity (scales 1, offsets 0). */
+void render_backend_menu_transform(float *scale_x, float *scale_y, float *offset_x, float *offset_y);
 
 #endif

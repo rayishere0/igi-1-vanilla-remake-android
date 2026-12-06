@@ -333,12 +333,14 @@ void platform_capture_mouse(int on)
  * and drawing and hit-testing cannot drift apart. */
 static void to_game(int dx, int dy, int32_t *gx, int32_t *gy)
 {
-    float scale, ox, oy;
-    render_backend_menu_transform(&scale, &ox, &oy);
-    if (scale <= 0.0f)
-        scale = 1.0f;
-    int x = (int)(((float)dx - ox) / scale);
-    int y = (int)(((float)dy - oy) / scale);
+    float sx, sy, ox, oy;
+    render_backend_menu_transform(&sx, &sy, &ox, &oy);
+    if (sx <= 0.0f)
+        sx = 1.0f;
+    if (sy <= 0.0f)
+        sy = sx;
+    int x = (int)(((float)dx - ox) / sx);
+    int y = (int)(((float)dy - oy) / sy);
     *gx = x < 0 ? 0 : x >= mode_w ? mode_w - 1 : x;
     *gy = y < 0 ? 0 : y >= mode_h ? mode_h - 1 : y;
 }
@@ -754,9 +756,10 @@ static void at_build_frame(AtFrame *in, AtMode mode)
     in->mode = mode;
     in->buttons_on = onscreen_buttons_on;
     in->split_mode = touch_mode == PAD_TOUCH_SPLIT;
-    float scale, ox, oy;
-    render_backend_menu_transform(&scale, &ox, &oy);
-    in->menu_scale = scale;
+    float sx, sy, ox, oy;
+    render_backend_menu_transform(&sx, &sy, &ox, &oy);
+    in->menu_scale = sx;
+    in->menu_scale_y = sy;
     in->menu_ox = ox;
     in->menu_oy = oy;
     int32_t cx, cy;
@@ -841,6 +844,25 @@ static void front_touch(void)
     at_build_frame(&in, mode == 1 ? AT_MODE_GAMEPLAY :
                         (computer ? AT_MODE_COMPUTER : AT_MODE_MENU));
     at_poll(&in, &out);
+    static int poll_count = 0;
+    if ((++poll_count % 60) == 0 || out.n_events > 0) {
+        rt_log("touch: poll mode=%d computer=%d capkey=%d widgets=%d scale=%.3f ox=%.1f oy=%.1f events=%d",
+               mode, computer, in.capturing_key, in.n_widgets, in.menu_scale, in.menu_ox, in.menu_oy, out.n_events);
+        int ww = 0, wh = 0, dw2 = 0, dh2 = 0;
+        SDL_GetWindowSize(window, &ww, &wh);
+        platform_get_drawable_size(&dw2, &dh2);
+        rt_log("touch:   window %dx%d drawable %dx%d", ww, wh, dw2, dh2);
+        if (at_dbg_tap_seen) {
+            rt_log("touch:   last_tap seen=%d gx=%d gy=%d hit=%d", at_dbg_tap_seen, at_dbg_tap_gx, at_dbg_tap_gy, at_dbg_tap_hit);
+            at_dbg_tap_seen = 0;
+        }
+        for (int i = 0; i < in.n_widgets && i < 8; i++)
+            rt_log("touch:   widget[%d] x=%d y=%d w=%d h=%d idx=%d is_value=%d is_dialog=%d",
+                   i, in.widgets[i].x, in.widgets[i].y, in.widgets[i].w, in.widgets[i].h,
+                   in.widgets[i].index, in.widgets[i].is_value, in.widgets[i].is_dialog);
+        for (int i = 0; i < out.n_events && i < 4; i++)
+            rt_log("touch:   ev[%d] kind=%d a=%d b=%d w=%u", i, out.ev[i].kind, out.ev[i].a, out.ev[i].b, out.ev[i].w);
+    }
     at_apply(&out);
 }
 
@@ -970,16 +992,19 @@ static void handle_event(const SDL_Event *e)
         int dw, dh;
         platform_get_drawable_size(&dw, &dh);
         at_finger_down(e->tfinger.fingerId, e->tfinger.x, e->tfinger.y, dw, dh);
+        rt_log("touch: FINGERDOWN id=%lld x=%.3f y=%.3f dw=%d dh=%d", (long long)e->tfinger.fingerId, e->tfinger.x, e->tfinger.y, dw, dh);
         break;
     }
     case SDL_FINGERMOTION: {
         int dw, dh;
         platform_get_drawable_size(&dw, &dh);
         at_finger_move(e->tfinger.fingerId, e->tfinger.x, e->tfinger.y, dw, dh);
+        rt_log("touch: FINGERMOTION id=%lld x=%.3f y=%.3f", (long long)e->tfinger.fingerId, e->tfinger.x, e->tfinger.y);
         break;
     }
     case SDL_FINGERUP:
         at_finger_up(e->tfinger.fingerId);
+        rt_log("touch: FINGERUP id=%lld", (long long)e->tfinger.fingerId);
         break;
     case SDL_WINDOWEVENT:
         if (e->window.event == SDL_WINDOWEVENT_FOCUS_GAINED) {
