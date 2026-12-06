@@ -805,6 +805,55 @@ static void at_build_frame(AtFrame *in, AtMode mode)
     }
 }
 
+/* ---- raw menu pointer ----------------------------------------------- */
+
+/* Raw menu pointer: in menu mode a touch is a mouse, not a gesture for
+ * the interpreting layer. The finger's game coords go straight to the
+ * game's own mouse (relative DirectInput motion + Win32 position), so
+ * the game's menu code does the hover/click itself. No widget
+ * enumeration, no focus, no seek, no dialog special case. Gameplay
+ * (joystick/buttons/aim) and the map computer keep the interpreting
+ * layer. */
+static int raw_menu_button_down;   /* a raw press is currently held */
+
+static int raw_menu_active(void)
+{
+    if (igi_computer_active())
+        return 0;
+    int32_t cx, cy;
+    if (igi_menu_cursor(&cx, &cy))
+        return 1;
+    return !pad_in_gameplay();
+}
+
+/* Place the game's mouse cursor at a touch point (normalised 0..1
+ * across the drawable), in game coords. The menus move their cursor
+ * by relative DirectInput motion, so feed them the delta from where
+ * the cursor is (game cursor + motion not yet read) to the tap point,
+ * the way the controls screen does (list_cursor_to in pad_input.c).
+ * Also sets the Win32 mouse position (g_mouse) and posts WM_MOUSEMOVE,
+ * so a button press lands at the tap point too. */
+static void raw_menu_place(float nx, float ny)
+{
+    int dw, dh;
+    platform_get_drawable_size(&dw, &dh);
+    int32_t gx, gy;
+    to_game((int)(nx * (float)dw), (int)(ny * (float)dh), &gx, &gy);
+    int32_t cx, cy;
+    if (igi_menu_cursor(&cx, &cy)) {
+        cx += g_mouse.dx;
+        cy += g_mouse.dy;
+    } else {
+        cx = g_mouse.x;
+        cy = g_mouse.y;
+    }
+    g_mouse.dx += gx - cx;
+    g_mouse.dy += gy - cy;
+    g_mouse.x = gx;
+    g_mouse.y = gy;
+    post_mouse_move();
+}
+
 static void front_touch(void)
 {
     /* Release TAP buttons whose ~100 ms hold has expired (see
@@ -832,6 +881,10 @@ static void front_touch(void)
     if (mode != last_mode) {
         if (at_mouse_button_held())
             pad_mouse_button(0, 0);
+        if (raw_menu_button_down) {
+            pad_mouse_button(0, 0);
+            raw_menu_button_down = 0;
+        }
         int dik = at_arrow_key_held();
         if (dik)
             pad_key((uint8_t)dik, 0);
@@ -843,6 +896,12 @@ static void front_touch(void)
     AtOut out;
     at_build_frame(&in, mode == 1 ? AT_MODE_GAMEPLAY :
                         (computer ? AT_MODE_COMPUTER : AT_MODE_MENU));
+    /* Raw menu pointer: the touch is already a mouse (handle_event
+     * placed the cursor and pressed the button), so the interpreting
+     * layer must not also act on the same tap. Skip its poll/apply;
+     * the finger table is still retired by at_poll_end. */
+    if (mode == 0 && !computer)
+        return;
     at_poll(&in, &out);
     static int poll_count = 0;
     if ((++poll_count % 60) == 0 || out.n_events > 0) {
@@ -993,6 +1052,12 @@ static void handle_event(const SDL_Event *e)
         platform_get_drawable_size(&dw, &dh);
         at_finger_down(e->tfinger.fingerId, e->tfinger.x, e->tfinger.y, dw, dh);
         rt_log("touch: FINGERDOWN id=%lld x=%.3f y=%.3f dw=%d dh=%d", (long long)e->tfinger.fingerId, e->tfinger.x, e->tfinger.y, dw, dh);
+        if (raw_menu_active()) {
+            raw_menu_place(e->tfinger.x, e->tfinger.y);
+            pad_mouse_button(0, 1);
+            raw_menu_button_down = 1;
+            rt_log("touch: RAW menu down gx=%d gy=%d", g_mouse.x, g_mouse.y);
+        }
         break;
     }
     case SDL_FINGERMOTION: {
@@ -1000,11 +1065,17 @@ static void handle_event(const SDL_Event *e)
         platform_get_drawable_size(&dw, &dh);
         at_finger_move(e->tfinger.fingerId, e->tfinger.x, e->tfinger.y, dw, dh);
         rt_log("touch: FINGERMOTION id=%lld x=%.3f y=%.3f", (long long)e->tfinger.fingerId, e->tfinger.x, e->tfinger.y);
+        if (raw_menu_active())
+            raw_menu_place(e->tfinger.x, e->tfinger.y);
         break;
     }
     case SDL_FINGERUP:
         at_finger_up(e->tfinger.fingerId);
         rt_log("touch: FINGERUP id=%lld", (long long)e->tfinger.fingerId);
+        if (raw_menu_button_down) {
+            pad_mouse_button(0, 0);
+            raw_menu_button_down = 0;
+        }
         break;
     case SDL_WINDOWEVENT:
         if (e->window.event == SDL_WINDOWEVENT_FOCUS_GAINED) {
