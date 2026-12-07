@@ -473,14 +473,16 @@ typedef struct AndroidButtonDef {
  * fraction of drawable height, d a fraction of drawable height.
  *
  * Reference buttons, in the screenshot's own positions: door/menu
- * top-right, "Map" top-right text, joystick bottom-left, LARGE fire
- * right-centre, aim crosshair above fire, bottom row reload / use(hand) /
- * crouch left-to-right. The reference's small mid-right crouching-person
- * button (measured ~(0.971, 0.655)) is NOT in the table: it would be a
- * second button for the same IGI_BUTTON_CROUCH toggle (the port has no
- * prone / second stance action), and AB_COUNT is full at 12 with Skip.
- * If Ray wants that slot filled, it needs a new action first -- see
- * LAYOUT.md / GAPS.md.
+ * top-right, joystick bottom-left, LARGE fire right-centre, aim crosshair
+ * above fire, bottom row reload / use(hand) / crouch left-to-right.
+ * "Map" is NOT in the reference (its top-right text sat on the door);
+ * it lives top-LEFT now (0.073, 0.073), where the old hamburger was,
+ * far from the door so the two can never overlap or be confused.
+ * The reference's small mid-right crouching-person button (measured
+ * ~(0.971, 0.655)) is NOT in the table: it would be a second button for
+ * the same IGI_BUTTON_CROUCH toggle (the port has no prone / second
+ * stance action), and AB_COUNT is full at 12 with Skip. If Ray wants
+ * that slot filled, it needs a new action first -- see LAYOUT.md / GAPS.md.
  *
  * Buttons the reference does NOT show (Sprint, Jump, Weapon-switch) are
  * kept, restyled to the same disc+outline+white-icon look, in a vertical
@@ -488,10 +490,9 @@ typedef struct AndroidButtonDef {
  * empty centre-right strip between the joystick and the fire cluster.
  * They clear Fire (left edge 0.830) and the bottom row (top edge 0.775)
  * with room to spare; d 0.095, smaller than the reference's small buttons,
- * so the column fits without touching anything. Map and Skip share the
- * same top-right text spot (0.927, 0.073): they never co-exist (Map in
- * gameplay / on the map computer, Skip only in a cutscene), so sharing
- * the spot costs no button and keeps both where Ray put them.
+ * so the column fits without touching anything. Skip keeps the old top-right
+ * text spot (0.927, 0.073): it only ever shows in a cutscene, when Map is
+ * not shown, so the spot is free for it. Map moved top-left (see above).
  *
  * The table is const: the layout is fixed at the 1:1 defaults. A saved custom
  * layout (controls_layout.cfg, shim/src/android_customize.c) overrides the
@@ -502,7 +503,7 @@ typedef struct AndroidButtonDef {
 static const AndroidButtonDef android_buttons[AB_COUNT] = {
     /*                          icon                    pill ring text    cx      cy      d       kind        action                 mouse tap dik           name */
     { AND_ICON_DOOR,      0, 1, NULL,   0.965f, 0.327f, 0.113f, ABK_KEY,   0,                   -1,   0, DIK_ESCAPE, "MENU" },   /* menu (door) */
-    { AND_ICON_NONE,      0, 0, "Map",  0.927f, 0.073f, 0.0f,   ABK_ACTION, IGI_BUTTON_MAP,    -1,   1, 0, "MAP" },          /* map */
+    { AND_ICON_NONE,      0, 0, "Map",  0.073f, 0.073f, 0.0f,   ABK_ACTION, IGI_BUTTON_MAP,    -1,   1, 0, "MAP" },          /* map (top-left, clear of the door) */
     { AND_ICON_STICK,     0, 0, NULL,   0.124f, 0.792f, 0.185f, ABK_STICK, 0,                   -1,   0, 0, "STICK" },          /* joystick */
     { AND_ICON_BULLET,    0, 1, NULL,   0.870f, 0.631f, 0.178f, ABK_ACTION, IGI_BUTTON_FIRE,    0,   0, 0, "FIRE" },          /* fire */
     { AND_ICON_CROSSHAIR, 0, 1, NULL,   0.966f, 0.504f, 0.118f, ABK_ACTION, IGI_BUTTON_AIM,     1,   0, 0, "AIM" },          /* aim */
@@ -511,7 +512,7 @@ static const AndroidButtonDef android_buttons[AB_COUNT] = {
     { AND_ICON_RELOAD,    0, 1, NULL,   0.788f, 0.841f, 0.132f, ABK_ACTION, IGI_BUTTON_RELOAD, -1,   1, 0, "RELOAD" },          /* reload */
     { AND_ICON_USE,       0, 1, NULL,   0.871f, 0.841f, 0.133f, ABK_ACTION, IGI_BUTTON_USE,    -1,   1, 0, "USE" },          /* use (hand) */
     { AND_ICON_WEAPON,    0, 1, NULL,   0.760f, 0.680f, 0.095f, ABK_ACTION, IGI_BUTTON_WEAPON, -1,   1, 0, "WEAPON" },          /* weapon */
-    { AND_ICON_CROUCH,    0, 1, NULL,   0.930f, 0.841f, 0.131f, ABK_ACTION, IGI_BUTTON_CROUCH, -1,   1, 0, "CROUCH" },          /* crouch (person) */
+    { AND_ICON_CROUCH,    0, 1, NULL,   0.942f, 0.841f, 0.131f, ABK_ACTION, IGI_BUTTON_CROUCH, -1,   1, 0, "CROUCH" },          /* crouch (person) */
     { AND_ICON_NONE,      0, 0, "Skip", 0.927f, 0.073f, 0.0f,   ABK_KEY,   0,                   -1,   0, DIK_ESCAPE, "SKIP" },   /* skip (cutscene only) */
 };
 
@@ -925,9 +926,12 @@ static void at_build_frame(AtFrame *in, AtMode mode)
  * the interpreting layer. The finger's game coords go straight to the
  * game's own mouse (relative DirectInput motion + Win32 position), so
  * the game's menu code does the hover/click itself. No widget
- * enumeration, no focus, no seek, no dialog special case. Gameplay
- * (joystick/buttons/aim) and the map computer keep the interpreting
- * layer. */
+ * enumeration, no focus, no seek, no dialog special case. The map
+ * computer gets the same raw treatment (Ray, 2026-12-07): its own
+ * cursor also moves only by relative motion, so a raw delta feed is
+ * exactly what it wants -- tap to place the cursor, drag to pan -- and
+ * the interpreting layer's seek/trackpad never runs for it. Gameplay
+ * (joystick/buttons/aim) keeps the interpreting layer. */
 static int raw_menu_button_down;   /* a raw press is currently held */
 
 static int raw_menu_active(void)
@@ -936,8 +940,13 @@ static int raw_menu_active(void)
      * takes no taps, so no menu item can fire under the overlay. */
     if (android_customize_active())
         return 0;
+    /* The map computer is raw too: its cursor moves by relative motion
+     * only, so the same delta feed that drives menus drives it. The
+     * Map button (tap it to close the computer) is handled separately
+     * in handle_event -- it is a real button, not a mouse click -- so
+     * the raw bridge must not swallow a tap that lands on it. */
     if (igi_computer_active())
-        return 0;
+        return 1;
     /* Never during a cutscene: the cutscene is routed through the touch
      * layer (front_touch, mode 1) so the Skip button can be hit-tested.
      * Without this guard a cutscene tap would ALSO land as a raw left
@@ -982,6 +991,25 @@ static void raw_menu_place(float nx, float ny)
     g_mouse.y = gy;
 }
 
+/* 1 when a normalised touch point (nx, ny) lands on the Map button's
+ * rect (drawable pixels, with the same 15% pad the touch layer uses).
+ * Only used while the map computer is up and raw: the Map button is a
+ * real button (tap it to close the computer), not a mouse click, so a
+ * tap on it must drive the button instead of landing as a raw click on
+ * the map underneath. */
+static int raw_on_map_button(float nx, float ny)
+{
+    float rx, ry, rw, rh;
+    if (!android_button_rect(AB_MAP, &rx, &ry, &rw, &rh))
+        return 0;
+    int dw, dh;
+    platform_get_drawable_size(&dw, &dh);
+    float px = nx * (float)dw, py = ny * (float)dh;
+    float padx = rw * 0.15f, pady = rh * 0.15f;
+    return px >= rx - padx && px < rx + rw + padx &&
+           py >= ry - pady && py < ry + rh + pady;
+}
+
 static void front_touch(void)
 {
     /* Release TAP buttons whose ~100 ms hold has expired (see
@@ -1009,9 +1037,11 @@ static void front_touch(void)
         return;
     }
     customising = 0;
-    /* Mode: 0 = menus / map computer, 1 = gameplay.
-     * The computer shows only Map (tap it to close the map); gameplay
-     * shows the full set. */
+    /* Mode: 0 = menus / map computer, 1 = gameplay. Menus and the map
+     * computer are RAW (handle_event drives the mouse directly; the
+     * interpreting layer is skipped below), gameplay shows the full
+     * button set. The computer shows only Map (tap it to close the
+     * map); gameplay shows the full set. */
     int computer = igi_computer_active();
     int32_t menu_cursor_x = 0, menu_cursor_y = 0;
     int menu_open = !computer && igi_menu_cursor(&menu_cursor_x, &menu_cursor_y);
@@ -1061,11 +1091,13 @@ static void front_touch(void)
     AtOut out;
     at_build_frame(&in, mode == 1 ? AT_MODE_GAMEPLAY :
                         (computer ? AT_MODE_COMPUTER : AT_MODE_MENU));
-    /* Raw menu pointer: the touch is already a mouse (handle_event
-     * placed the cursor and pressed the button), so the interpreting
-     * layer must not also act on the same tap. Skip its poll/apply;
-     * the finger table is still retired by at_poll_end. */
-    if (mode == 0 && !computer)
+    /* Raw pointer (menus and the map computer): the touch is already a
+     * mouse (handle_event placed the cursor and pressed the button), so
+     * the interpreting layer must not also act on the same tap. Skip its
+     * poll/apply; the finger table is still retired by at_poll_end. The
+     * Map button (tap it to close the computer) is driven from
+     * handle_event, not from here, so skipping the poll loses nothing. */
+    if (mode == 0)
         return;
     at_poll(&in, &out);
     static int poll_count = 0;
@@ -1084,6 +1116,16 @@ static void front_touch(void)
             rt_log("touch:   widget[%d] x=%d y=%d w=%d h=%d idx=%d is_value=%d is_dialog=%d",
                    i, in.widgets[i].x, in.widgets[i].y, in.widgets[i].w, in.widgets[i].h,
                    in.widgets[i].index, in.widgets[i].is_value, in.widgets[i].is_dialog);
+        /* Button rects, so a logcat shows exactly where the touch layer
+         * thinks each button is (drawable pixels) and whether it is
+         * visible -- the first thing to check if a button still does
+         * not respond on device. */
+        for (int i = 0; i < in.n_buttons; i++) {
+            const AtButton *b = &in.buttons[i];
+            if (b->visible)
+                rt_log("touch:   btn[%d] id=%d x=%.0f y=%.0f w=%.0f h=%.0f cx=%.0f cy=%.0f stick=%d fire=%d",
+                       i, b->id, b->x, b->y, b->w, b->h, b->cx, b->cy, b->is_stick, b->is_fire);
+        }
         for (int i = 0; i < out.n_events && i < 4; i++)
             rt_log("touch:   ev[%d] kind=%d a=%d b=%d w=%u", i, out.ev[i].kind, out.ev[i].a, out.ev[i].b, out.ev[i].w);
     }
@@ -1227,6 +1269,15 @@ static void handle_event(const SDL_Event *e)
         platform_get_drawable_size(&dw, &dh);
         at_finger_down(e->tfinger.fingerId, e->tfinger.x, e->tfinger.y, dw, dh);
         rt_log("touch: FINGERDOWN id=%lld x=%.3f y=%.3f dw=%d dh=%d", (long long)e->tfinger.fingerId, e->tfinger.x, e->tfinger.y, dw, dh);
+        /* Map computer + raw: a tap on the Map button closes the
+         * computer (a real button), so it must drive the button, not
+         * land as a raw mouse click on the map underneath. Every other
+         * computer tap goes raw. */
+        if (igi_computer_active() && raw_on_map_button(e->tfinger.x, e->tfinger.y)) {
+            android_button_set(AB_MAP, 1);
+            rt_log("touch: RAW computer Map button down");
+            break;
+        }
         if (raw_menu_active()) {
             raw_menu_place(e->tfinger.x, e->tfinger.y);
             pad_mouse_button(0, 1);

@@ -390,9 +390,11 @@ static const AtButton *button_by_id(const AtFrame *in, int id)
     return NULL;
 }
 
-/* Nearest-centre hit test over the visible buttons (10% pad on the rect,
- * as before: hit half-extent 0.60d vs the old port's 0.575d hit circle,
- * so the fresh rect contains the old hit circle). */
+/* Nearest-centre hit test over the visible buttons (15% pad on the
+ * rect, 25% for the stick: fingers are wide and the stick's ring is the
+ * grab target; the nearest-centre rule settles any overlap the pads
+ * create). A drawn button is always hittable and vice versa, because
+ * both go through android_button_visible. */
 static int button_hit(const AtFrame *in, float x, float y)
 {
     int best = -1;
@@ -401,7 +403,8 @@ static int button_hit(const AtFrame *in, float x, float y)
         const AtButton *b = &in->buttons[i];
         if (!b->visible)
             continue;
-        float padx = b->w * 0.10f, pady = b->h * 0.10f;
+        float padf = b->is_stick ? 0.25f : 0.15f;
+        float padx = b->w * padf, pady = b->h * padf;
         if (x < b->x - padx || x >= b->x + b->w + padx ||
             y < b->y - pady || y >= b->y + b->h + pady)
             continue;
