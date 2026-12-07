@@ -1567,8 +1567,8 @@ static void btn_label(char ch, float cx, float cy, float px)
  * strokes (limbs ~7-8u wide, u = s/100) plus filled heads / tips, which read
  * as a filled silhouette at button scale; the disc and the ring are drawn by
  * bk_buttons, not here. The joystick (AND_ICON_STICK) is NOT drawn here at
- * all: bk_buttons draws it in three colour groups (green ring, red figure,
- * grey knob), because btn_icon's group is single-colour white. */
+ * all: bk_buttons draws it in two colour groups (green ring, grey knob),
+ * because btn_icon's group is single-colour white. */
 
 static void btn_tri(float ax, float ay, float bx, float by, float cx, float cy)
 {
@@ -1778,28 +1778,14 @@ static void btn_icon(uint8_t icon, float cx, float cy, float s, float px, float 
         btn_line(cx + 4 * u, cy + 2 * u, cx - 14 * u, cy + 14 * u, 8 * u);       /* back thigh */
         btn_line(cx - 14 * u, cy + 14 * u, cx - 20 * u, cy + 30 * u, 7 * u);     /* back shin */
         break;
-    case AND_ICON_STICK:         /* joystick: drawn by bk_buttons in its own green/red/grey
+    case AND_ICON_STICK:         /* joystick: drawn by bk_buttons in its own green/grey
                                   * groups (btn_icon's group is single-colour white, and the
-                                  * stick needs three colours). Nothing here. */
+                                  * stick needs two colours). Nothing here. */
         (void)kx; (void)ky; (void)r;
         break;
     default:
         break;
     }
-}
-
-/* The joystick's red standing figure, centred at (cx,cy) in a button of
- * diameter s (u = s/100). Drawn by bk_buttons into the red colour group.
- * Static upright pose: the knob (grey, drawn last, on top) is what moves. */
-static void btn_stick_figure(float cx, float cy, float s)
-{
-    float u = s / 100.0f;
-    btn_circle_fill(cx, cy - 26 * u, 6 * u);                        /* head */
-    btn_line(cx, cy - 18 * u, cx, cy + 8 * u, 7 * u);               /* torso */
-    btn_line(cx, cy - 12 * u, cx - 13 * u, cy + 8 * u, 6 * u);      /* arm L */
-    btn_line(cx, cy - 12 * u, cx + 13 * u, cy + 8 * u, 6 * u);      /* arm R */
-    btn_line(cx, cy + 8 * u, cx - 11 * u, cy + 30 * u, 7 * u);      /* leg L */
-    btn_line(cx, cy + 8 * u, cx + 11 * u, cy + 30 * u, 7 * u);      /* leg R */
 }
 
 void bk_buttons(const void *p)
@@ -1838,10 +1824,10 @@ void bk_buttons(const void *p)
      * Groups 1-3 are the Vita look (style 0, unchanged); groups 4-5 are the
      * Android look (style 1): 4d = the dark translucent disc behind each ring
      * button, 4 = the thin light ring + solid white icon, 5 = plain white
-     * text; the joystick is groups 6/7/8 (green ring / red figure / grey
-     * knob, single pass -- the stick is never "pressed"). Discs are drawn
-     * before their rings/icons, the knob last so it sits on top of the
-     * figure. A group is one glColor, so every colour gets its own group. */
+     * text; the joystick is groups 6/8 (green ring / grey knob, single
+     * pass -- the stick is never "pressed"). Discs are drawn before their
+     * rings/icons, the knob last so it sits on top. A group is one glColor,
+     * so every colour gets its own group. */
     btn_count = 0;
     /* Group 1: filled bodies (Vita only; Android buttons have no fill). */
     int g1_first = btn_count;
@@ -1933,10 +1919,12 @@ void bk_buttons(const void *p)
         btn_text(b->text, tx, ty, px);
     }
     int g5_n = btn_count - g5_first;
-    /* Groups 6/7/8: the joystick, single pass (never pressed): green ring,
-     * red standing figure, grey knob at (cx + kx, cy + ky). The knob is
-     * clamped to 70% of the ring radius by the touch layer
-     * (AT_KNOB_CLAMP in android_touch.c), so it stays inside the ring. */
+    /* Groups 6/8: the joystick, single pass (never pressed): green ring,
+     * grey knob at (cx + kx, cy + ky). No figure in the middle (Ray,
+     * 2026-12-07): the ring + the knob that follows the thumb is the
+     * whole control, clean and minimal. The knob is clamped to 70% of
+     * the ring radius by the touch layer (AT_KNOB_CLAMP in
+     * android_touch.c), so it stays inside the ring. */
     int g6_first = btn_count;
     for (int i = 0; i < c->n; i++) {
         const OnscreenButton *b = &c->b[i];
@@ -1945,14 +1933,6 @@ void bk_buttons(const void *p)
         btn_circle_outline(b->x + b->w * 0.5f, b->y + b->h * 0.5f, b->w * 0.5f, abw * 2.0f);
     }
     int g6_n = btn_count - g6_first;
-    int g7_first = btn_count;
-    for (int i = 0; i < c->n; i++) {
-        const OnscreenButton *b = &c->b[i];
-        if (!b->style || b->icon != AND_ICON_STICK)
-            continue;
-        btn_stick_figure(b->x + b->w * 0.5f, b->y + b->h * 0.5f, b->w);
-    }
-    int g7_n = btn_count - g7_first;
     int g8_first = btn_count;
     for (int i = 0; i < c->n; i++) {
         const OnscreenButton *b = &c->b[i];
@@ -2023,12 +2003,6 @@ void bk_buttons(const void *p)
         ptr_cache_reset();
         glColor4f(0.15f, 0.85f, 0.25f, 0.95f);   /* joystick ring: green */
         glDrawArrays(GL_TRIANGLES, 0, g6_n);
-    }
-    if (g7_n) {
-        glVertexPointer(2, GL_FLOAT, 0, &btn_verts[g7_first * 2]);
-        ptr_cache_reset();
-        glColor4f(0.95f, 0.15f, 0.15f, 0.95f);   /* joystick figure: red */
-        glDrawArrays(GL_TRIANGLES, 0, g7_n);
     }
     if (g8_n) {
         glVertexPointer(2, GL_FLOAT, 0, &btn_verts[g8_first * 2]);

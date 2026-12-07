@@ -129,16 +129,17 @@ typedef struct OverlayCmd {
  * 2026-12-07): a dark translucent circular disc behind a thin light outline,
  * with a SOLID white filled icon inside (no line shapes, no glow) -- never
  * the Vita's rect+letter look. style 0 is the Vita look and is unchanged.
- * The joystick is the exception: no disc, a green ring, a solid red standing
- * figure, and a solid grey knob that follows the stick deflection (kx, ky).
- * Plain white text ("Map", "Skip") has no disc and no ring.
+ * The joystick is the exception: no disc, a green ring, and a solid grey
+ * knob that follows the stick deflection (kx, ky); no figure in the middle
+ * (Ray, 2026-12-07). Plain white text ("Map", "Skip") has no disc and no
+ * ring.
  * The Platform phase owns the layout (which button, where, in drawable
  * pixels); the backend only draws what it is given. */
 #define BUTTONS_MAX 12
 /* Android button icons (style 1 only), drawn as SOLID white filled shapes
  * (thick strokes / filled circles / filled triangles) inside the dark disc,
- * except AND_ICON_STICK, which bk_buttons draws in its own green/red/grey
- * colour groups (ring / figure / knob) and btn_icon() leaves alone. New
+ * except AND_ICON_STICK, which bk_buttons draws in its own green/grey
+ * colour groups (ring / knob) and btn_icon() leaves alone. New
  * values are appended after AND_ICON_STICK so the existing values never
  * renumber. AND_ICON_HAMBURGER / AND_ICON_GOGGLES are kept but currently
  * unused (menu is the door now; there is no binoculars button). */
