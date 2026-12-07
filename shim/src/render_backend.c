@@ -1761,14 +1761,6 @@ static void btn_icon(uint8_t icon, float cx, float cy, float s, float px, float 
         btn_line(cx - 20 * u, cy + 10 * u, cx - 8 * u, cy + 2 * u, t * 2.5f);
         btn_line(cx - 20 * u, cy + 10 * u, cx - 8 * u, cy + 18 * u, t * 2.5f);
         break;
-    case AND_ICON_DOOR:          /* menu/exit: a solid door slab + frame + arrow leaving right */
-        btn_quad4(cx - 20 * u, cy - 24 * u, cx - 4 * u, cy - 24 * u,
-                  cx - 4 * u, cy + 24 * u, cx - 20 * u, cy + 24 * u);           /* door slab */
-        btn_line(cx - 20 * u, cy - 24 * u, cx + 8 * u, cy - 24 * u, t * 2.0f);  /* frame, top */
-        btn_line(cx - 20 * u, cy + 24 * u, cx + 8 * u, cy + 24 * u, t * 2.0f);  /* frame, bottom */
-        btn_line(cx - 2 * u, cy, cx + 18 * u, cy, 7 * u);                       /* arrow shaft */
-        btn_tri(cx + 26 * u, cy, cx + 14 * u, cy - 8 * u, cx + 14 * u, cy + 8 * u);  /* arrowhead */
-        break;
     case AND_ICON_CROUCH:        /* crouch: a solid crouching person, facing right */
         btn_circle_fill(cx - 8 * u, cy - 28 * u, 7 * u);                        /* head */
         btn_line(cx - 6 * u, cy - 20 * u, cx + 4 * u, cy + 2 * u, 8 * u);        /* torso, leaning forward */
@@ -1892,7 +1884,7 @@ void bk_buttons(const void *p)
                 if (b->icon == AND_ICON_STICK)
                     continue;
                 /* The ring is on every round button (fire, aim, use, jump,
-                 * sprint, reload, weapon, crouch, door/menu). Text buttons
+                 * sprint, reload, weapon, crouch). Text buttons
                  * and the joystick are bare in the reference -- no ring. */
                 if (b->ring)
                     btn_circle_outline(cx, cy, b->w * 0.5f, abw);

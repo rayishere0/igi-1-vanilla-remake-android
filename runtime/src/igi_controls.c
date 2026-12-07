@@ -964,6 +964,19 @@ static const char *button_action_name[IGI_BUTTON_COUNT] = {
     [IGI_BUTTON_SPRINT] = "ToggleWalkRun",
 };
 
+/* Fallback action names, tried in order when the primary name is not in
+ * the game's action table (bit 0). The retail table's exact spellings for
+ * these three were never confirmed against the live table: on Ray's build
+ * "Activate" / "Reload" / "NextWeapon" resolve to nothing, so USE, RELOAD
+ * and WEAPON do nothing. Only tried when the primary fails, so the
+ * working buttons are untouched; the first name that resolves wins and
+ * is cached. NULL-terminated rows. */
+static const char *button_action_fallbacks[IGI_BUTTON_COUNT][5] = {
+    [IGI_BUTTON_RELOAD] = { "ReloadWeapon", "Reload Weapon", NULL },
+    [IGI_BUTTON_USE] = { "Use", "Action", "Interact", NULL },
+    [IGI_BUTTON_WEAPON] = { "Next Weapon", "SelectNextWeapon", "WeaponNext", "CycleWeapon", NULL },
+};
+
 void igi_button_action(IgiButtonAction button, int down)
 {
     if ((unsigned)button >= (unsigned)IGI_BUTTON_COUNT)
@@ -974,7 +987,27 @@ void igi_button_action(IgiButtonAction button, int down)
         /* Resolve by name on first use, and retry while it stays 0: a
          * call before igi_controls_init (tables not validated yet) must
          * not cache a false "missing". */
-        bit = button_bit[button] = igi_action_bit(button_action_name[button]);
+        bit = igi_action_bit(button_action_name[button]);
+        if (!bit) {
+            /* Primary name is not in the table -- try the fallbacks. */
+            const char *const *fb = button_action_fallbacks[button];
+            for (int i = 0; fb[i]; i++) {
+                bit = igi_action_bit(fb[i]);
+                if (bit) {
+                    rt_log("controls: button %d resolved via fallback action \"%s\" (primary \"%s\" not in table)",
+                           (int)button, fb[i], button_action_name[button]);
+                    break;
+                }
+            }
+        }
+        button_bit[button] = bit;
+        if (bit) {
+            /* One-time: what the button actually drives (bit + bound key).
+             * If USE still opens the pause menu, this line shows whether
+             * it resolved to Escape's key or to a real Use key. */
+            rt_log("controls: button %d action bit=0x%08X key=0x%02X",
+                   (int)button, bit, igi_action_key(bit));
+        }
     }
     if (!bit) {
         static uint32_t logged_missing;

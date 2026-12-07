@@ -233,8 +233,11 @@ static void to_game(const AtFrame *in, int dx, int dy, int32_t *gx, int32_t *gy)
     *gy = y < 0 ? 0 : y >= 480 ? 479 : y;
 }
 
-/* Counts per drawable pixel for the map computer's pointer. */
-static float computer_counts_per_pixel(void)
+/* Counts per game pixel for the map computer's pointer (exported for the
+ * raw bridge in platform_android.c, which feeds the computer the same way:
+ * the computer's cursor moves by relative counts, ~1.992 per game pixel at
+ * the retail default sensitivity 0.4 -- NOT 1:1 like the menu cursor). */
+float at_computer_counts_per_pixel(void)
 {
     return 2.0f * 255.0f / (640.0f * 0.4f); /* retail default sensitivity 0.4 */
 }
@@ -242,7 +245,7 @@ static float computer_counts_per_pixel(void)
 static float computer_scale(const AtFrame *in)
 {
     float scale = in->menu_scale > 0.0f ? in->menu_scale : 1.0f;
-    return computer_counts_per_pixel() / scale;
+    return at_computer_counts_per_pixel() / scale;
 }
 
 /* ---- gesture state ---------------------------------------------------- */
@@ -319,7 +322,7 @@ static int menu_seek_step(const AtFrame *in, AtOut *out, int32_t gx, int32_t gy,
         return 1;
     int32_t dx, dy;
     if (computer) {
-        float cpp = computer_counts_per_pixel();
+        float cpp = at_computer_counts_per_pixel();
         dx = (int32_t)((float)ex * 0.5f * cpp);
         dy = (int32_t)((float)ey * 0.5f * cpp);
         if (dx == 0)

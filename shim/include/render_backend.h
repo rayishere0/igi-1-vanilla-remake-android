@@ -142,20 +142,19 @@ typedef struct OverlayCmd {
  * colour groups (ring / knob) and btn_icon() leaves alone. New
  * values are appended after AND_ICON_STICK so the existing values never
  * renumber. AND_ICON_HAMBURGER / AND_ICON_GOGGLES are kept but currently
- * unused (menu is the door now; there is no binoculars button). */
+ * unused (menu is the "Menu" text button now; there is no binoculars button). */
 enum {
     AND_ICON_NONE,       /* no icon (text only) */
     AND_ICON_BULLET,     /* fire: a solid diagonal rifle bullet */
     AND_ICON_CROSSHAIR,  /* aim: ring + four ticks + centre dot, solid white */
     AND_ICON_RUN,        /* sprint: a running figure, solid */
     AND_ICON_JUMP,       /* jump: a leaping figure, solid */
-    AND_ICON_HAMBURGER,  /* three lines (unused: menu is the door now) */
+    AND_ICON_HAMBURGER,  /* three lines (unused: menu is the "Menu" text button now) */
     AND_ICON_GOGGLES,    /* goggles/binoculars: two lens circles + bridge (unused) */
     AND_ICON_RELOAD,     /* reload: two circular arrows, solid white */
     AND_ICON_USE,        /* use/activate: a solid white hand */
     AND_ICON_WEAPON,     /* next weapon: two opposing arrows, solid */
-    AND_ICON_STICK,      /* joystick: green ring + red figure + grey knob at (kx, ky) */
-    AND_ICON_DOOR,       /* menu/exit: a solid door slab + arrow leaving right */
+    AND_ICON_STICK,      /* joystick: green ring + grey knob at (kx, ky) */
     AND_ICON_CROUCH      /* crouch: a crouching person, solid */
 };
 typedef struct OnscreenButton {

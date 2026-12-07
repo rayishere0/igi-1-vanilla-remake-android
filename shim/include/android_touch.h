@@ -163,4 +163,8 @@ extern int32_t at_dbg_tap_gx, at_dbg_tap_gy;
 extern int at_dbg_tap_hit;
 void at_dbg_finger_state(int *active_down, int *active_released);
 
+/* Counts per game pixel for the map computer's pointer (the raw bridge
+ * scales the computer's delta by this; the menu cursor is 1:1). */
+float at_computer_counts_per_pixel(void);
+
 #endif /* ANDROID_TOUCH_H */

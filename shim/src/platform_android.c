@@ -28,8 +28,8 @@
  * On-screen buttons (layout 1:1 from Ray's screenshot
  * workspace/user/media_library/image/image-a6076f75.png, 1315x533, measured
  * 2026-12-07 -- the screenshot wins on any conflict with the old table):
- * a door/exit icon top-right for the pause menu, "Map" text top-right,
- * virtual joystick bottom-left (green ring, red figure, grey knob), LARGE
+ * a "Menu" text button top-right for the pause menu, "Map" text top-left,
+ * virtual joystick bottom-left (green ring, grey knob), LARGE
  * circular FIRE right-centre with a solid diagonal bullet, AIM crosshair
  * above it, and a bottom row of RELOAD (circular arrows) / USE (hand) /
  * CROUCH (crouching person). All
@@ -477,12 +477,12 @@ typedef struct AndroidButtonDef {
  * MEASUREMENT NOTE above. cx is a fraction of drawable width, cy a
  * fraction of drawable height, d a fraction of drawable height.
  *
- * Reference buttons, in the screenshot's own positions: door/menu
+ * Reference buttons, in the screenshot's own positions: "Menu" text
  * top-right, joystick bottom-left, LARGE fire right-centre, aim crosshair
  * above fire, bottom row reload / use(hand) / crouch left-to-right.
- * "Map" is NOT in the reference (its top-right text sat on the door);
+ * "Map" is NOT in the reference (its top-right text sat where "Menu" is);
  * it lives top-LEFT now (0.073, 0.073), where the old hamburger was,
- * far from the door so the two can never overlap or be confused.
+ * far from "Menu" so the two can never overlap or be confused.
  * The reference's small mid-right crouching-person button (measured
  * ~(0.971, 0.655)) is NOT in the table: it would be a second button for
  * the same IGI_BUTTON_CROUCH toggle (the port has no prone / second
@@ -507,8 +507,8 @@ typedef struct AndroidButtonDef {
  * and drawing all agree. */
 static const AndroidButtonDef android_buttons[AB_COUNT] = {
     /*                          icon                    pill ring text    cx      cy      d       kind        action                 mouse tap tog dik       name */
-    { AND_ICON_DOOR,      0, 1, NULL,   0.965f, 0.327f, 0.113f, ABK_KEY,   0,                   -1,   0, 0, DIK_ESCAPE, "MENU" },   /* menu (door) */
-    { AND_ICON_NONE,      0, 0, "Map",  0.073f, 0.073f, 0.0f,   ABK_ACTION, IGI_BUTTON_MAP,    -1,   1, 0, 0, "MAP" },          /* map (top-left, clear of the door) */
+    { AND_ICON_NONE,      0, 0, "Menu", 0.927f, 0.073f, 0.0f,   ABK_KEY,   0,                   -1,   0, 0, DIK_ESCAPE, "MENU" },   /* menu (text, top-right; Skip shares this spot in cutscenes) */
+    { AND_ICON_NONE,      0, 0, "Map",  0.073f, 0.073f, 0.0f,   ABK_ACTION, IGI_BUTTON_MAP,    -1,   1, 0, 0, "MAP" },          /* map (top-left, clear of "Menu") */
     { AND_ICON_STICK,     0, 0, NULL,   0.124f, 0.792f, 0.185f, ABK_STICK, 0,                   -1,   0, 0, 0, "STICK" },          /* joystick */
     { AND_ICON_BULLET,    0, 1, NULL,   0.870f, 0.631f, 0.178f, ABK_ACTION, IGI_BUTTON_FIRE,    0,   0, 0, 0, "FIRE" },          /* fire */
     { AND_ICON_CROSSHAIR, 0, 1, NULL,   0.966f, 0.504f, 0.118f, ABK_ACTION, IGI_BUTTON_AIM,     1,   0, 0, 0, "AIM" },          /* aim */
@@ -1020,8 +1020,22 @@ static void raw_menu_place(float nx, float ny)
         cx = g_mouse.x;
         cy = g_mouse.y;
     }
-    g_mouse.dx += gx - cx;
-    g_mouse.dy += gy - cy;
+    /* The map computer's crosshair moves by relative COUNTS, not 1:1 game
+     * pixels (retail 0x46AC30: ~1.992 counts per game pixel at the retail
+     * default sensitivity 0.4). The raw bridge posted game-pixel deltas as
+     * counts, so the crosshair only moved ~half the distance to the tap
+     * and never followed it. Scale the computer's delta by the
+     * counts-per-pixel; the menu cursor stays 1:1 (Ray confirmed menus
+     * work). The absolute position (g_mouse.x/y) is still the tap point,
+     * so the click lands there once the cursor arrives. */
+    if (igi_computer_active()) {
+        float cpp = at_computer_counts_per_pixel();
+        g_mouse.dx += (int32_t)((float)(gx - cx) * cpp);
+        g_mouse.dy += (int32_t)((float)(gy - cy) * cpp);
+    } else {
+        g_mouse.dx += gx - cx;
+        g_mouse.dy += gy - cy;
+    }
     g_mouse.x = gx;
     g_mouse.y = gy;
 }
