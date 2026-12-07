@@ -158,12 +158,27 @@ uint32_t igi_ui_state(void)
  * rendered recently too. The main menu has no HUD window rendering behind
  * it, so this is false there. The renderer uses it to draw menus that sit
  * over a 3D scene in the fitted (near-4:3) menu rect while the scene itself
- * still fills the screen. */
+ * still fills the screen.
+ *
+ * STICKY: once a menu has been seen over gameplay it stays over gameplay
+ * until the menu closes. The HUD window does not render every frame while
+ * the game is paused, so the raw "HUD rendered within 300 ms" test can
+ * flicker off mid-pause; each flicker flips the fitted rect (and the
+ * touch transform that reads it) between the fitted 1440x1080 rect and
+ * the full 2400x1080 viewport, and the cursor jumps/dances between the
+ * two scales. Latching it until menu_live() goes false keeps the rect
+ * (and the cursor) on one scale for the whole pause. The main menu never
+ * sets the latch (no HUD renders behind it), so it stays full-stretch. */
+static int menu_over_gameplay_latched;
 int igi_menu_over_gameplay(void)
 {
-    if (!menu_live())
+    if (!menu_live()) {
+        menu_over_gameplay_latched = 0;
         return 0;
-    return win32_tick_count() - gameplay_last_ms <= MENU_GRACE_MS;   /* unsigned: wrap-safe */
+    }
+    if (win32_tick_count() - gameplay_last_ms <= MENU_GRACE_MS)   /* unsigned: wrap-safe */
+        menu_over_gameplay_latched = 1;
+    return menu_over_gameplay_latched;
 }
 
 int igi_computer_active(void)
