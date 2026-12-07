@@ -82,11 +82,12 @@ uint8_t igi_controls_key_for(uint32_t action);
  * HOLD vs TAP is the CALLER's (Platform phase's) job: igi_action_press is
  * level-triggered (down = 1 holds the key, down = 0 releases it) and owns
  * no latch. A TAP must hold the synthetic key ~100 ms so the game's 30 Hz
- * tick sees it (OpenIGI's GamepadEdgeHoldMilliseconds). (*) CROUCH and
- * SPRINT are taps because the game toggles on the press; if Ray's device
- * test shows the second Crouch tap goes prone instead of standing up
- * (the old platform code claimed the game cycles stand -> crouch ->
- * prone), the Platform phase needs a latch there instead -- do not guess.
+ * tick sees it (OpenIGI's GamepadEdgeHoldMilliseconds). (*) SPRINT is a tap
+ * because the game toggles ToggleWalkRun on the press. CROUCH was a tap on
+ * the same assumption, but Ray's device test (2026-12-07) showed a tap
+ * only crouches briefly -- the game's Crouch is hold-to-crouch, not a
+ * press-toggle -- so the Platform phase latches it instead: each tap flips
+ * the held state, and it stays until the next tap (a real toggle).
  *
  * The action bit is resolved at run time from the action table BY NAME
  * (igi_action_bit), never hardcoded: only "AlternateFire" has no known bit
