@@ -34,6 +34,11 @@ int android_settings_touch_mode(void);
 /* Right-stick / touch-aim sensitivity multiplier. igi.cfg
  * stick_sensitivity=<float>, default 1.0. */
 float android_settings_stick_sensitivity(void);
+/* Floating movement stick. igi.cfg stick_floating=0|1, default 0 (the
+ * fixed circle): 1 makes any touch starting on the left half (and not on
+ * a button) anchor the stick where the thumb lands, and the ring/knob are
+ * drawn there instead of at the fixed spot. */
+int android_settings_stick_floating(void);
 /* Whether the touchscreen drives the game at all. igi.cfg front_touch=0|1,
  * default 1. */
 int android_settings_front_touch(void);

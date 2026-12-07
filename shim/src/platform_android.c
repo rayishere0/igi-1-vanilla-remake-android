@@ -20,6 +20,9 @@
  *     aims (relative mouse look), a tap clicks in the menus; SPLIT mode
  *     (igi.cfg touch_mode=split) makes the left half a virtual movement
  *     stick and the right half the aim pad when the buttons are off.
+ *     igi.cfg stick_floating=1 makes the on-screen joystick floating
+ *     instead: any left-half touch not on a button anchors the stick
+ *     where the thumb lands, and the ring is drawn there.
  *     This file only adapts: it builds one AtFrame per pump (button
  *     rects, live menu widgets, game cursor) and applies the AtOut
  *     events through the game's own sinks.
@@ -163,6 +166,14 @@ static int touch_mode = PAD_TOUCH_DRAG;
  * size and drift slightly against the screenshot's width-relative size --
  * flagged in GAPS.md; Ray to confirm on device. */
 static int onscreen_buttons_on;
+/* Floating stick (igi.cfg stick_floating=1): the on-screen joystick
+ * floats -- any left-half touch not on a button anchors it where the
+ * thumb lands (default 0: the fixed circle). The anchor + active flag
+ * come from the touch layer's AtOut each pump (at_apply); the ring is
+ * drawn at the anchor while active, and not at all while idle. */
+static int stick_floating_on;
+static float android_stick_fx, android_stick_fy;   /* floating stick anchor, drawable px */
+static int android_stick_floating_active;          /* a floating stick is currently held */
 
 /* (Re-)read the settings and apply them to the input state. */
 static void platform_android_apply_settings(void)
@@ -171,10 +182,11 @@ static void platform_android_apply_settings(void)
     front_touch_on = android_settings_front_touch();
     touch_mode = android_settings_touch_mode();
     onscreen_buttons_on = android_settings_onscreen_buttons();
+    stick_floating_on = android_settings_stick_floating();
     android_customize_load();   /* controls_layout.cfg overrides, if saved */
-    rt_log("android: touch %s, mode %s, on-screen buttons %s",
+    rt_log("android: touch %s, mode %s, on-screen buttons %s, floating stick %s",
            front_touch_on ? "on" : "off", touch_mode == PAD_TOUCH_SPLIT ? "split" : "drag",
-           onscreen_buttons_on ? "on" : "off");
+           onscreen_buttons_on ? "on" : "off", stick_floating_on ? "on" : "off");
 }
 
 /* ---- window / GL -------------------------------------------------------- */
@@ -640,7 +652,9 @@ int android_button_rect(int id, float *x, float *y, float *w, float *h)
  * be drawn but untappable or tappable but invisible. Skip ONLY while an
  * in-engine cutscene is playing (igi_ui_state() == WINDOW_STATE_CUTSCENE,
  * state 16); Map only while the map computer is up; the full set in
- * gameplay; nothing in the menus. Skip and Map never co-exist, which is
+ * gameplay, except the contextual hides below (RELOAD without a magazine,
+ * AIM without a sight -- a query that cannot determine the weapon leaves
+ * the button visible); nothing in the menus. Skip and Map never co-exist, which is
  * why they share one top-right text spot in the table. The cutscene check
  * is first: a cutscene is not gameplay (pad_in_gameplay() is state 9),
  * so without it Skip would never be visible at all. */
@@ -650,12 +664,30 @@ static int android_button_visible(int id)
      * so each one can be grabbed. */
     if (android_customize_active())
         return 1;
+    /* Floating stick: while it is on and idle, the fixed stick ring is not
+     * drawn at its home spot (the stick appears where the thumb lands, so
+     * there is no fixed ring to show); once a floating stick is active the
+     * ring IS drawn, at the anchor (android_button_to_cmd overrides its
+     * rect). Customise mode above still shows it, so it can be grabbed. */
+    if (id == AB_STICK && stick_floating_on && !android_stick_floating_active)
+        return 0;
     if (igi_ui_state() == WINDOW_STATE_CUTSCENE)
         return id == AB_SKIP;
     if (igi_computer_active())
         return id == AB_MAP;
-    if (pad_in_gameplay())
+    if (pad_in_gameplay()) {
+        /* Contextual buttons: hide only on a positive "does not apply"
+         * from the weapon query (igi_controls.c). -1 (the weapon cannot
+         * be determined) leaves the button visible -- never hide a button
+         * on a guess. No ALT button exists in this port (AB_COUNT is
+         * full at 12), so there is nothing to hide for the M203 /
+         * proximity mine. */
+        if (id == AB_RELOAD && igi_current_weapon_has_magazine() == 0)
+            return 0;
+        if (id == AB_AIM && igi_current_weapon_has_sight() == 0)
+            return 0;
         return 1;
+    }
     return 0;
 }
 
@@ -786,6 +818,8 @@ static void android_buttons_release_all(void)
     }
     android_stick_finger = -1;
     android_stick_kx = android_stick_ky = 0.0f;
+    android_stick_fx = android_stick_fy = 0.0f;
+    android_stick_floating_active = 0;
 }
 
 /* Fill one ButtonsCmd entry from the table + layout + held state. */
@@ -798,7 +832,15 @@ static void android_button_to_cmd(int id, OnscreenButton *b)
     b->y = r->y;
     b->w = r->w;
     b->h = r->h;
-    b->pressed = android_btn_held[id] || android_customize_is_grabbed(id);
+    b->pressed = android_btn_held[id] || android_customize_is_grabbed(id) ||
+                 (id == AB_USE && igi_usable_nearby() == 1);
+    /* USE's active state: when something is usable nearby the button draws
+     * in its pressed look (darker disc, full-white icon -- bk_buttons style
+     * 1 varies only `pressed`, the renderer has no glow / active state for
+     * buttons). A real glow (e.g. a yellow ring) needs a render-side change
+     * in render_backend.c, outside this change; until then the pressed look
+     * is the only visual channel available here. -1 (undetermined) or 0
+     * leaves USE exactly as it is. */
     b->style = 1;
     b->icon = d->icon;
     b->pill = d->pill;
@@ -808,6 +850,15 @@ static void android_button_to_cmd(int id, OnscreenButton *b)
     if (id == AB_STICK) {
         b->kx = android_stick_kx;
         b->ky = android_stick_ky;
+        /* Floating stick, active: move the whole button to the anchor --
+         * the backend draws the ring at the rect centre and the knob at
+         * centre + (kx, ky), so the ring follows the thumb. The rect keeps
+         * its laid-out size (the ring radius the touch layer engaged with).
+         * Idle, the button is not drawn at all (android_button_visible). */
+        if (stick_floating_on && android_stick_floating_active) {
+            b->x = android_stick_fx - r->w * 0.5f;
+            b->y = android_stick_fy - r->h * 0.5f;
+        }
     }
 }
 
@@ -876,6 +927,14 @@ static void at_apply(const AtOut *out)
     }
     android_stick_kx = out->stick_kx;
     android_stick_ky = out->stick_ky;
+    /* Floating stick: the anchor the ring is drawn at while the stick is
+     * active. out->stick_active is also set by the fixed joystick, but in
+     * floating mode the fixed joystick can never engage (the touch layer
+     * skips its button in the hit-test), so floating-on + active is
+     * exactly the floating stick. */
+    android_stick_fx = out->stick_fx;
+    android_stick_fy = out->stick_fy;
+    android_stick_floating_active = stick_floating_on && out->stick_active;
     memcpy(vstick_want, out->stick_want, sizeof(vstick_want));
 }
 
@@ -890,6 +949,7 @@ static void at_build_frame(AtFrame *in, AtMode mode)
     in->mode = mode;
     in->buttons_on = onscreen_buttons_on;
     in->split_mode = touch_mode == PAD_TOUCH_SPLIT;
+    in->stick_floating = stick_floating_on;
     float sx, sy, ox, oy;
     render_backend_menu_transform(&sx, &sy, &ox, &oy);
     in->menu_scale = sx;

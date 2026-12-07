@@ -1020,4 +1020,79 @@ void igi_button_action(IgiButtonAction button, int down)
     }
     igi_action_press(bit, down);
 }
+
+/* ---- contextual buttons (Android): the current weapon ---------------------
+ * What the Platform phase needs to hide buttons that do not apply (RELOAD
+ * without a magazine, AIM without a sight) and to light up USE when
+ * something is usable. All three queries are tri-state (1 yes / 0 no /
+ * -1 cannot be determined); -1 leaves the button exactly as it is.
+ *
+ * STATUS: all three return -1 today -- the buttons stay visible and USE
+ * stays unlit, exactly as before. The queries CANNOT be filled in from
+ * what this repo has established yet, and they are not faked. What is
+ * established, and what is still missing:
+ *
+ * Established (runtime/src/igi_cheats.c, verified from the recompiled
+ * game code there): the weapon roster at 0x56E258 (stride 1768, count at
+ * 0x57B18C), lookup 0x413BD0(id) returning the record or 0, record +0 id,
+ * record +0x648 clip size, record +0x6D8 Gun subclass task-type id; the
+ * player Human's children at +8, each Gun child's record at +296, clip
+ * at +324 (-2 = unloaded), task-type id at +292.
+ *
+ * Missing (1): no route to the player Human node exists in this file.
+ * The only per-step route established in the repo is the HumanPlayer
+ * update probe 0x454EE0, whose node (RD32(sp + 4), type-checked
+ * "HumanPlayer") is owned by igi_cheats_probe in igi_cheats.c. No
+ * global pointer to the player Human is established anywhere.
+ * Missing (2): no Human field holding the CURRENT Gun is established.
+ * The Gun children can be walked, but nothing in the repo marks which
+ * one is current -- do NOT assume the first or last child is current.
+ * Missing (3): no weapon ids for MP5SD / Dragunov / binoculars, and no
+ * sight/zoom field offset in the weapon record, are established -- so
+ * "has sight" cannot be mapped yet. The target set is MP5SD, Dragunov
+ * and binoculars (playigi's ZOOM set; this port's AIM is AlternateFire,
+ * the sights action, i.e. the same thing).
+ * Missing (4): no usable-nearby query exists in the repo. No function
+ * or flag for the Activate availability check is established; the
+ * Activate action bit is an input, not a state query.
+ *
+ * Mappings for the fill-in, decided now so the next step is mechanical:
+ * "has a magazine" means the current weapon's record clip size
+ * (record +0x648) is > 0. Knife, hand grenade, FlashBang, proximity
+ * mine, medipack, binoculars and the map computer have clip size 0 (no
+ * magazine); the LAW 80's clip size is NOT established in this repo, so
+ * it follows its record, never a hardcoded list. No ALT button exists
+ * in this port (AB_COUNT is full at 12 in platform_android.c), so there
+ * is nothing to hide for the M203 / proximity mine -- the M203 alt-fire
+ * has no button at all.
+ *
+ * Next step (RE work, not a guess): read the NextWeapon / weapon-switch
+ * path to find the Human field holding the current Gun, read the weapon
+ * record for a name / sight field (or establish the MP5SD / Dragunov /
+ * binoculars ids through the roster lookup), and find the Activate
+ * availability check (plausibly inside the HumanPlayer update 0x454EE0
+ * itself). 0x454EE0 is already in GAME_HOOKS (tools/recomp/gen.py), so
+ * routing the player node here needs only a case in the rt_probe
+ * dispatch (runtime/src/igi_fixes.c) feeding igi_controls_probe -- no
+ * generator change. Then fill these three functions in; the Platform
+ * phase already calls them and already implements the safe fallback. */
+
+int igi_current_weapon_has_magazine(void)
+{
+    /* Missing (1) + (2): no player node route, no current-Gun field. */
+    return -1;
+}
+
+int igi_current_weapon_has_sight(void)
+{
+    /* Missing (1) + (2) + (3): no player node route, no current-Gun
+     * field, no sight mapping. */
+    return -1;
+}
+
+int igi_usable_nearby(void)
+{
+    /* Missing (4): no Activate availability check established. */
+    return -1;
+}
 #endif /* __ANDROID__ */

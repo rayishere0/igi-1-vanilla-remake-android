@@ -35,6 +35,17 @@
  * carried over as the Android value) with a 0.038-width dead-zone floor.
  * The joystick knob is clamped to 0.70 of the ring radius (drawing only).
  *
+ * FLOATING STICK (igi.cfg stick_floating=1, default 0 = the fixed circle).
+ * With it on, a touch starting on the left half that is not on a button
+ * anchors the stick where the thumb lands, exactly like the SPLIT anchored
+ * stick -- same hysteresis, same latch -- except the radius is the
+ * on-screen joystick's ring radius from its laid-out rect (engage floor 0,
+ * like the fixed joystick), so the drawn ring matches the feel. The fixed
+ * stick button is skipped by the hit-test while floating is on (it is only
+ * a visual hint then), and the anchor + knob offset go out in AtOut
+ * (stick_fx/fy, stick_kx/ky) for the adapter to draw the ring there. While
+ * the stick is idle in floating mode the ring is not drawn at all.
+ *
  * TAP. A tap is a touch that moves at most max(8 px, 0.05 * drawable
  * width) and lasts at most 60 polls (~1 s). A tap click is held 8 polls
  * so the game's once-per-frame poll sees it; a value-widget arrow key is
@@ -406,6 +417,12 @@ static int button_hit(const AtFrame *in, float x, float y)
         const AtButton *b = &in->buttons[i];
         if (!b->visible)
             continue;
+        /* Floating stick: the fixed stick button is not a button while
+         * floating is on (it is only a visual hint) -- a touch on it, or
+         * anywhere else on the left half, anchors the floating stick
+         * instead. Every other button still wins over the stick zone. */
+        if (in->stick_floating && b->is_stick)
+            continue;
         float padf = b->is_stick ? 0.25f : 0.15f;
         float padx = b->w * padf, pady = b->h * padf;
         if (x < b->x - padx || x >= b->x + b->w + padx ||
@@ -501,7 +518,13 @@ static void gameplay_poll(const AtFrame *in, AtOut *out)
                 continue;
             }
         }
-        int left = !in->buttons_on && in->split_mode && px < in->dw / 2;
+        /* Left half, not on a button: the movement stick. SPLIT (buttons
+         * off) anchors it there; with the floating stick on (buttons on)
+         * the same rule applies -- any left-half touch becomes the stick
+         * centre. The right half is aim instead. */
+        int left = px < in->dw / 2 &&
+                   ((!in->buttons_on && in->split_mode) ||
+                    (in->buttons_on && in->stick_floating));
         if (left) {
             if (new_stick_id < 0) {
                 new_stick_id = (int)id;
@@ -578,18 +601,49 @@ static void gameplay_poll(const AtFrame *in, AtOut *out)
     gp_fire_x = new_fire_x;
     gp_fire_y = new_fire_y;
 
-    /* Virtual movement stick (SPLIT left half): anchored where it landed. */
+    /* Virtual movement stick (SPLIT left half, or the floating stick with
+     * the buttons on): anchored where it landed. */
     if (have_stick) {
         if (new_stick_id != (int)gp_stick_id) {
             gp_stick_ax = stick_x;
             gp_stick_ay = stick_y;
         }
         gp_stick_id = new_stick_id;
+        /* Radius: the SPLIT stick is width-based (see above); the floating
+         * stick uses the on-screen joystick's ring radius from its laid-out
+         * rect, engage floor 0 -- the same geometry the adapter draws the
+         * ring with, so the ring and the feel agree. Without a laid-out
+         * stick button, fall back to the SPLIT radius. */
+        float st_radius = (float)stick_radius, st_dead = (float)stick_dead;
+        if (in->buttons_on && in->stick_floating) {
+            const AtButton *stick_btn = NULL;
+            for (int i = 0; i < in->n_buttons; i++)
+                if (in->buttons[i].is_stick)
+                    stick_btn = &in->buttons[i];
+            if (stick_btn && stick_btn->w > 0.0f) {
+                st_radius = stick_btn->w * 0.5f;
+                st_dead = 0.0f;
+            }
+        }
         int ox = stick_x - gp_stick_ax, oy = stick_y - gp_stick_ay;
-        out->stick_want[0] = (uint8_t)at_stick_dir_hold(&gp_stick_held[0], (float)-oy, (float)stick_radius, (float)stick_dead);
-        out->stick_want[1] = (uint8_t)at_stick_dir_hold(&gp_stick_held[1], (float)oy, (float)stick_radius, (float)stick_dead);
-        out->stick_want[2] = (uint8_t)at_stick_dir_hold(&gp_stick_held[2], (float)-ox, (float)stick_radius, (float)stick_dead);
-        out->stick_want[3] = (uint8_t)at_stick_dir_hold(&gp_stick_held[3], (float)ox, (float)stick_radius, (float)stick_dead);
+        out->stick_want[0] = (uint8_t)at_stick_dir_hold(&gp_stick_held[0], (float)-oy, st_radius, st_dead);
+        out->stick_want[1] = (uint8_t)at_stick_dir_hold(&gp_stick_held[1], (float)oy, st_radius, st_dead);
+        out->stick_want[2] = (uint8_t)at_stick_dir_hold(&gp_stick_held[2], (float)-ox, st_radius, st_dead);
+        out->stick_want[3] = (uint8_t)at_stick_dir_hold(&gp_stick_held[3], (float)ox, st_radius, st_dead);
+        /* Drawing: the anchor + the knob offset from it, clamped to 0.70
+         * of the radius like the fixed joystick. The adapter draws the
+         * ring at the anchor while the stick is active (floating mode);
+         * with the buttons off (SPLIT) nothing is drawn, so these are
+         * harmless there. */
+        float klen = sqrtf((float)(ox * ox + oy * oy));
+        float kcl = klen > st_radius * AT_KNOB_CLAMP ? st_radius * AT_KNOB_CLAMP : klen;
+        if (klen > 0.001f) {
+            out->stick_kx = (float)ox / klen * kcl;
+            out->stick_ky = (float)oy / klen * kcl;
+        }
+        out->stick_active = 1;
+        out->stick_fx = (float)gp_stick_ax;
+        out->stick_fy = (float)gp_stick_ay;
     } else {
         gp_stick_id = -1;
         /* Do NOT clear the latch here: the on-screen joystick below
@@ -634,8 +688,14 @@ static void gameplay_poll(const AtFrame *in, AtOut *out)
             gp_joy_id = joy_id;
         } else {
             gp_joy_id = -1;
-            out->stick_kx = out->stick_ky = 0.0f;
-            out->stick_active = 0;
+            /* Do not zero the knob/anchor here while the anchored
+             * (floating) stick is active: that branch already set them
+             * above, and this else would wipe the ring the adapter is
+             * about to draw at the anchor. */
+            if (!have_stick) {
+                out->stick_kx = out->stick_ky = 0.0f;
+                out->stick_active = 0;
+            }
         }
     }
     /* No stick active at all: drop the latched directions. */

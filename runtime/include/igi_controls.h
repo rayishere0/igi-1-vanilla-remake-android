@@ -131,6 +131,17 @@ uint8_t igi_action_key(uint32_t action);
 void igi_action_press(uint32_t action, int down);
 /* Press/release one on-screen button's action (the table above). */
 void igi_button_action(IgiButtonAction button, int down);
+
+/* Contextual buttons (Android): what the player's current weapon offers, so
+ * the Platform phase can hide buttons that do not apply and light up USE
+ * when something is usable. Each query is tri-state: 1 = yes, 0 = no,
+ * -1 = cannot be determined. -1 is the safe fallback: the Platform phase
+ * leaves the button exactly as it is (visible, unlit) -- a button is never
+ * hidden and USE never glows on a guess. See runtime/src/igi_controls.c
+ * for what is established and what is still missing. */
+int igi_current_weapon_has_magazine(void);
+int igi_current_weapon_has_sight(void);
+int igi_usable_nearby(void);
 #endif
 
 /* Called once the executable is in memory, before it runs. */
