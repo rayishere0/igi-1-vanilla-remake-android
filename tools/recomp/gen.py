@@ -65,6 +65,7 @@ GAME_HOOKS = [
     0x004ED5E0,   # input: bind the player's key bindings for play
     0x0046AC30,   # map computer screen: per-frame update (its own mouse cursor)
     0x00402FF0,   # DefineGameOptions: register the Vita options script functions
+    0x00454EE0,   # HumanPlayer/HumanSoldier* update: cheat applier probe (runtime/src/igi_cheats.c)
 ]
 
 # MSVC CRT setjmp/longjmp: setjmp call sites become host setjmp, and the

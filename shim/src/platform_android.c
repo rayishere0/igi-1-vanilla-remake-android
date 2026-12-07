@@ -25,18 +25,23 @@
  *     events through the game's own sinks.
  *   - Bluetooth / USB mouse: relative motion and buttons, like the desktop.
  *
- * On-screen buttons (layout 1:1 from Ray's screenshot, parent conversation
- * 2026-12-06 01:23 IST, image-416dfcc9.png, cropped 1280x720; the old
- * repo's button table supplies the fractions and diameters, the screenshot
- * wins on any conflict): hamburger top-left for the pause menu, "Map" text
- * top-right, virtual joystick bottom-left, LARGE circular FIRE bottom-right,
- * AIM / SPRINT / USE in a vertical column on the right, WEAPON / RELOAD /
- * JUMP in a small cluster below Fire. Plain subtle white thin outlines, no
- * padding, no glow, no glass. Drawn by the game's own HUD (bk_buttons
- * style 1) via platform_android_draw_overlays(), hit-tested against the
- * same rects. No Goggles/Binoculars button is drawn (none is visible in
- * the screenshot). The perf overlay ("fps: 30.04") and the cropped debug
- * text ("Z YT") are not buttons.
+ * On-screen buttons (layout 1:1 from Ray's screenshot
+ * workspace/user/media_library/image/image-a6076f75.png, 1315x533, measured
+ * 2026-12-07 -- the screenshot wins on any conflict with the old table):
+ * a door/exit icon top-right for the pause menu, "Map" text top-right,
+ * virtual joystick bottom-left (green ring, red figure, grey knob), LARGE
+ * circular FIRE right-centre with a solid diagonal bullet, AIM crosshair
+ * above it, and a bottom row of RELOAD (circular arrows) / USE (hand) /
+ * CROUCH (crouching person). All
+ * round buttons are dark translucent discs with a thin light outline and a
+ * solid white icon (bk_buttons style 1). Drawn by the game's own HUD via
+ * platform_android_draw_overlays(), hit-tested against the same rects.
+ * The green HUD text "Mp5 SD3" + "49" below Fire is the game's own
+ * weapon/ammo readout, NOT a touch button. No Goggles/Binoculars button
+ * is drawn (none is visible in the screenshot). The reference shows TWO
+ * crouching-person icons (mid-right small, bottom row); the port has only
+ * one crouch action (IGI_BUTTON_CROUCH, a toggle), so only the bottom-row
+ * one is kept -- see the layout comment below and LAYOUT.md.
  *
  * The buttons drive the game's own actions through igi_button_action()
  * (runtime/src/igi_controls.c, OpenIGI defaults): Fire HOLD, Aim HOLD
@@ -74,6 +79,7 @@
  * where it was. */
 #if defined(__ANDROID__)
 #include "platform.h"
+#include "android_customize.h"
 #include "android_settings.h"
 #include "android_touch.h"
 #include "bench.h"
@@ -133,20 +139,29 @@ static int touch_mode = PAD_TOUCH_DRAG;
  * drawing (bk_buttons style 1) and hit-testing are the "on-screen touch
  * buttons" section below.
  *
- * TOUCH-CONTROL DESIGN (Ray, 2026-12-04; reference
- * workspace/user/media_library/image/image-18d6a48c.png, re-measured
- * against image-416dfcc9.png 2026-12-06 -- IGI on a phone, snowy
- * mission). NOTHING fancy: subtle white only, no extra padding, no
- * heavy backgrounds, no glass, no glow, plain and simple, 1:1 with the
- * image. Layout (landscape): top-left a small hamburger/menu icon (thin
- * white outline); top-right plain white "Map" text; left side a white
- * circular joystick; right side a large circular fire button with a
- * bullet icon, a crosshair/aim button, a running-man (sprint) icon, a
- * door/use icon, and a small bottom-right cluster (jump, reload, next
- * weapon) -- all thin white outlines, semi-transparent, minimal. Do NOT
- * reuse the Vita's button look (semi-transparent rounded rects with a
- * one-letter label); the Android controls use this reference style
- * instead. Do not invent a different control style. */
+ * TOUCH-CONTROL DESIGN (Ray; reference
+ * workspace/user/media_library/image/image-a6076f75.png, 1315x533,
+ * re-measured 2026-12-07 -- the old image-416dfcc9.png layout is
+ * superseded). Style: dark translucent disc + thin light outline + solid
+ * white icon, 1:1 with the image; joystick green ring + red figure + grey
+ * knob; "Map" / "Skip" plain white text, no disc. Do NOT reuse the Vita's
+ * button look (semi-transparent rounded rects with a one-letter label);
+ * the Android controls use this reference style instead. Do not invent a
+ * different control style.
+ *
+ * MEASUREMENT NOTE -- the task brief's fractions for this screenshot were
+ * checked against the file and corrected where they disagreed (bbox +
+ * bright-pixel components): door (0.965, 0.327) not (0.953, 0.28); fire
+ * (0.870, 0.631) not (0.848, 0.578); bottom row cy 0.841 not 0.898;
+ * joystick centre (0.124, 0.792) not (0.090, 0.867) -- the brief's
+ * joystick point was the grey knob, not the ring centre. Diameters in the
+ * table are d = fraction of drawable HEIGHT (that is what the table means),
+ * converted from the screenshot's width-fractions at the reference aspect
+ * (1315/533 = 2.47) to a phone aspect of 2.22 (2400x1080): d = d_width *
+ * 2.22. So a button that is 0.080 of the screenshot width is d 0.178 here.
+ * On a phone with a different aspect the buttons keep their height-relative
+ * size and drift slightly against the screenshot's width-relative size --
+ * flagged in GAPS.md; Ray to confirm on device. */
 static int onscreen_buttons_on;
 
 /* (Re-)read the settings and apply them to the input state. */
@@ -156,6 +171,7 @@ static void platform_android_apply_settings(void)
     front_touch_on = android_settings_front_touch();
     touch_mode = android_settings_touch_mode();
     onscreen_buttons_on = android_settings_onscreen_buttons();
+    android_customize_load();   /* controls_layout.cfg overrides, if saved */
     rt_log("android: touch %s, mode %s, on-screen buttons %s",
            front_touch_on ? "on" : "off", touch_mode == PAD_TOUCH_SPLIT ? "split" : "drag",
            onscreen_buttons_on ? "on" : "off");
@@ -428,8 +444,12 @@ static void mouse_motion(int32_t mx, int32_t my)
 
 enum AndroidButtonId {
     AB_MENU, AB_MAP, AB_STICK, AB_FIRE, AB_AIM, AB_SPRINT, AB_JUMP, AB_RELOAD, AB_USE, AB_WEAPON, AB_CROUCH,
+    AB_SKIP,
     AB_COUNT
 };
+/* AB_COUNT is 12 == BUTTONS_MAX: the table is FULL. No further button can
+ * be added without raising BUTTONS_MAX (render_backend.h) and AT_MAX_BUTTONS
+ * (android_touch.h, currently 16, so the touch layer still has room). */
 enum AndroidButtonKind { ABK_ACTION, ABK_KEY, ABK_STICK };
 typedef struct AndroidButtonDef {
     uint8_t icon;       /* AND_ICON_* (render_backend.h), 0 = text only */
@@ -444,43 +464,92 @@ typedef struct AndroidButtonDef {
                            has no keyboard key (-1 = keyboard only, never a mouse button) */
     int tap;            /* ABK_ACTION: 1 = TAP (~100 ms per fresh press), 0 = HOLD */
     uint8_t dik;        /* ABK_KEY: the DirectInput code (Escape) */
+    const char *name;   /* save-file name for controls_layout.cfg ("MENU", "FIRE", ...);
+                           NULL until the button's name lands (AB_SKIP: add "SKIP") */
 } AndroidButtonDef;
-/* Layout (landscape, fractions of the drawable), from the old repo's
- * button table (measured 1:1 from the reference image-94cd741d.png, the
- * snowy-mission phone shot) against Ray's 2026-12-06 screenshot
- * image-416dfcc9.png (cropped 1280x720 -- absolute fractions cannot be
- * read off the crop directly, so the table stands and the screenshot
- * governs the arrangement). Hamburger top-left (bare lines, no ring);
- * "Map" top-right (bare text); bottom-left joystick; right side a LARGE
- * fire circle (diagonal bullet) with the aim crosshair above it, the
- * door/use icon above that on the right edge at mid-height, and the jump
- * figure below the aim; a small bottom-right cluster along the very
- * bottom edge (next weapon, reload, sprint). Fire is the largest button.
+/* Layout (landscape, fractions of the drawable), measured 1:1 from the
+ * reference image-a6076f75.png (1315x533, 2026-12-07) -- see the
+ * MEASUREMENT NOTE above. cx is a fraction of drawable width, cy a
+ * fraction of drawable height, d a fraction of drawable height.
  *
- * NOTE -- joystick size: the task text calls the joystick a "large
- * circle", but the old measured table has it small (d 0.063 of drawable
- * height, ~68 px on a 1080p drawable, vs Fire 0.133). The table value is
- * kept -- it was measured 1:1 from the earlier reference -- and the
- * discrepancy is flagged for Ray to confirm on device; if the joystick
- * reads small next to Fire, grow d (0.10-0.12 keeps it below Fire).
+ * Reference buttons, in the screenshot's own positions: door/menu
+ * top-right, "Map" top-right text, joystick bottom-left, LARGE fire
+ * right-centre, aim crosshair above fire, bottom row reload / use(hand) /
+ * crouch left-to-right. The reference's small mid-right crouching-person
+ * button (measured ~(0.971, 0.655)) is NOT in the table: it would be a
+ * second button for the same IGI_BUTTON_CROUCH toggle (the port has no
+ * prone / second stance action), and AB_COUNT is full at 12 with Skip.
+ * If Ray wants that slot filled, it needs a new action first -- see
+ * LAYOUT.md / GAPS.md.
  *
- * The table is const: the layout is fixed at the 1:1 defaults.
+ * Buttons the reference does NOT show (Sprint, Jump, Weapon-switch) are
+ * kept, restyled to the same disc+outline+white-icon look, in a vertical
+ * column at cx 0.760 (Weapon 0.680 / Jump 0.550 / Sprint 0.420) -- the
+ * empty centre-right strip between the joystick and the fire cluster.
+ * They clear Fire (left edge 0.830) and the bottom row (top edge 0.775)
+ * with room to spare; d 0.095, smaller than the reference's small buttons,
+ * so the column fits without touching anything. Map and Skip share the
+ * same top-right text spot (0.927, 0.073): they never co-exist (Map in
+ * gameplay / on the map computer, Skip only in a cutscene), so sharing
+ * the spot costs no button and keeps both where Ray put them.
+ *
+ * The table is const: the layout is fixed at the 1:1 defaults. A saved custom
+ * layout (controls_layout.cfg, shim/src/android_customize.c) overrides the
+ * fractions per button in android_buttons_layout(); without one the defaults
+ * below stand.
  * android_buttons_layout() reads this table, so the layout, hit-testing
  * and drawing all agree. */
 static const AndroidButtonDef android_buttons[AB_COUNT] = {
-    /*                          icon                    pill ring text    cx      cy      d       kind        action                 mouse tap dik */
-    { AND_ICON_HAMBURGER, 0, 0, NULL,   0.030f, 0.061f, 0.050f, ABK_KEY,   0,                   -1,   0, DIK_ESCAPE },   /* menu */
-    { AND_ICON_NONE,      0, 0, "Map",  0.927f, 0.073f, 0.0f,   ABK_ACTION, IGI_BUTTON_MAP,    -1,   1, 0 },          /* map */
-    { AND_ICON_STICK,     0, 0, NULL,   0.139f, 0.877f, 0.063f, ABK_STICK, 0,                   -1,   0, 0 },          /* joystick */
-    { AND_ICON_BULLET,    0, 1, NULL,   0.867f, 0.758f, 0.133f, ABK_ACTION, IGI_BUTTON_FIRE,    0,   0, 0 },          /* fire */
-    { AND_ICON_CROSSHAIR, 0, 1, NULL,   0.961f, 0.645f, 0.093f, ABK_ACTION, IGI_BUTTON_AIM,     1,   0, 0 },          /* aim */
-    { AND_ICON_RUN,       0, 1, NULL,   0.920f, 0.947f, 0.085f, ABK_ACTION, IGI_BUTTON_SPRINT, -1,   1, 0 },          /* sprint */
-    { AND_ICON_JUMP,      0, 1, NULL,   0.970f, 0.795f, 0.079f, ABK_ACTION, IGI_BUTTON_JUMP,   -1,   1, 0 },          /* jump */
-    { AND_ICON_RELOAD,    0, 1, NULL,   0.855f, 0.948f, 0.079f, ABK_ACTION, IGI_BUTTON_RELOAD, -1,   1, 0 },          /* reload */
-    { AND_ICON_USE,       0, 1, NULL,   0.962f, 0.493f, 0.086f, ABK_ACTION, IGI_BUTTON_USE,    -1,   1, 0 },          /* use */
-    { AND_ICON_WEAPON,    0, 1, NULL,   0.798f, 0.947f, 0.079f, ABK_ACTION, IGI_BUTTON_WEAPON, -1,   1, 0 },          /* weapon */
-    { AND_ICON_NONE,      0, 0, "Crouch", 0.710f, 0.947f, 0.079f, ABK_ACTION, IGI_BUTTON_CROUCH, -1,   1, 0 },          /* crouch */
+    /*                          icon                    pill ring text    cx      cy      d       kind        action                 mouse tap dik           name */
+    { AND_ICON_DOOR,      0, 1, NULL,   0.965f, 0.327f, 0.113f, ABK_KEY,   0,                   -1,   0, DIK_ESCAPE, "MENU" },   /* menu (door) */
+    { AND_ICON_NONE,      0, 0, "Map",  0.927f, 0.073f, 0.0f,   ABK_ACTION, IGI_BUTTON_MAP,    -1,   1, 0, "MAP" },          /* map */
+    { AND_ICON_STICK,     0, 0, NULL,   0.124f, 0.792f, 0.185f, ABK_STICK, 0,                   -1,   0, 0, "STICK" },          /* joystick */
+    { AND_ICON_BULLET,    0, 1, NULL,   0.870f, 0.631f, 0.178f, ABK_ACTION, IGI_BUTTON_FIRE,    0,   0, 0, "FIRE" },          /* fire */
+    { AND_ICON_CROSSHAIR, 0, 1, NULL,   0.966f, 0.504f, 0.118f, ABK_ACTION, IGI_BUTTON_AIM,     1,   0, 0, "AIM" },          /* aim */
+    { AND_ICON_RUN,       0, 1, NULL,   0.760f, 0.420f, 0.095f, ABK_ACTION, IGI_BUTTON_SPRINT, -1,   1, 0, "SPRINT" },          /* sprint */
+    { AND_ICON_JUMP,      0, 1, NULL,   0.760f, 0.550f, 0.095f, ABK_ACTION, IGI_BUTTON_JUMP,   -1,   1, 0, "JUMP" },          /* jump */
+    { AND_ICON_RELOAD,    0, 1, NULL,   0.788f, 0.841f, 0.132f, ABK_ACTION, IGI_BUTTON_RELOAD, -1,   1, 0, "RELOAD" },          /* reload */
+    { AND_ICON_USE,       0, 1, NULL,   0.871f, 0.841f, 0.133f, ABK_ACTION, IGI_BUTTON_USE,    -1,   1, 0, "USE" },          /* use (hand) */
+    { AND_ICON_WEAPON,    0, 1, NULL,   0.760f, 0.680f, 0.095f, ABK_ACTION, IGI_BUTTON_WEAPON, -1,   1, 0, "WEAPON" },          /* weapon */
+    { AND_ICON_CROUCH,    0, 1, NULL,   0.930f, 0.841f, 0.131f, ABK_ACTION, IGI_BUTTON_CROUCH, -1,   1, 0, "CROUCH" },          /* crouch (person) */
+    { AND_ICON_NONE,      0, 0, "Skip", 0.927f, 0.073f, 0.0f,   ABK_KEY,   0,                   -1,   0, DIK_ESCAPE, "SKIP" },   /* skip (cutscene only) */
 };
+
+/* Button-table accessors for the customise module (android_customize.h):
+ * the table lives here, so names, defaults and rects are answered here. */
+int android_button_count(void)
+{
+    return AB_COUNT;
+}
+
+const char *android_button_name(int id)
+{
+    if (id < 0 || id >= AB_COUNT)
+        return NULL;
+    return android_buttons[id].name;
+}
+
+int android_button_id_by_name(const char *name)
+{
+    if (!name)
+        return -1;
+    for (int i = 0; i < AB_COUNT; i++)
+        if (android_buttons[i].name && strcmp(name, android_buttons[i].name) == 0)
+            return i;
+    return -1;
+}
+
+void android_button_default(int id, float *cx, float *cy, float *d)
+{
+    if (id < 0 || id >= AB_COUNT)
+        return;
+    if (cx)
+        *cx = android_buttons[id].cx;
+    if (cy)
+        *cy = android_buttons[id].cy;
+    if (d)
+        *d = android_buttons[id].d;
+}
 
 typedef struct AndroidButtonRect {
     float x, y, w, h;   /* drawable pixels (hit rect; also what bk_buttons draws) */
@@ -509,9 +578,21 @@ static void android_buttons_layout(void)
     for (int i = 0; i < AB_COUNT; i++) {
         const AndroidButtonDef *d = &android_buttons[i];
         float cx = d->cx * (float)dw, cy = d->cy * (float)dh;
+        float dd = d->d;
+        /* A saved custom layout (controls_layout.cfg) overrides the table
+         * fractions; without one the 1:1 defaults above stand. A resized
+         * diameter only applies to buttons that have one (a text button
+         * such as "Map" stays text-sized). */
+        float ocx, ocy, od;
+        if (android_customize_override(i, &ocx, &ocy, &od)) {
+            cx = ocx * (float)dw;
+            cy = ocy * (float)dh;
+            if (d->d > 0.0f && od > 0.0f)
+                dd = od;
+        }
         float w, h;
-        if (d->d > 0.0f) {
-            w = h = d->d * (float)dh;
+        if (dd > 0.0f) {
+            w = h = dd * (float)dh;
         } else {
             /* Text button: the rect is the text plus padding (the hit area;
              * the text is centred in it, the pill outline follows the rect). */
@@ -529,12 +610,42 @@ static void android_buttons_layout(void)
     }
 }
 
+/* The button's currently laid-out rect (drawable pixels), for the customise
+ * module's hit-testing and clamping. Recomputes the layout first, so the
+ * rect is current even mid-drag. */
+int android_button_rect(int id, float *x, float *y, float *w, float *h)
+{
+    if (id < 0 || id >= AB_COUNT)
+        return 0;
+    android_buttons_layout();
+    if (x)
+        *x = android_rects[id].x;
+    if (y)
+        *y = android_rects[id].y;
+    if (w)
+        *w = android_rects[id].w;
+    if (h)
+        *h = android_rects[id].h;
+    return 1;
+}
+
 /* 1 when this button is in the currently visible set. The single source of
  * truth, used by both the drawing and the hit-testing, so a button can never
- * be drawn but untappable or tappable but invisible. Map only while the map
- * computer is up, the full set in gameplay, nothing in the menus. */
+ * be drawn but untappable or tappable but invisible. Skip ONLY while an
+ * in-engine cutscene is playing (igi_ui_state() == WINDOW_STATE_CUTSCENE,
+ * state 16); Map only while the map computer is up; the full set in
+ * gameplay; nothing in the menus. Skip and Map never co-exist, which is
+ * why they share one top-right text spot in the table. The cutscene check
+ * is first: a cutscene is not gameplay (pad_in_gameplay() is state 9),
+ * so without it Skip would never be visible at all. */
 static int android_button_visible(int id)
 {
+    /* Customise mode shows every button (even Map, which gameplay hides),
+     * so each one can be grabbed. */
+    if (android_customize_active())
+        return 1;
+    if (igi_ui_state() == WINDOW_STATE_CUTSCENE)
+        return id == AB_SKIP;
     if (igi_computer_active())
         return id == AB_MAP;
     if (pad_in_gameplay())
@@ -667,7 +778,7 @@ static void android_button_to_cmd(int id, OnscreenButton *b)
     b->y = r->y;
     b->w = r->w;
     b->h = r->h;
-    b->pressed = android_btn_held[id];
+    b->pressed = android_btn_held[id] || android_customize_is_grabbed(id);
     b->style = 1;
     b->icon = d->icon;
     b->pill = d->pill;
@@ -682,11 +793,13 @@ static void android_button_to_cmd(int id, OnscreenButton *b)
 
 /* Called once per presented frame (render_gl.c, next to the Vita's hook):
  * submit this frame's buttons to the renderer. Map only while the map
- * computer is up (so it can be tapped to close it), the full set in
- * gameplay, nothing in the menus. */
+ * computer is up (so it can be tapped to close it), Skip only in a
+ * cutscene, the full set in gameplay, nothing in the menus. */
 void platform_android_draw_overlays(void)
 {
-    if (!onscreen_buttons_on)
+    /* Customise mode draws the buttons even when they are turned off, so
+     * the layout can be arranged before it is switched back on. */
+    if (!onscreen_buttons_on && !android_customize_active())
         return;
     android_buttons_layout();
     ButtonsCmd c;
@@ -819,7 +932,19 @@ static int raw_menu_button_down;   /* a raw press is currently held */
 
 static int raw_menu_active(void)
 {
+    /* While customising, the touch layer owns every finger: the menu behind
+     * takes no taps, so no menu item can fire under the overlay. */
+    if (android_customize_active())
+        return 0;
     if (igi_computer_active())
+        return 0;
+    /* Never during a cutscene: the cutscene is routed through the touch
+     * layer (front_touch, mode 1) so the Skip button can be hit-tested.
+     * Without this guard a cutscene tap would ALSO land as a raw left
+     * mouse click at the tap point (raw_menu_place + pad_mouse_button),
+     * on top of the Skip Escape -- and igi_menu_cursor() already returns
+     * 0 in a cutscene, so the raw path has no cursor to place anyway. */
+    if (igi_ui_state() == WINDOW_STATE_CUTSCENE)
         return 0;
     int32_t cx, cy;
     if (igi_menu_cursor(&cx, &cy))
@@ -864,17 +989,54 @@ static void front_touch(void)
     android_tap_tick();
     if (!front_touch_on)
         return;
+    /* Customise Controls: the touch layer is owned by the customise module
+     * (drag a button to move it, pinch one to resize it, tap the menu button
+     * or BACK to save and leave). The menu behind stays up but takes no
+     * input, and at_poll does not run, so no game action can fire while
+     * customising. On entry, drop everything the old mode held, so nothing
+     * sticks. */
+    static int customising = 0;
+    if (android_customize_active()) {
+        if (!customising) {
+            customising = 1;
+            at_reset();
+            android_buttons_release_all();
+            memset(vstick_want, 0, sizeof(vstick_want));
+        }
+        int dw, dh;
+        platform_get_drawable_size(&dw, &dh);
+        android_customize_poll(dw, dh);
+        return;
+    }
+    customising = 0;
     /* Mode: 0 = menus / map computer, 1 = gameplay.
      * The computer shows only Map (tap it to close the map); gameplay
      * shows the full set. */
     int computer = igi_computer_active();
     int32_t menu_cursor_x = 0, menu_cursor_y = 0;
     int menu_open = !computer && igi_menu_cursor(&menu_cursor_x, &menu_cursor_y);
+    int cutscene = igi_ui_state() == WINDOW_STATE_CUTSCENE;
     int mode;
     /* Pausing does not change the guest's gameplay state. When a menu window
      * is open over gameplay (pause/options/mission dialogs), route touch to
      * its click path instead of treating it as camera aim. */
     if (!computer && pad_in_gameplay() && !menu_open)
+        mode = 1;
+    else if (cutscene)
+        /* A cutscene is NOT gameplay (state 16, not 9) and NOT a menu
+         * (igi_menu_cursor() returns 0 there), but the touch layer must
+         * still run: android_button_visible() shows ONLY Skip in a
+         * cutscene, and at_poll hit-tests only visible buttons, so the
+         * Skip tap reaches android_button_set while every other button
+         * is untappable. Without this, front_touch returned early in
+         * mode 0 and Skip could never fire -- the button would draw but
+         * no tap would ever reach it. A finger landing anywhere else in
+         * a cutscene becomes an aim finger (mouse motion the game
+         * almost certainly ignores mid-cutscene); that is unproven, see
+         * GAPS.md. Entering a cutscene keeps mode 1, so no mode-change
+         * release fires; at_poll releases buttons that just went
+         * invisible, except a FIRE finger held across the cutscene start
+         * keeps its role (touch-layer behaviour, unchanged). */
         mode = 1;
     else
         mode = 0;
@@ -938,6 +1100,16 @@ static uint8_t cstick_held[4];
 
 static void handle_key_event(const SDL_Event *e)
 {
+    /* While customising, the keyboard does not reach the game: BACK (or a
+     * hardware Escape) saves the layout and leaves; every other key is
+     * swallowed, so no key can drive the menu behind the overlay. */
+    if (android_customize_active()) {
+        uint8_t dik = platform_sdl_to_dik(e->key.keysym.scancode);
+        if (e->type == SDL_KEYDOWN && !e->key.repeat &&
+            (e->key.keysym.scancode == SDL_SCANCODE_AC_BACK || dik == DIK_ESCAPE))
+            android_customize_close(1);
+        return;
+    }
     int down = e->type == SDL_KEYDOWN;
     /* P2-5: the Android BACK key is exactly one Escape. SDL delivers it
      * as one SDL_KEYDOWN / SDL_KEYUP pair (SDL_SCANCODE_AC_BACK) and

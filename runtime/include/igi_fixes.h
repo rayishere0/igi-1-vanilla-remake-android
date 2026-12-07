@@ -12,9 +12,24 @@ int igi_skip_cutscene_2d(void);
 void igi_end_frame(void);
 
 /* State field of the UI window rendered last (5/2/6/0 menus, 16 in-engine
- * cutscene, 9 gameplay), or IGI_UI_NONE when none was drawn in the last frames. */
+ * cutscene, 9 gameplay), or IGI_UI_NONE when none was drawn in the last frames.
+ * A menu window rendered recently wins: while the pause menu is up, the state
+ * reads as the menu's even on frames where the gameplay HUD window rendered
+ * after it (the remembered menu window -- see igi_fixes.c), so the pause menu
+ * is never mistaken for gameplay. */
 #define IGI_UI_NONE 0xFFFFFFFFu
+/* In-engine cutscene window state (16). The define used to live only in
+ * runtime/src/igi_fixes.c; it is exposed here so the platform layer can show
+ * the cutscene Skip button only while a cutscene is playing. */
+#define WINDOW_STATE_CUTSCENE 16u
 uint32_t igi_ui_state(void);
+
+/* 1 while a menu window is up over gameplay (the pause menu, its options and
+ * its dialogs): a menu window rendered recently and the gameplay HUD window
+ * rendered recently too. False on the main menu, where no HUD window renders.
+ * The renderer draws such menus in the fitted (near-4:3) menu rect while the
+ * 3D scene behind them still fills the screen. */
+int igi_menu_over_gameplay(void);
 
 /* 1 while the map computer screen is up. That screen keeps its own mouse cursor,
  * which it moves only by the relative mouse motion from DirectInput (it ignores

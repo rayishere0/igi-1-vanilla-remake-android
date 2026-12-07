@@ -45,6 +45,15 @@ typedef struct FrameParams {
     int cull_override;          /* 0 normal, 1 off, 2 flipped */
     int z_remap;                /* remap D3D clip z to GL's (before the diagnostic flip) */
     int timing;                 /* measure state/draw time (single thread only) */
+    int menu_fit;               /* 1: a menu is up over gameplay (pause menu, its options,
+                                   its dialogs) -- draw pre-transformed (2D) art in the
+                                   fitted menu rect (near-4:3, centred) instead of
+                                   stretched across the whole viewport, so menu items sit
+                                   close together and are tappable. The 3D scene behind
+                                   the menu still fills the whole screen (its draws use
+                                   the full viewport), and the main menu -- no 3D scene
+                                   behind it -- stays stretched full-width with no black
+                                   bars. 0 everywhere else (gameplay HUD included). */
 } FrameParams;
 
 enum { DIAG_NONE, DIAG_NO_BATCH, DIAG_NO_CULL, DIAG_FLIP_ZREMAP, DIAG_NO_SCREEN, DIAG_NO_3D, DIAG_DEPTH_LEQUAL,
@@ -116,25 +125,37 @@ typedef struct OverlayCmd {
  * Drawn over the HUD in gameplay; the touch code hit-tests the same rectangles.
  *
  * Android (style 1) uses the same command but a different look (Ray's 1:1
- * reference): thin white circle outlines with a line-drawn icon, or plain
- * white text ("Map") with no fill and no background -- never the
- * Vita's rect+letter look. style 0 is the Vita look and is unchanged.
+ * reference, workspace/user/media_library/image/image-a6076f75.png, measured
+ * 2026-12-07): a dark translucent circular disc behind a thin light outline,
+ * with a SOLID white filled icon inside (no line shapes, no glow) -- never
+ * the Vita's rect+letter look. style 0 is the Vita look and is unchanged.
+ * The joystick is the exception: no disc, a green ring, a solid red standing
+ * figure, and a solid grey knob that follows the stick deflection (kx, ky).
+ * Plain white text ("Map", "Skip") has no disc and no ring.
  * The Platform phase owns the layout (which button, where, in drawable
  * pixels); the backend only draws what it is given. */
 #define BUTTONS_MAX 12
-/* Android button icons (style 1 only), drawn as thin white line shapes. */
+/* Android button icons (style 1 only), drawn as SOLID white filled shapes
+ * (thick strokes / filled circles / filled triangles) inside the dark disc,
+ * except AND_ICON_STICK, which bk_buttons draws in its own green/red/grey
+ * colour groups (ring / figure / knob) and btn_icon() leaves alone. New
+ * values are appended after AND_ICON_STICK so the existing values never
+ * renumber. AND_ICON_HAMBURGER / AND_ICON_GOGGLES are kept but currently
+ * unused (menu is the door now; there is no binoculars button). */
 enum {
-    AND_ICON_NONE,       /* no icon (text only, or the joystick knob) */
-    AND_ICON_BULLET,     /* fire: a diagonal rifle bullet */
-    AND_ICON_CROSSHAIR,  /* aim: centre dot + four ticks */
-    AND_ICON_RUN,        /* sprint: a running figure */
-    AND_ICON_JUMP,       /* jump: a leaping figure */
-    AND_ICON_HAMBURGER,  /* menu: three lines */
-    AND_ICON_GOGGLES,    /* goggles/binoculars: two lens circles + bridge */
-    AND_ICON_RELOAD,     /* reload: three slanted bars + a small arrow */
-    AND_ICON_USE,        /* use/activate: a door with an arrow leaving right */
-    AND_ICON_WEAPON,     /* next weapon: two opposing arrows */
-    AND_ICON_STICK       /* joystick: a solid dot (the knob) at (kx, ky) */
+    AND_ICON_NONE,       /* no icon (text only) */
+    AND_ICON_BULLET,     /* fire: a solid diagonal rifle bullet */
+    AND_ICON_CROSSHAIR,  /* aim: ring + four ticks + centre dot, solid white */
+    AND_ICON_RUN,        /* sprint: a running figure, solid */
+    AND_ICON_JUMP,       /* jump: a leaping figure, solid */
+    AND_ICON_HAMBURGER,  /* three lines (unused: menu is the door now) */
+    AND_ICON_GOGGLES,    /* goggles/binoculars: two lens circles + bridge (unused) */
+    AND_ICON_RELOAD,     /* reload: two circular arrows, solid white */
+    AND_ICON_USE,        /* use/activate: a solid white hand */
+    AND_ICON_WEAPON,     /* next weapon: two opposing arrows, solid */
+    AND_ICON_STICK,      /* joystick: green ring + red figure + grey knob at (kx, ky) */
+    AND_ICON_DOOR,       /* menu/exit: a solid door slab + arrow leaving right */
+    AND_ICON_CROUCH      /* crouch: a crouching person, solid */
 };
 typedef struct OnscreenButton {
     float x, y, w, h;   /* drawable pixels, y down from the top-left */
@@ -180,7 +201,10 @@ void bk_take_timing(uint64_t *state_us, uint64_t *gl_us);
  * (*offset_x, *offset_y) is the menu rect's top-left corner in drawable
  * pixels. The inverse (touch to game) is game = (screen - offset) /
  * scale, clamped to the game rect. Before the first frame the transform
- * is the identity (scales 1, offsets 0). */
+ * is the identity (scales 1, offsets 0). While a menu is up over gameplay
+ * (FrameParams menu_fit) the menu rect is the fitted near-4:3 rect, and the
+ * transform is that rect -- the SAME rect the backend draws the menu's 2D
+ * art in, so drawing and hit-testing cannot drift apart. */
 void render_backend_menu_transform(float *scale_x, float *scale_y, float *offset_x, float *offset_y);
 
 #endif
