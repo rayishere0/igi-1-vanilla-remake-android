@@ -183,6 +183,9 @@ void bk_draw(const void *draw_cmd);
 /* Sends a texture stage's sampler state on its own (normally part of bk_draw). */
 void bk_sampler(const void *draw_stage);
 void bk_overlay(const void *overlay_cmd);
+/* Portrait refuse prompt: full-screen "turn your device sideways" cover,
+ * drawn by the front end when the drawable is portrait (render_gl.c). */
+void bk_rotate_prompt(const void *unused);
 /* On-screen touch buttons (semi-transparent rounded rects with a letter). */
 void bk_buttons(const void *buttons_cmd);
 /* Single-thread mode with timing on: state setup and draw-call microseconds since the last call. */

@@ -97,6 +97,8 @@ typedef struct {
     AtMode mode;
     int buttons_on;         /* on-screen buttons visible */
     int split_mode;         /* left half = anchored stick (buttons off) */
+    int stick_floating;     /* floating stick (buttons on): a left-half touch
+                               not on a button anchors the stick where it lands */
     int n_buttons;
     AtButton buttons[AT_MAX_BUTTONS];
     int n_widgets;
@@ -128,6 +130,9 @@ typedef struct {
     AtEvent ev[AT_MAX_EVENTS];
     uint8_t stick_want[4];  /* up/down/left/right movement wants */
     float stick_kx, stick_ky; /* joystick knob offset, px (drawing) */
+    float stick_fx, stick_fy; /* anchored stick origin, drawable px (drawing):
+                               * the floating stick's landing point, or the
+                               * SPLIT left-half stick's; valid while stick_active */
     int stick_active;
 } AtOut;
 

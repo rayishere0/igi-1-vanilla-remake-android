@@ -145,6 +145,15 @@ float android_settings_stick_sensitivity(void)
     return f;
 }
 
+int android_settings_stick_floating(void)
+{
+    /* Floating stick (playigi "Fixed Stick" off): the stick appears where
+     * the thumb lands -- any left-half touch not on a button anchors it.
+     * igi.cfg stick_floating=0|1, default 0 (the fixed circle). */
+    const char *v = android_cfg_get("stick_floating");
+    return v && v[0] == '1';
+}
+
 int android_settings_front_touch(void)
 {
     const char *v = android_cfg_get("front_touch");

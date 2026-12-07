@@ -29,8 +29,9 @@ static FrameParams B;
 
 /* The fitted menu rect (GL space, y up, like B.vp): the render target's
  * aspect fitted inside the game viewport, centred. Used for pre-transformed
- * (2D) art and for the menu touch transform while a menu is up over
- * gameplay (B.menu_fit); recomputed whenever the frame params change. */
+ * (2D) art and for the menu touch transform while a menu is up (B.menu_fit:
+ * over gameplay, or on its own on the main menu); recomputed whenever the
+ * frame params change. */
 static int menu_x, menu_y, menu_w, menu_h;
 static void fit_2d_rect(int vx, int vy, int vw, int vh, int *ox, int *oy, int *ow, int *oh);
 
@@ -82,9 +83,9 @@ static void fit_2d_rect(int vx, int vy, int vw, int vh, int *ox, int *oy, int *o
 
 /* The menu transform (see render_backend.h): game coords (y down) to
  * drawable pixels (y down), uniform scale, via the same fitted rect.
- * While a menu is up over gameplay (B.menu_fit) the menu rect is the fitted
- * near-4:3 rect -- the same rect load_screen_ortho draws the menu's 2D art
- * in -- so drawing and hit-testing cannot drift apart. Otherwise the menu
+ * While a menu is up (B.menu_fit) the menu rect is the fitted near-4:3
+ * rect -- the same rect load_screen_ortho draws the menu's 2D art in --
+ * so drawing and hit-testing cannot drift apart. Otherwise the menu
  * rect is the whole game viewport, as before. */
 void render_backend_menu_transform(float *scale_x, float *scale_y, float *offset_x, float *offset_y)
 {
@@ -622,6 +623,58 @@ static void d3d_depth_range(float minz, float maxz)
     c_depthrange(2.0f * minz - maxz, maxz);
 }
 
+/* Does this pre-transformed draw cover (approximately) the whole render
+ * target, as one quad? That is the menu backdrop / full-screen 2D image: it
+ * is drawn stretched to fill the screen, while the UI box keeps the fitted
+ * rect. The vertex positions are pre-transformed (x/w, y/w, z/w, 1/w), so the
+ * screen point is p[0]/p[3], p[1]/p[3]. Every vertex must sit on a corner of
+ * the bounds: a batch that merged the backdrop with smaller UI quads has
+ * interior vertices and stays fitted (its UI keeps its proportions); only a
+ * lone full-target quad -- the backdrop, or a full-screen dim -- goes
+ * full-viewport. On Android the arrays are client memory (A.vbo == 0); a
+ * buffer-object draw cannot be read here and is never a backdrop (on the
+ * Vita it stays in the fitted rect). */
+static int draw_is_full_target(const DrawCmd *d)
+{
+    if (!d->L.pretransformed || d->A.vbo != 0 || d->L.pos_size != 4 || d->nv == 0 || !d->A.pos)
+        return 0;
+    if (B.rt_w <= 0 || B.rt_h <= 0)
+        return 0;
+    float min_x = 1e9f, max_x = -1e9f, min_y = 1e9f, max_y = -1e9f;
+    int stride = d->A.stride > 0 ? d->A.stride : (int)(4 * sizeof(float));
+    const char *base = (const char *)d->A.pos;
+    for (uint32_t i = 0; i < d->nv; i++) {
+        const float *p = (const float *)(base + (size_t)i * (size_t)stride);
+        float w = p[3];
+        if (w == 0.0f)
+            continue;
+        float x = p[0] / w, y = p[1] / w;
+        if (x < min_x)
+            min_x = x;
+        if (x > max_x)
+            max_x = x;
+        if (y < min_y)
+            min_y = y;
+        if (y > max_y)
+            max_y = y;
+    }
+    if (min_x > max_x)
+        return 0;
+    /* Within a couple of game pixels of every edge, and every vertex a corner. */
+    if (min_x > 2.0f || max_x < (float)B.rt_w - 2.0f || min_y > 2.0f || max_y < (float)B.rt_h - 2.0f)
+        return 0;
+    for (uint32_t i = 0; i < d->nv; i++) {
+        const float *p = (const float *)(base + (size_t)i * (size_t)stride);
+        float w = p[3];
+        if (w == 0.0f)
+            continue;
+        float x = p[0] / w, y = p[1] / w;
+        if ((x > min_x + 2.0f && x < max_x - 2.0f) || (y > min_y + 2.0f && y < max_y - 2.0f))
+            return 0;
+    }
+    return 1;
+}
+
 /* Orthographic projection over the whole render target in D3D pixel coordinates.
  * D3D samples pixel centers at integer coordinates, GL at +0.5, so the image is
  * moved by half a pixel. When the game image is scaled up, though, every window
@@ -630,15 +683,15 @@ static void d3d_depth_range(float minz, float maxz)
  * neighbouring glyph along the edges. Such draws (texel_snap) skip the offset, so
  * each game pixel covers exactly one texel; they end up half a game pixel lower
  * and to the right. */
-static void load_screen_ortho(int texel_snap)
+static void load_screen_ortho_mode(int texel_snap, int full)
 {
-    /* While a menu is up over gameplay, pre-transformed (2D) art is drawn
-     * into the fitted menu rect, not the whole viewport: the menu (green
-     * panel, text, cursor) sits centred at near-4:3 while the 3D scene
-     * behind it -- drawn with the full viewport -- still fills the screen.
-     * The ortho stays over the whole render target in both cases, so only
-     * the viewport changes. 3D draws never come through here. */
-    if (B.menu_fit && menu_w > 0 && menu_h > 0)
+    /* Two layers while a menu is up: a full-target draw (the menu backdrop)
+     * fills the whole viewport, everything else goes into the fitted menu
+     * rect -- the menu (green panel, text, cursor) sits centred at near-4:3
+     * while the background behind it still fills the screen. The ortho stays
+     * over the whole render target in both cases, so only the viewport
+     * changes. 3D draws never come through here. */
+    if (B.menu_fit && !full && menu_w > 0 && menu_h > 0)
         c_viewport(menu_x, menu_y, menu_w, menu_h);
     else
         c_viewport(B.vp_x, B.vp_y, B.vp_w, B.vp_h);
@@ -654,6 +707,13 @@ static void load_screen_ortho(int texel_snap)
     }
     c_load_matrix(GL_PROJECTION, m);
     c_load_matrix(GL_MODELVIEW, identity_matrix);
+}
+
+/* 2D in the fitted menu rect (the UI box, text) unless it is a full-target
+ * draw; blits call this and then force the full viewport themselves. */
+static void load_screen_ortho(int texel_snap)
+{
+    load_screen_ortho_mode(texel_snap, 0);
 }
 
 void bk_clear(const void *p)
@@ -1208,7 +1268,7 @@ static void apply_states_now(const DrawCmd *d)
 static void apply_transforms(const DrawCmd *d)
 {
     if (d->L.pretransformed) {
-        load_screen_ortho(d->stage[0].tex && d->stage[0].magf == GL_NEAREST);
+        load_screen_ortho_mode(d->stage[0].tex && d->stage[0].magf == GL_NEAREST, draw_is_full_target(d));
         return;
     }
     GLint x, y;
@@ -1511,6 +1571,96 @@ void bk_overlay(const void *p)
         glVertexPointer(2, GL_FLOAT, 0, &ov_verts[6 * 2]);
         ptr_cache_reset();
         glDrawArrays(GL_TRIANGLES, 0, ov_count - 6);
+    }
+    glColor4f(1, 1, 1, 1);
+}
+
+/* ---- portrait refuse prompt ---------------------------------------------- */
+
+/* The prompt's own vertex buffer: bk_overlay's ov_verts carries that
+ * overlay's cached geometry, so the prompt must not write into it. Two
+ * lines of glyphs are ~300 quads worst case, plus the cover quad. */
+#define RP_MAX_VERTS 4096
+static float rp_verts[RP_MAX_VERTS * 2];
+static int rp_count;
+
+static void rp_quad(float x0, float y0, float x1, float y1)
+{
+    if (rp_count + 6 > RP_MAX_VERTS)
+        return;
+    float *v = &rp_verts[rp_count * 2];
+    v[0] = x0; v[1] = y0; v[2] = x1; v[3] = y0; v[4] = x1; v[5] = y1;   /* tri 1 */
+    v[6] = x0; v[7] = y0; v[8] = x1; v[9] = y1; v[10] = x0; v[11] = y1; /* tri 2 */
+    rp_count += 6;
+}
+
+static void rp_text(float x, float y, float px, const char *s)
+{
+    for (; *s; s++, x += 4.0f * px) {
+        const uint16_t *g = glyph(*s);
+        if (!g)
+            continue;
+        for (int row = 0; row < 5; row++)
+            for (int col = 0; col < 3; col++)
+                if (g[row] & (4u >> col)) {
+                    float x0 = x + (float)col * px, y0 = y + (float)row * px;
+                    rp_quad(x0, y0, x0 + px, y0 + px);
+                }
+    }
+}
+
+/* Portrait: cover the whole drawable black and show "TURN YOUR DEVICE /
+ * SIDEWAYS TO PLAY", centred, in the overlay's 3x5 glyphs (capitals only,
+ * same scale as the overlay). Drawn after the frame and the touch buttons,
+ * so it paints last; the game underneath is untouched -- pausing it is the
+ * platform layer's job. The geometry is rebuilt every call (a few hundred
+ * quads, portrait only), so there is no cache to go stale on rotation. */
+void bk_rotate_prompt(const void *unused)
+{
+    (void)unused;
+    if (B.fb_w <= 0 || B.fb_h <= 0)
+        return;
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_BLEND);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_ALPHA_TEST);
+    glDisable(GL_CULL_FACE);
+    glDisable(GL_LIGHTING);
+    glDisable(GL_FOG);
+    glActiveTexture(GL_TEXTURE1);
+    glDisable(GL_TEXTURE_2D);
+    glActiveTexture(GL_TEXTURE0);
+    glDisable(GL_TEXTURE_2D);
+    glDisableClientState(GL_COLOR_ARRAY);
+    glDisableClientState(GL_NORMAL_ARRAY);
+    glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+    c_viewport(0, 0, B.fb_w, B.fb_h);
+    float m[16];
+    ortho_matrix(0, B.fb_w, B.fb_h, 0, -1, 1, m);
+    c_load_matrix(GL_PROJECTION, m);
+    c_load_matrix(GL_MODELVIEW, identity_matrix);
+    static const char *const line1 = "TURN YOUR DEVICE";
+    static const char *const line2 = "SIDEWAYS TO PLAY";
+    float px = (float)B.fb_h / 181.0f;   /* same glyph scale as the overlay */
+    float w1 = (float)strlen(line1) * 4.0f * px, w2 = (float)strlen(line2) * 4.0f * px;
+    float line_h = 6.0f * px, block_h = 2.0f * line_h;
+    float y0 = ((float)B.fb_h - block_h) * 0.5f;
+    rp_count = 0;
+    rp_quad(0, 0, (float)B.fb_w, (float)B.fb_h);   /* cover: first quad, black */
+    rp_text(((float)B.fb_w - w1) * 0.5f, y0, px, line1);
+    rp_text(((float)B.fb_w - w2) * 0.5f, y0 + line_h, px, line2);
+    /* Cover (first quad = 6 verts) in black, then the glyphs in white, each
+     * group from the start of its own vertex pointer (first = 0). */
+    glEnableClientState(GL_VERTEX_ARRAY);
+    glVertexPointer(2, GL_FLOAT, 0, rp_verts);
+    ptr_cache_reset();
+    glColor4f(0, 0, 0, 1);
+    glDrawArrays(GL_TRIANGLES, 0, 6);
+    glColor4f(1, 1, 1, 1);
+    if (rp_count > 6) {
+        glVertexPointer(2, GL_FLOAT, 0, &rp_verts[6 * 2]);
+        ptr_cache_reset();
+        glDrawArrays(GL_TRIANGLES, 0, rp_count - 6);
     }
     glColor4f(1, 1, 1, 1);
 }

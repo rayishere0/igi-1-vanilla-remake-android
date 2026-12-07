@@ -242,7 +242,9 @@ static void load_aspect_setting(void)
 {
     /* Always fill the display: no black bars, native-resolution
      * gameplay, and no 16:9/4:3 setting to fiddle with. The menu
-     * background stretches to fill the void. */
+     * background still fills the display -- a full-target 2D draw or a
+     * blit goes full-viewport -- while only the menu UI itself is laid
+     * out in the fitted rect (menu_fit in send_params). */
     aspect_fill = 1;
     const char *v = getenv("IGI_ASPECT");
     const char *cv = getenv("IGI_CULL");
@@ -296,16 +298,24 @@ static int params_sent_valid;
 
 static void send_params(void)
 {
-    /* menu_fit: a menu up over gameplay (pause menu, its options, its
-     * dialogs) -- the backend draws that menu's 2D art in the fitted
-     * near-4:3 rect while the 3D scene behind it still fills the screen.
-     * False on the main menu (no HUD window renders behind it) and in
-     * gameplay, so the main-menu background stays stretched full-width
-     * with no black bars and the HUD is untouched. Read fresh on every
-     * send: the probe state behind igi_menu_over_gameplay() is stable
-     * across a frame, so every draw of the frame agrees. */
+    /* menu_fit: a menu is up -- over gameplay (pause menu, its options, its
+     * dialogs) OR on its own (main menu, options, player select): the backend
+     * draws that menu's 2D art in the fitted near-4:3 rect while the 3D scene
+     * behind it -- and any full-screen backdrop -- still fills the screen.
+     * igi_menu_cursor() is the "a menu window rendered recently" probe (the
+     * remembered menu window in igi_fixes.c): true on the main menu as well as
+     * in pause, false in gameplay and in cutscenes, and the pause case stays
+     * latched by igi_menu_over_gameplay() as before. The map computer is NOT
+     * a menu here: its own touch path is tuned to the full viewport, so it
+     * keeps menu_fit off. False in gameplay, so the HUD is untouched. Read
+     * fresh on every send: the probe state is stable across a frame, so every
+     * draw of the frame agrees. */
+    int32_t menu_cx, menu_cy;
+    int menu_fit = igi_menu_over_gameplay() || igi_menu_cursor(&menu_cx, &menu_cy);
+    if (igi_computer_active())
+        menu_fit = 0;
     FrameParams f = { rt_w, rt_h, fb_w, fb_h, vp_x, vp_y, vp_w, vp_h, diag_mode, cull_override, z_remap,
-                      fine_timing > 0 && !rq_on, igi_menu_over_gameplay() };
+                      fine_timing > 0 && !rq_on, menu_fit };
     const int *a = (const int *)(const void *)&f, *b = (const int *)(const void *)&params_sent;
     int diff = !params_sent_valid;
     for (size_t i = 0; i < sizeof(f) / sizeof(int); i++)
@@ -324,6 +334,27 @@ static void draw_bars(void)
         return;
     send_params();
     rq_exec(bk_bars, NULL, 0);
+}
+
+/* Portrait: refuse to play -- cover the frame with the "turn your device
+ * sideways" prompt instead of a squashed game. The game keeps running behind
+ * the cover (pausing it and locking orientation need the platform layer,
+ * which owns input); the renderer only decides what is shown. fb_w/fb_h are
+ * from the last update_letterbox(), so the prompt follows a rotation by one
+ * frame. Logged once per transition, not per frame. */
+static void draw_rotate_prompt(void)
+{
+    static int was_portrait;
+    int portrait = fb_h > fb_w;
+    if (portrait != was_portrait) {
+        was_portrait = portrait;
+        rt_log("portrait %s: %s", portrait ? "entered" : "left",
+               portrait ? "showing the rotate prompt" : "resuming normal presentation");
+    }
+    if (!portrait)
+        return;
+    send_params();
+    rq_exec(bk_rotate_prompt, NULL, 0);
 }
 
 static GLuint white_tex;
@@ -564,6 +595,7 @@ void render_present(void)
 #elif defined(__ANDROID__)
     platform_android_draw_overlays();   /* on-screen touch buttons, if enabled */
 #endif
+    draw_rotate_prompt();   /* portrait: the prompt paints last, over the frame and the buttons */
     perf_frame_begin_swap();
     perf_swap();
 #if defined(__vita__)
