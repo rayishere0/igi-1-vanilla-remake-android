@@ -463,6 +463,11 @@ typedef struct AndroidButtonDef {
     int mouse_button;   /* ABK_ACTION, Fire/Aim only: pad_mouse_button button when the action
                            has no keyboard key (-1 = keyboard only, never a mouse button) */
     int tap;            /* ABK_ACTION: 1 = TAP (~100 ms per fresh press), 0 = HOLD */
+    int toggle;         /* ABK_ACTION: 1 = LATCH -- each fresh tap flips the held
+                           state and it stays until the next tap (Crouch: the
+                           game's Crouch is hold-to-crouch, so a 100 ms TAP
+                           only crouches briefly; the latch makes it a real
+                           toggle). 0 = momentary (TAP) or hold (HOLD). */
     uint8_t dik;        /* ABK_KEY: the DirectInput code (Escape) */
     const char *name;   /* save-file name for controls_layout.cfg ("MENU", "FIRE", ...);
                            NULL until the button's name lands (AB_SKIP: add "SKIP") */
@@ -501,19 +506,19 @@ typedef struct AndroidButtonDef {
  * android_buttons_layout() reads this table, so the layout, hit-testing
  * and drawing all agree. */
 static const AndroidButtonDef android_buttons[AB_COUNT] = {
-    /*                          icon                    pill ring text    cx      cy      d       kind        action                 mouse tap dik           name */
-    { AND_ICON_DOOR,      0, 1, NULL,   0.965f, 0.327f, 0.113f, ABK_KEY,   0,                   -1,   0, DIK_ESCAPE, "MENU" },   /* menu (door) */
-    { AND_ICON_NONE,      0, 0, "Map",  0.073f, 0.073f, 0.0f,   ABK_ACTION, IGI_BUTTON_MAP,    -1,   1, 0, "MAP" },          /* map (top-left, clear of the door) */
-    { AND_ICON_STICK,     0, 0, NULL,   0.124f, 0.792f, 0.185f, ABK_STICK, 0,                   -1,   0, 0, "STICK" },          /* joystick */
-    { AND_ICON_BULLET,    0, 1, NULL,   0.870f, 0.631f, 0.178f, ABK_ACTION, IGI_BUTTON_FIRE,    0,   0, 0, "FIRE" },          /* fire */
-    { AND_ICON_CROSSHAIR, 0, 1, NULL,   0.966f, 0.504f, 0.118f, ABK_ACTION, IGI_BUTTON_AIM,     1,   0, 0, "AIM" },          /* aim */
-    { AND_ICON_RUN,       0, 1, NULL,   0.760f, 0.420f, 0.095f, ABK_ACTION, IGI_BUTTON_SPRINT, -1,   1, 0, "SPRINT" },          /* sprint */
-    { AND_ICON_JUMP,      0, 1, NULL,   0.760f, 0.550f, 0.095f, ABK_ACTION, IGI_BUTTON_JUMP,   -1,   1, 0, "JUMP" },          /* jump */
-    { AND_ICON_RELOAD,    0, 1, NULL,   0.788f, 0.841f, 0.132f, ABK_ACTION, IGI_BUTTON_RELOAD, -1,   1, 0, "RELOAD" },          /* reload */
-    { AND_ICON_USE,       0, 1, NULL,   0.871f, 0.841f, 0.133f, ABK_ACTION, IGI_BUTTON_USE,    -1,   1, 0, "USE" },          /* use (hand) */
-    { AND_ICON_WEAPON,    0, 1, NULL,   0.760f, 0.680f, 0.095f, ABK_ACTION, IGI_BUTTON_WEAPON, -1,   1, 0, "WEAPON" },          /* weapon */
-    { AND_ICON_CROUCH,    0, 1, NULL,   0.942f, 0.841f, 0.131f, ABK_ACTION, IGI_BUTTON_CROUCH, -1,   1, 0, "CROUCH" },          /* crouch (person) */
-    { AND_ICON_NONE,      0, 0, "Skip", 0.927f, 0.073f, 0.0f,   ABK_KEY,   0,                   -1,   0, DIK_ESCAPE, "SKIP" },   /* skip (cutscene only) */
+    /*                          icon                    pill ring text    cx      cy      d       kind        action                 mouse tap tog dik       name */
+    { AND_ICON_DOOR,      0, 1, NULL,   0.965f, 0.327f, 0.113f, ABK_KEY,   0,                   -1,   0, 0, DIK_ESCAPE, "MENU" },   /* menu (door) */
+    { AND_ICON_NONE,      0, 0, "Map",  0.073f, 0.073f, 0.0f,   ABK_ACTION, IGI_BUTTON_MAP,    -1,   1, 0, 0, "MAP" },          /* map (top-left, clear of the door) */
+    { AND_ICON_STICK,     0, 0, NULL,   0.124f, 0.792f, 0.185f, ABK_STICK, 0,                   -1,   0, 0, 0, "STICK" },          /* joystick */
+    { AND_ICON_BULLET,    0, 1, NULL,   0.870f, 0.631f, 0.178f, ABK_ACTION, IGI_BUTTON_FIRE,    0,   0, 0, 0, "FIRE" },          /* fire */
+    { AND_ICON_CROSSHAIR, 0, 1, NULL,   0.966f, 0.504f, 0.118f, ABK_ACTION, IGI_BUTTON_AIM,     1,   0, 0, 0, "AIM" },          /* aim */
+    { AND_ICON_RUN,       0, 1, NULL,   0.760f, 0.420f, 0.095f, ABK_ACTION, IGI_BUTTON_SPRINT, -1,   1, 0, 0, "SPRINT" },          /* sprint */
+    { AND_ICON_JUMP,      0, 1, NULL,   0.760f, 0.550f, 0.095f, ABK_ACTION, IGI_BUTTON_JUMP,   -1,   1, 0, 0, "JUMP" },          /* jump */
+    { AND_ICON_RELOAD,    0, 1, NULL,   0.788f, 0.841f, 0.132f, ABK_ACTION, IGI_BUTTON_RELOAD, -1,   1, 0, 0, "RELOAD" },          /* reload */
+    { AND_ICON_USE,       0, 1, NULL,   0.871f, 0.841f, 0.133f, ABK_ACTION, IGI_BUTTON_USE,    -1,   1, 0, 0, "USE" },          /* use (hand) */
+    { AND_ICON_WEAPON,    0, 1, NULL,   0.760f, 0.680f, 0.095f, ABK_ACTION, IGI_BUTTON_WEAPON, -1,   1, 0, 0, "WEAPON" },          /* weapon */
+    { AND_ICON_CROUCH,    0, 1, NULL,   0.942f, 0.841f, 0.131f, ABK_ACTION, IGI_BUTTON_CROUCH, -1,   0, 1, 0, "CROUCH" },          /* crouch (person) */
+    { AND_ICON_NONE,      0, 0, "Skip", 0.927f, 0.073f, 0.0f,   ABK_KEY,   0,                   -1,   0, 0, DIK_ESCAPE, "SKIP" },   /* skip (cutscene only) */
 };
 
 /* Button-table accessors for the customise module (android_customize.h):
@@ -716,6 +721,20 @@ static void android_button_set(int id, int down)
     const AndroidButtonDef *d = &android_buttons[id];
     int was_want = android_btn_want[id];
     android_btn_want[id] = down ? 1 : 0;
+    if (d->toggle) {
+        /* Latch: each fresh tap flips the held state, and it stays until
+         * the next tap. Crouch is hold-to-crouch in the game (a 100 ms TAP
+         * only crouches briefly -- Ray's device test), so the port holds
+         * the key down. Finger lift is a no-op; a mode change releases
+         * the latch via android_buttons_release_all(). The button renders
+         * pressed while latched (android_btn_held). */
+        if (down && !was_want) {
+            int held = !android_btn_held[id];
+            android_btn_held[id] = (uint8_t)held;
+            android_button_drive(id, held);
+        }
+        return;
+    }
     if (d->tap) {
         if (down && !was_want) {
             android_btn_held[id] = 1;
@@ -934,6 +953,22 @@ static void at_build_frame(AtFrame *in, AtMode mode)
  * (joystick/buttons/aim) keeps the interpreting layer. */
 static int raw_menu_button_down;   /* a raw press is currently held */
 
+/* Deferred computer click (Ray, 2026-12-07): the map computer's click
+ * handler reads the game's own cursor, which only moves once the game
+ * consumes the tap's delta on its next tick -- clicking at once lands
+ * at the cursor's old position (a misclick). So a computer tap places
+ * the cursor and the click waits: it fires once the delta is read
+ * (g_mouse.dx/dy cleared by the game) and RAW_CLICK_MIN_PUMPS have
+ * passed, or on timeout. Menus keep the immediate click (their handler
+ * reads the posted position, and Ray confirmed they work). */
+static int raw_click_pending;         /* a computer click is waiting to fire */
+static int raw_click_pumps;           /* pumps since the tap was placed */
+static int raw_click_finger_down;     /* the tap's finger is still down */
+static int raw_click_release_pending; /* pumps left holding a fired click whose finger already lifted */
+#define RAW_CLICK_MIN_PUMPS 2
+#define RAW_CLICK_MAX_PUMPS 6
+#define RAW_CLICK_HOLD_PUMPS 3
+
 static int raw_menu_active(void)
 {
     /* While customising, the touch layer owns every finger: the menu behind
@@ -1080,12 +1115,44 @@ static void front_touch(void)
             pad_mouse_button(0, 0);
             raw_menu_button_down = 0;
         }
+        /* A deferred computer click dies with the mode (the computer
+         * closed under it): it must never fire into the new mode. */
+        raw_click_pending = 0;
+        raw_click_release_pending = 0;
+        /* A held stick direction dies too: vstick_want keeps its last
+         * gameplay value otherwise (at_poll stops running in mode 0),
+         * and the direction would stay pressed into the menu. */
+        memset(vstick_want, 0, sizeof(vstick_want));
         int dik = at_arrow_key_held();
         if (dik)
             pad_key((uint8_t)dik, 0);
         at_reset();
         android_buttons_release_all();
         last_mode = mode;
+    }
+    /* Deferred computer click: fire it once the cursor has had time to
+     * move to the tap point (see the state note above), then release it
+     * a few pumps later if the finger already lifted, so the game's
+     * 30 Hz tick still sees the press. */
+    if (raw_click_release_pending > 0) {
+        if (--raw_click_release_pending == 0) {
+            pad_mouse_button(0, 0);
+            raw_menu_button_down = 0;
+        }
+    }
+    if (raw_click_pending) {
+        raw_click_pumps++;
+        int delta_read = (g_mouse.dx == 0 && g_mouse.dy == 0);
+        if ((delta_read && raw_click_pumps >= RAW_CLICK_MIN_PUMPS) ||
+            raw_click_pumps >= RAW_CLICK_MAX_PUMPS) {
+            pad_mouse_button(0, 1);
+            raw_menu_button_down = 1;
+            raw_click_pending = 0;
+            rt_log("touch: RAW computer click fired pumps=%d delta_read=%d",
+                   raw_click_pumps, delta_read);
+            if (!raw_click_finger_down)
+                raw_click_release_pending = RAW_CLICK_HOLD_PUMPS;
+        }
     }
     AtFrame in;
     AtOut out;
@@ -1133,9 +1200,20 @@ static void front_touch(void)
 }
 
 /* The touch virtual stick's movement directions. platform_pump merges
- * the touch stick's wants into these four pad controls (cstick_held
- * latches one press per direction; pad_control is not reference counted). */
-static const PadControl stick_controls[4] = { PAD_LSTICK_UP, PAD_LSTICK_DOWN, PAD_LSTICK_LEFT, PAD_LSTICK_RIGHT };
+ * the touch stick's wants into the game's movement actions, one press
+ * per direction (cstick_held latches one press per direction).
+ * The actions are resolved BY NAME (MoveUp/MoveDown/MoveLeft/MoveRight)
+ * so they follow the player's own bindings: igi_action_press presses
+ * the key the player bound to the action (or the retail default's key).
+ * They are NOT driven through pad_control(PAD_LSTICK_*): that presses
+ * the IGI_VK_LSTICK_* virtual keys, which are only bound to movement
+ * when the pad scheme is on (IGI_PAD_CONTROLS=1, never set on Android)
+ * and the profile was created with the pad defaults -- on Ray's retail
+ * profile those keys are unbound, so the stick drove nothing. That was
+ * the joystick being dead: the stick, its wants and its knob all worked,
+ * only the last link (the key) was dead. */
+static const char *stick_action_names[4] = { "MoveUp", "MoveDown", "MoveLeft", "MoveRight" };
+static uint32_t stick_action_bits[4];
 static uint8_t cstick_held[4];
 
 /* ---- events ------------------------------------------------------------- */
@@ -1280,9 +1358,20 @@ static void handle_event(const SDL_Event *e)
         }
         if (raw_menu_active()) {
             raw_menu_place(e->tfinger.x, e->tfinger.y);
-            pad_mouse_button(0, 1);
-            raw_menu_button_down = 1;
-            rt_log("touch: RAW menu down gx=%d gy=%d", g_mouse.x, g_mouse.y);
+            if (igi_computer_active()) {
+                /* Defer the click until the cursor has moved to the tap
+                 * point (see the raw_click_* state above): clicking now
+                 * lands at the cursor's old position. */
+                raw_click_pending = 1;
+                raw_click_pumps = 0;
+                raw_click_finger_down = 1;
+                raw_click_release_pending = 0;
+                rt_log("touch: RAW computer click deferred gx=%d gy=%d", g_mouse.x, g_mouse.y);
+            } else {
+                pad_mouse_button(0, 1);
+                raw_menu_button_down = 1;
+                rt_log("touch: RAW menu down gx=%d gy=%d", g_mouse.x, g_mouse.y);
+            }
         }
         break;
     }
@@ -1298,6 +1387,8 @@ static void handle_event(const SDL_Event *e)
     case SDL_FINGERUP:
         at_finger_up(e->tfinger.fingerId);
         rt_log("touch: FINGERUP id=%lld", (long long)e->tfinger.fingerId);
+        if (raw_click_pending)
+            raw_click_finger_down = 0;   /* the deferred click still fires on schedule */
         if (raw_menu_button_down) {
             pad_mouse_button(0, 0);
             raw_menu_button_down = 0;
@@ -1336,13 +1427,24 @@ void platform_pump(void)
 
     /* Touch virtual stick: the on-screen joystick's movement wants
      * (vstick_want, published by the touch layer) drive the four
-     * movement pad controls, one press per direction (cstick_held
-     * latch; pad_control is not reference counted). */
+     * movement actions, one press per direction (cstick_held latch;
+     * igi_action_press resolves the player's bound key per action). */
     for (int i = 0; i < 4; i++) {
         uint8_t w = vstick_want[i];
         if (w != cstick_held[i]) {
             cstick_held[i] = w;
-            pad_control(stick_controls[i], w);
+            if (!stick_action_bits[i]) {
+                stick_action_bits[i] = igi_action_bit(stick_action_names[i]);
+                if (!stick_action_bits[i])
+                    rt_log("touch: stick %s has no action bit, that direction cannot move",
+                           stick_action_names[i]);
+            }
+            if (stick_action_bits[i]) {
+                uint8_t key = igi_action_key(stick_action_bits[i]);
+                rt_log("touch: stick dir=%d want=%d bit=0x%08X key=0x%02X",
+                       i, w, stick_action_bits[i], key);
+                igi_action_press(stick_action_bits[i], w);
+            }
         }
     }
 }
