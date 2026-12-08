@@ -127,10 +127,11 @@ typedef struct OverlayCmd {
 
 /* On-screen touch buttons, given in drawable (fb) pixels with y down.
  * Style 0 is the Vita look. Style 2 is Ray's previous completed IGI 1
- * project's Android controls: olive discs/rims and vector glyphs, with
- * standard font text for every word. The joystick is Ray's exception:
- * green ring and grey knob, no figure. Plain "Menu"/"Map" text has no
- * disc. The platform owns layout and hit-testing; the backend only draws. */
+ * project's Android controls: dark discs with thin white borders and
+ * vector glyphs, with standard font text for every word. The joystick
+ * is a thin white ring and grey knob, no figure. Plain "Menu"/"Map"
+ * text has no disc. The platform owns layout and hit-testing; the
+ * backend only draws. */
 #define BUTTONS_MAX 40   /* old-port elements + customiser chrome + skip prompt */
 /* Android button icons (style 2: the old completed port's glyphs). */
 enum {

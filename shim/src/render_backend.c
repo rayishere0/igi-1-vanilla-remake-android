@@ -1970,13 +1970,13 @@ static void selected_brackets(const OnscreenButton *b,float alpha)
     float pad=b->w*0.08f+4.0f;
     float x0=b->x-pad,y0=b->y-pad,x1=b->x+b->w+pad,y1=b->y+b->h+pad;
     float len=(x1-x0)*0.22f;
-    float t=3.0f;
+    float t=2.5f;
     int v0=btn_count;
     btn_line(x0,y0,x0+len,y0,t); btn_line(x0,y0,x0,y0+len,t);
     btn_line(x1-len,y0,x1,y0,t); btn_line(x1,y0,x1,y0+len,t);
     btn_line(x0,y1-len,x0,y1,t); btn_line(x0,y1,x0+len,y1,t);
     btn_line(x1,y1-len,x1,y1,t); btn_line(x1-len,y1,x1,y1,t);
-    btn_flush(v0,125.0f/255.0f,1.0f,155.0f/255.0f,alpha);
+    btn_flush(v0,1.0f,1.0f,1.0f,alpha);  /* white selection brackets */
 }
 
 void bk_buttons(const void *p)
@@ -1992,23 +1992,20 @@ void bk_buttons(const void *p)
         if (b->style) continue;
         int v0=btn_count;
         btn_quad(b->x,b->y,b->x+b->w,b->y+b->h);
-        btn_flush(v0,0.05f,0.08f,0.04f,0.55f);
-        float bw=2.0f;
+        btn_flush(v0,0.04f,0.04f,0.04f,0.55f);
+        float bw=1.5f;
         v0=btn_count;
         btn_quad(b->x,b->y,b->x+b->w,b->y+bw);
         btn_quad(b->x,b->y+b->h-bw,b->x+b->w,b->y+b->h);
         btn_quad(b->x,b->y,b->x+bw,b->y+b->h);
         btn_quad(b->x+b->w-bw,b->y,b->x+b->w,b->y+b->h);
-        if (b->pressed)
-            btn_flush(v0,190.0f/255.0f,205.0f/255.0f,140.0f/255.0f,0.95f);
-        else
-            btn_flush(v0,158.0f/255.0f,176.0f/255.0f,118.0f/255.0f,0.80f);
+        btn_flush(v0,1.0f,1.0f,1.0f,b->pressed?0.95f:0.75f);  /* thin white border */
         if (b->label) {
             char s[2]={(char)b->label,0};
             float size=b->h*0.52f;
             draw_standard_text(s,b->x+b->w*0.5f,
                                b->y+b->h*0.5f+size*0.36f,size,0,
-                               238.0f/255.0f,242.0f/255.0f,224.0f/255.0f,1.0f);
+                               1.0f,1.0f,1.0f,1.0f);
         }
     }
 
@@ -2022,7 +2019,7 @@ void bk_buttons(const void *p)
         float cx=b->x+b->w*0.5f, cy=b->y+b->h*0.5f;
 
         if (b->icon==AND_ICON_SKIP_RING) {
-            float thickness=b->w*0.075f;
+            float thickness=b->w*0.035f; if (thickness<2.0f) thickness=2.0f;
             float radius=b->w*0.5f-thickness;
             float progress=b->progress<0.0f?0.0f:(b->progress>1.0f?1.0f:b->progress);
             int v0=btn_count;
@@ -2030,13 +2027,13 @@ void bk_buttons(const void *p)
             btn_flush(v0,0,0,0,(160.0f/255.0f)*alpha);
             v0=btn_count;
             btn_circle_outline(cx,cy,radius,thickness);
-            btn_flush(v0,236.0f/255.0f,235.0f/255.0f,230.0f/255.0f,
+            btn_flush(v0,1.0f,1.0f,1.0f,
                       (70.0f/255.0f)*alpha);
             if (progress>0.0f) {
                 v0=btn_count;
                 btn_arc_outline(cx,cy,radius,thickness,-1.5707963f,
                                 -1.5707963f+6.2831853f*progress);
-                btn_flush(v0,236.0f/255.0f,235.0f/255.0f,230.0f/255.0f,alpha);
+                btn_flush(v0,1.0f,1.0f,1.0f,alpha);
             }
             if (b->text[0]) {
                 float size=b->text_size>0.0f?b->text_size:30.0f;
@@ -2045,7 +2042,7 @@ void bk_buttons(const void *p)
                 draw_standard_text(b->text,tx+1.5f,baseline+1.5f,size,2,
                                    0,0,0,alpha*0.65f);
                 draw_standard_text(b->text,tx,baseline,size,2,
-                                   236.0f/255.0f,235.0f/255.0f,230.0f/255.0f,alpha);
+                                   1.0f,1.0f,1.0f,alpha);
             }
             continue;
         }
@@ -2055,23 +2052,22 @@ void bk_buttons(const void *p)
             btn_quad(b->x,b->y,b->x+b->w,b->y+b->h);
             if (b->pill) {
                 if (b->pressed)
-                    btn_flush(v0,78.0f/255.0f,255.0f/255.0f,120.0f/255.0f,alpha);
+                    btn_flush(v0,1.0f,1.0f,1.0f,alpha);
                 else
-                    btn_flush(v0,22.0f/255.0f,28.0f/255.0f,16.0f/255.0f,alpha*0.88f);
-                float t=2.0f;
+                    btn_flush(v0,24.0f/255.0f,24.0f/255.0f,24.0f/255.0f,alpha*0.88f);
+                float t=1.5f;
                 v0=btn_count;
                 btn_quad(b->x,b->y,b->x+b->w,b->y+t);
                 btn_quad(b->x,b->y+b->h-t,b->x+b->w,b->y+b->h);
                 btn_quad(b->x,b->y,b->x+t,b->y+b->h);
                 btn_quad(b->x+b->w-t,b->y,b->x+b->w,b->y+b->h);
-                btn_flush(v0,158.0f/255.0f,176.0f/255.0f,118.0f/255.0f,alpha*0.85f);
+                btn_flush(v0,1.0f,1.0f,1.0f,alpha*0.85f);  /* thin white border */
             } else if (b->pressed) {
                 /* Customiser top strip. */
-                btn_flush(v0,6.0f/255.0f,14.0f/255.0f,8.0f/255.0f,alpha);
+                btn_flush(v0,10.0f/255.0f,10.0f/255.0f,10.0f/255.0f,alpha);
                 v0=btn_count;
-                btn_quad(b->x,b->y+b->h-2.0f,b->x+b->w,b->y+b->h);
-                btn_flush(v0,78.0f/255.0f,255.0f/255.0f,120.0f/255.0f,
-                          alpha*(90.0f/255.0f));
+                btn_quad(b->x,b->y+b->h-1.5f,b->x+b->w,b->y+b->h);
+                btn_flush(v0,1.0f,1.0f,1.0f,alpha*(90.0f/255.0f));  /* white hairline */
             } else {
                 btn_flush(v0,0,0,0,alpha);  /* customiser dim */
             }
@@ -2081,20 +2077,20 @@ void bk_buttons(const void *p)
 
         if (b->icon==AND_ICON_STICK) {
             float reach=b->w*0.5f;
-            float ring_t=reach*0.045f; if (ring_t<2.5f) ring_t=2.5f;
+            float ring_t=reach*0.018f; if (ring_t<1.5f) ring_t=1.5f; if (ring_t>3.0f) ring_t=3.0f;
             int v0=btn_count;
             btn_circle_fill(cx,cy,reach);
-            btn_flush(v0,0.0f,0.20f,0.0f,alpha*0.14f);
+            btn_flush(v0,0.0f,0.0f,0.0f,alpha*0.14f);
             v0=btn_count;
             btn_circle_outline(cx,cy,reach,ring_t);
-            btn_flush(v0,0.10f,0.85f,0.25f,alpha*0.75f);  /* green ring */
+            btn_flush(v0,1.0f,1.0f,1.0f,alpha*0.85f);  /* thin white ring */
             float knob=reach*0.40f;
             v0=btn_count;
             btn_circle_fill(cx+b->kx,cy+b->ky,knob);
             btn_flush(v0,0.55f,0.55f,0.55f,alpha*0.78f);  /* grey knob */
             v0=btn_count;
             btn_circle_outline(cx+b->kx,cy+b->ky,knob,ring_t*0.8f);
-            btn_flush(v0,0.75f,0.75f,0.75f,alpha*0.85f);
+            btn_flush(v0,1.0f,1.0f,1.0f,alpha*0.90f);  /* thin white knob border */
             if (b->selected) selected_brackets(b,alpha);
             continue;
         }
@@ -2103,28 +2099,20 @@ void bk_buttons(const void *p)
             float radius=b->w*0.5f;
             int active=b->pressed||b->lit;
             int v0=btn_count;
-            btn_circle_outline(cx,cy,radius+2.0f,2.0f);
-            btn_flush(v0,0,0,0,alpha*0.35f);  /* shadow ring */
-            v0=btn_count;
             btn_circle_fill(cx,cy,radius);
             if (active)
-                btn_flush(v0,38.0f/255.0f,48.0f/255.0f,26.0f/255.0f,
+                btn_flush(v0,48.0f/255.0f,48.0f/255.0f,48.0f/255.0f,
                           alpha*(215.0f/255.0f));
             else
-                btn_flush(v0,22.0f/255.0f,28.0f/255.0f,16.0f/255.0f,
+                btn_flush(v0,24.0f/255.0f,24.0f/255.0f,24.0f/255.0f,
                           alpha*(135.0f/255.0f));
-            float rim=radius*0.045f; if (rim<2.0f) rim=2.0f;
-            if (active) rim*=1.6f;
+            float rim=radius*0.025f; if (rim<1.5f) rim=1.5f; if (rim>2.5f) rim=2.5f;
             v0=btn_count;
             btn_circle_outline(cx,cy,radius,rim);
-            if (active)
-                btn_flush(v0,190.0f/255.0f,205.0f/255.0f,140.0f/255.0f,alpha);
-            else
-                btn_flush(v0,158.0f/255.0f,176.0f/255.0f,118.0f/255.0f,
-                          alpha*(200.0f/255.0f));
+            btn_flush(v0,1.0f,1.0f,1.0f,active?alpha:alpha*0.75f);  /* thin white border */
             v0=btn_count;
             old_icon(b->icon,cx,cy,b->w*0.92f);
-            btn_flush(v0,238.0f/255.0f,242.0f/255.0f,224.0f/255.0f,alpha);
+            btn_flush(v0,1.0f,1.0f,1.0f,alpha);
         }
         if (b->selected) selected_brackets(b,alpha);
         draw_button_text(b,alpha);

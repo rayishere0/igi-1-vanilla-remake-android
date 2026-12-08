@@ -506,8 +506,7 @@ void platform_android_draw_overlays(void)
         b->progress = skip_progress;
         strncpy(b->text, "HOLD TO SKIP", sizeof(b->text) - 1);
         b->text_size = 30.0f * scale;
-        b->text_r = b->text_g = 236;
-        b->text_b = 230;
+        b->text_r = b->text_g = b->text_b = 255;
         have = 1;
     }
     if (have && c.n > 0)
