@@ -120,62 +120,51 @@ typedef struct OverlayCmd {
     char lines[OVERLAY_LINES][40];
 } OverlayCmd;
 
-/* On-screen touch buttons (Vita onscreen_buttons=1): semi-transparent rounded
- * rects with a one-letter label, given in drawable (fb) pixels with y down.
- * Drawn over the HUD in gameplay; the touch code hit-tests the same rectangles.
- *
- * Android (style 1) uses the same command but a different look (Ray's 1:1
- * reference, workspace/user/media_library/image/image-a6076f75.png, measured
- * 2026-12-07): a dark translucent circular disc behind a thin light outline,
- * with a SOLID white filled icon inside (no line shapes, no glow) -- never
- * the Vita's rect+letter look. style 0 is the Vita look and is unchanged.
- * The joystick is the exception: no disc, a green ring, and a solid grey
- * knob that follows the stick deflection (kx, ky); no figure in the middle
- * (Ray, 2026-12-07). Plain white text ("Map") has no disc and no ring. The
- * cutscene hold-to-skip prompt is a separate bottom-right ring + label.
- * The Platform phase owns the layout (which button, where, in drawable
- * pixels); the backend only draws what it is given. */
-#define BUTTONS_MAX 28   /* 17 Android buttons + skip prompt + customise toolbar headroom */
-/* Android button icons (style 1 only), aligned with PlayIGI.com's green
- * circular touch HUD (`AND_ICON_STICK` is drawn as the green ring + knob,
- * and new values are appended after AND_ICON_CROUCH so existing numeric ids
- * stay stable). */
+/* On-screen touch buttons, given in drawable (fb) pixels with y down.
+ * Style 0 is the Vita look. Style 2 is Ray's previous completed IGI 1
+ * project's Android controls: olive discs/rims and vector glyphs, with
+ * standard font text for every word. The joystick is Ray's exception:
+ * green ring and grey knob, no figure. Plain "Menu"/"Map" text has no
+ * disc. The platform owns layout and hit-testing; the backend only draws. */
+#define BUTTONS_MAX 40   /* old-port elements + customiser chrome + skip prompt */
+/* Android button icons (style 2: the old completed port's glyphs). */
 enum {
-    AND_ICON_NONE,       /* no icon (text only) */
-    AND_ICON_BULLET,     /* fire: a solid diagonal bullet */
-    AND_ICON_CROSSHAIR,  /* zoom/aim: crosshair ring + four ticks + centre dot */
-    AND_ICON_RUN,        /* sprint: a running figure, solid */
-    AND_ICON_JUMP,       /* jump: a leaping figure, solid */
-    AND_ICON_HAMBURGER,  /* three lines */
-    AND_ICON_GOGGLES,    /* binoculars: two lens barrels + bridge */
-    AND_ICON_RELOAD,     /* reload: circular refresh arrow + bullet */
-    AND_ICON_USE,        /* use/activate: open hand */
-    AND_ICON_WEAPON,     /* weapon switcher center fallback icon */
-    AND_ICON_STICK,      /* joystick: translucent green ring + knob at (kx, ky) */
-    AND_ICON_CROUCH,     /* crouch: a crouching person */
-    AND_ICON_GRENADE,    /* alt fire: grenade silhouette */
-    AND_ICON_PREV,       /* prev weapon: '<' chevron */
-    AND_ICON_NEXT,       /* next weapon: '>' chevron */
-    AND_ICON_MAP,        /* map computer: folded map icon */
-    AND_ICON_PAUSE,      /* pause: '||' bars */
-    AND_ICON_PEEK,       /* peek/lean: head leaning out past a wall edge */
-    AND_ICON_ZOOM_IN,    /* optic zoom in: magnifier + plus */
-    AND_ICON_ZOOM_OUT,   /* optic zoom out: magnifier + minus */
-    AND_ICON_SKIP_RING   /* cutscene hold-to-skip progress ring + label */
+    AND_ICON_NONE,
+    AND_ICON_BULLET,
+    AND_ICON_STICK,
+    AND_ICON_SKIP_RING,
+    AND_ICON_OLD_SCOPE,
+    AND_ICON_OLD_RELOAD,
+    AND_ICON_OLD_JUMP,
+    AND_ICON_OLD_CROUCH,
+    AND_ICON_OLD_PEEK,
+    AND_ICON_OLD_PLUS,
+    AND_ICON_OLD_MINUS,
+    AND_ICON_OLD_WEAPON,
+    AND_ICON_OLD_USE,
+    AND_ICON_OLD_BINOCULARS,
+    AND_ICON_OLD_CLOSE,
+    AND_ICON_OLD_TEXT,
+    AND_ICON_OLD_PANEL,
+    AND_ICON_OLD_LABEL
 };
 typedef struct OnscreenButton {
     float x, y, w, h;   /* drawable pixels, y down from the top-left */
     char label;         /* 'A'..'Z' / '0'..'9', 0 = none (Vita style only) */
     uint8_t pressed;    /* highlight while held */
-    uint8_t lit;        /* Android: glowing active state (PlayIGI .touch-use.lit) */
-    uint8_t style;      /* 0 = Vita rect+letter, 1 = Android green PlayIGI circle/icon/text */
+    uint8_t lit;        /* Android: Use is live (something usable nearby) */
+    uint8_t style;      /* 0 = Vita rect+letter, 2 = old-port Android controls */
     uint8_t icon;       /* Android icon (AND_ICON_*), 0 = none */
     uint8_t pill;       /* Android: draw a thin outline around the text rect */
     uint8_t ring;       /* Android: draw the circle outline/disc (0 = bare icon/text) */
-    char text[32];      /* Android text label ("17 / 49", "HOLD TO SKIP"), "" = none */
+    char text[96];      /* standard-text label, "" = none */
     float kx, ky;       /* Android joystick knob offset from the button centre, px */
     float alpha;        /* Opacity multiplier 0.1 .. 1.0 (skip prompt: exact 0..1) */
     float progress;     /* skip prompt only: hold progress 0..1 */
+    float text_size;    /* standard-text cap height in drawable px, 0 = default */
+    uint8_t text_align; /* 0 centre, 1 left, 2 right (within x..x+w) */
+    uint8_t text_r, text_g, text_b;
+    uint8_t selected;   /* customiser selection brackets */
 } OnscreenButton;
 typedef struct ButtonsCmd {
     int n;
