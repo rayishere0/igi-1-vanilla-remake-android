@@ -131,11 +131,11 @@ typedef struct OverlayCmd {
  * the Vita's rect+letter look. style 0 is the Vita look and is unchanged.
  * The joystick is the exception: no disc, a green ring, and a solid grey
  * knob that follows the stick deflection (kx, ky); no figure in the middle
- * (Ray, 2026-12-07). Plain white text ("Map", "Skip") has no disc and no
- * ring.
+ * (Ray, 2026-12-07). Plain white text ("Map") has no disc and no ring. The
+ * cutscene hold-to-skip prompt is a separate bottom-right ring + label.
  * The Platform phase owns the layout (which button, where, in drawable
  * pixels); the backend only draws what it is given. */
-#define BUTTONS_MAX 28   /* 18 Android buttons + customise toolbar/labels headroom */
+#define BUTTONS_MAX 28   /* 17 Android buttons + skip prompt + customise toolbar headroom */
 /* Android button icons (style 1 only), aligned with PlayIGI.com's green
  * circular touch HUD (`AND_ICON_STICK` is drawn as the green ring + knob,
  * and new values are appended after AND_ICON_CROUCH so existing numeric ids
@@ -160,7 +160,8 @@ enum {
     AND_ICON_PAUSE,      /* pause: '||' bars */
     AND_ICON_PEEK,       /* peek/lean: head leaning out past a wall edge */
     AND_ICON_ZOOM_IN,    /* optic zoom in: magnifier + plus */
-    AND_ICON_ZOOM_OUT    /* optic zoom out: magnifier + minus */
+    AND_ICON_ZOOM_OUT,   /* optic zoom out: magnifier + minus */
+    AND_ICON_SKIP_RING   /* cutscene hold-to-skip progress ring + label */
 };
 typedef struct OnscreenButton {
     float x, y, w, h;   /* drawable pixels, y down from the top-left */
@@ -171,9 +172,10 @@ typedef struct OnscreenButton {
     uint8_t icon;       /* Android icon (AND_ICON_*), 0 = none */
     uint8_t pill;       /* Android: draw a thin outline around the text rect */
     uint8_t ring;       /* Android: draw the circle outline/disc (0 = bare icon/text) */
-    char text[32];      /* Android text label ("17 / 49", "SKIP"), "" = none */
+    char text[32];      /* Android text label ("17 / 49", "HOLD TO SKIP"), "" = none */
     float kx, ky;       /* Android joystick knob offset from the button centre, px */
-    float alpha;        /* Opacity multiplier 0.1 .. 1.0 */
+    float alpha;        /* Opacity multiplier 0.1 .. 1.0 (skip prompt: exact 0..1) */
+    float progress;     /* skip prompt only: hold progress 0..1 */
 } OnscreenButton;
 typedef struct ButtonsCmd {
     int n;

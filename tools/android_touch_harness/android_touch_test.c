@@ -37,7 +37,7 @@ static int failures, checks;
 
 /* Button ids, mirroring platform_android.c's AndroidButtonId enum. */
 enum { AB_MENU, AB_MAP, AB_STICK, AB_FIRE, AB_AIM, AB_SPRINT, AB_JUMP,
-       AB_RELOAD, AB_USE, AB_WEAPON, AB_CROUCH, AB_SKIP, AB_PREV, AB_BINO,
+       AB_RELOAD, AB_USE, AB_WEAPON, AB_CROUCH, AB_PREV, AB_BINO,
        AB_FIRE_LEFT, AB_PEEK, AB_ZOOM_IN, AB_ZOOM_OUT, AB_COUNT };
 
 static AtButton mkbtn(int id, float cx, float cy, float d, int is_stick, int is_fire)

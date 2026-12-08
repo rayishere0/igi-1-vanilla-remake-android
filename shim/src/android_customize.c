@@ -141,7 +141,7 @@ static void save(void)
     for (int i = 0; i < n && i < CUST_MAX_BUTTONS; i++) {
         const char *name = android_button_name(i);
         if (!name)
-            continue;   /* unnamed (AB_SKIP until its name lands): not persisted */
+            continue;   /* unnamed: not persisted */
         float cx, cy, d, alpha = 1.0f;
         if (ov_has[i]) {
             cx = ov_cx[i];

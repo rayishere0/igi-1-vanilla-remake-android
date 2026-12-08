@@ -39,8 +39,7 @@
 /* Number of on-screen buttons (AB_COUNT). */
 int android_button_count(void);
 /* The button's save-file name ("MENU", "FIRE", ...), or NULL. A button
- * with no name is draggable but is never written to the layout file -- that
- * is the case until the parallel AB_SKIP work lands its "SKIP" name. */
+ * with no name is draggable but is never written to the layout file. */
 const char *android_button_name(int id);
 /* Button index for a save-file name, or -1. */
 int android_button_id_by_name(const char *name);
