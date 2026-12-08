@@ -15,3 +15,16 @@ __pycache__/
 /android/app/.cxx/
 /android/app/src/main/assets/pc/
 Project_IGI_Android.apk*
+
+# Game data must never be committed or packaged, wherever it is dropped.
+**/pc/
+**/language/
+*.qvm
+*.res
+IGI.exe
+*.apk
+*.aab
+# Release signing material stays with the builder.
+*.jks
+*.keystore
+/android/keystore.properties
