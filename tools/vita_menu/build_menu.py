@@ -316,8 +316,11 @@ def rows_frame_of(screen):
 
 
 def patch_main_menu(script):
-    """mainmenu.qvm: screen 904 Configuration -> add Cheats, Customise Controls
+    """mainmenu.qvm: screen 900 Main Menu & screen 904 Configuration -> add Cheats, Customise Controls
     and Reset Controls; append screens 979 + 980."""
+    main = screen_of(script, 900)
+    if main is not None:
+        add_entry(rows_frame_of(main), "MenuManager_PushScreen(%d)\n" % CHEATS_SCREEN, "Cheats")
     conf = screen_of(script, 904)
     if conf is None:
         raise Error("Configuration screen 904 not found in mainmenu.qvm")

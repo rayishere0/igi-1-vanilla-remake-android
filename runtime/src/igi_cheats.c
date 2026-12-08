@@ -167,6 +167,15 @@ static void apply_cheats(Ctx *c, uint32_t sp, uint32_t player)
      * toggle is off, so turning it off restores retail behaviour. */
     WR8(UNLIMITED_AMMO, ammo ? 1u : 0u);
 
+    static uint32_t last_player;
+    static int prev_dead;
+    static int prev_weapons;
+    if (player != last_player) {
+        last_player = player;
+        prev_dead = 0;
+        prev_weapons = 0;
+    }
+
     if (health) {
         /* The game counts damage taken: zero it every step. */
         WRF32(player + HUMAN_DAMAGE, 0.0);
@@ -176,16 +185,8 @@ static void apply_cheats(Ctx *c, uint32_t sp, uint32_t player)
          * 0 -> 1 transition, so a player who died before the cheat was
          * turned on is never resurrected. The previous-death state resets
          * when the player node changes (mission reload). */
-        static uint32_t last_player;
-        static int prev_dead;
-        static int prev_weapons;
         int dead_now = (RD32(player + HUMAN_DEAD_FLAG) & 0x20000u) != 0u ||
                        RD8(player + HUMAN_DEAD_BYTE) != 0u;
-        if (player != last_player) {
-            last_player = player;
-            prev_dead = 0;
-            prev_weapons = 0;
-        }
         if (dead_now && !prev_dead) {
             WR32(player + HUMAN_DEAD_FLAG, RD32(player + HUMAN_DEAD_FLAG) & ~0x20000u);
             WR8(player + HUMAN_DEAD_BYTE, 0u);
