@@ -80,9 +80,10 @@ int old_touch_build_cmd(OldTouchMode mode, int dw, int dh,
                         float stick_kx, float stick_ky,
                         struct ButtonsCmd *cmd);
 
-/* Action driving. TAP actions are held about 100 ms so the retail 30 Hz
- * tick sees them (an adaptation: the old clean-room host was level-held
- * into its own input state). Crouch toggles. Both Fires are refcounted. */
+/* Action driving. TAP actions are held about 70 ms (>2 ticks) so the
+ * retail 30 Hz tick sees them (an adaptation: the old clean-room host
+ * was level-held into its own input state). Crouch toggles. Both Fires
+ * are refcounted. */
 void old_touch_set(int id, int down, uint32_t now_ms);
 void old_touch_tick(uint32_t now_ms);
 void old_touch_release_all(void);
