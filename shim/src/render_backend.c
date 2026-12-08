@@ -650,7 +650,26 @@ void bk_bars(const void *unused)
  *  - A side the guest already drew into (wide-mode background/logo
  *    extending past the centred art window) must not be painted over:
  *    each side is sampled first and only a uniform (clear-colour) side
- *    is filled. */
+ *    is filled.
+ *
+ * The first fill stretched one 64px edge strip across the whole side
+ * (~481px on Ray's phone): a 7.5x horizontal stretch, so both sides
+ * read as smeared streaks with a visible seam where the texture
+ * character changed, and any foreground inside the strip (the green
+ * OK/Cancel text sits within 64px of the Select Mission art's right
+ * edge) was mirrored to the far screen edge as a bright green glitch.
+ * Stretching the guest's background draw instead is not clean either:
+ * the background is a full-target tiled wall (already full-viewport;
+ * un-repeating its UVs would blow the grain up ~10x), and the art
+ * window's background is baked into the composed picture with the
+ * logo/panel, so it cannot be stretched separately. The fill now
+ * continues the art at natural scale: a 128px strip from the art
+ * edge, foreground-cleaned (saturated green / bright pixels replaced
+ * from the same row, so text/cursor fragments cannot repeat), drawn
+ * mirrored segment by segment across the side at 1:1 with a slight
+ * darkening toward the screen edge. Grain stays natural, mirror
+ * seams fall in wall noise, and the art-edge seam is continuous by
+ * construction. */
 static void ptr_cache_reset(void);
 static unsigned char *fill_src, *fill_dst;
 static size_t fill_src_cap, fill_dst_cap;
@@ -699,9 +718,42 @@ static int fill_side_has_content(int x0, int y0, int x1, int y1, int vertical)
     return 0;
 }
 
-/* Read the source strip back and upload it as a power-of-two texture
- * (nearest-sampled down; an edge strip stretched over a side does not
- * need full resolution). Returns 0 on allocation failure. */
+/* 1 when a strip pixel is foreground, not menu background: saturated
+ * green (panel/text) or bright (cursor/logo). The wall background is
+ * dark and desaturated, and its faint wireframe lines stay under both
+ * thresholds, so they continue into the fill like the rest of the art. */
+static int fill_pixel_foreground(const unsigned char *p)
+{
+    int r = p[0], g = p[1], b = p[2];
+    int lum = (r * 3 + g * 6 + b) / 10;
+    return (g > 110 && g > r + 50 && g > b + 30) || lum > 185;
+}
+
+/* Replace foreground pixels in the strip with the nearest background
+ * pixel in the same row, so OK/Cancel text or the cursor near an art
+ * edge cannot repeat across the mirrored fill. */
+static void fill_clean_strip(unsigned char *buf, int w, int h)
+{
+    for (int y = 0; y < h; y++) {
+        unsigned char *row = buf + (size_t)y * (size_t)w * 4u;
+        int good = -1;
+        for (int x = 0; x < w; x++)
+            if (!fill_pixel_foreground(row + (size_t)x * 4u)) { good = x; break; }
+        if (good < 0)
+            continue;   /* whole row foreground: leave it */
+        for (int x = 0; x < good; x++)
+            memcpy(row + (size_t)x * 4u, row + (size_t)good * 4u, 4);
+        for (int x = good + 1; x < w; x++) {
+            if (fill_pixel_foreground(row + (size_t)x * 4u))
+                memcpy(row + (size_t)x * 4u, row + (size_t)(x - 1) * 4u, 4);
+        }
+    }
+}
+
+/* Read the source strip back, clean foreground out of it, and upload it
+ * as a power-of-two texture (bilinear-resampled; the strip is drawn at
+ * natural scale, so horizontal texels stay 1:1 with display pixels).
+ * Returns 0 on allocation failure. */
 static int fill_upload_strip(int sx, int sy, int sw, int sh)
 {
     int dw = 1, dh = 1;
@@ -712,11 +764,33 @@ static int fill_upload_strip(int sx, int sy, int sw, int sh)
         return 0;
     glPixelStorei(GL_PACK_ALIGNMENT, 1);
     glReadPixels(sx, sy, sw, sh, GL_RGBA, GL_UNSIGNED_BYTE, fill_src);
+    fill_clean_strip(fill_src, sw, sh);
     for (int y = 0; y < dh; y++) {
-        const unsigned char *srow = fill_src + (size_t)(y * sh / dh) * (size_t)sw * 4u;
+        float fy = ((float)y + 0.5f) * (float)sh / (float)dh - 0.5f;
+        int y0 = (int)floorf(fy);
+        float ty = fy - (float)y0;
+        if (y0 < 0) { y0 = 0; ty = 0.0f; }
+        if (y0 > sh - 1) { y0 = sh - 1; ty = 0.0f; }
+        int y1 = y0 + 1 < sh ? y0 + 1 : y0;
+        const unsigned char *r0 = fill_src + (size_t)y0 * (size_t)sw * 4u;
+        const unsigned char *r1 = fill_src + (size_t)y1 * (size_t)sw * 4u;
         unsigned char *drow = fill_dst + (size_t)y * (size_t)dw * 4u;
-        for (int x = 0; x < dw; x++)
-            memcpy(drow + (size_t)x * 4u, srow + (size_t)(x * sw / dw) * 4u, 4);
+        for (int x = 0; x < dw; x++) {
+            float fx = ((float)x + 0.5f) * (float)sw / (float)dw - 0.5f;
+            int x0 = (int)floorf(fx);
+            float tx = fx - (float)x0;
+            if (x0 < 0) { x0 = 0; tx = 0.0f; }
+            if (x0 > sw - 1) { x0 = sw - 1; tx = 0.0f; }
+            int x1 = x0 + 1 < sw ? x0 + 1 : x0;
+            for (int c = 0; c < 4; c++) {
+                float top = (float)r0[(size_t)x0 * 4u + c] * (1.0f - tx) +
+                            (float)r0[(size_t)x1 * 4u + c] * tx;
+                float bot = (float)r1[(size_t)x0 * 4u + c] * (1.0f - tx) +
+                            (float)r1[(size_t)x1 * 4u + c] * tx;
+                drow[(size_t)x * 4u + c] =
+                    (unsigned char)(top * (1.0f - ty) + bot * ty + 0.5f);
+            }
+        }
     }
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, dw, dh, 0, GL_RGBA,
                  GL_UNSIGNED_BYTE, fill_dst);
@@ -724,14 +798,97 @@ static int fill_upload_strip(int sx, int sy, int sw, int sh)
 }
 
 static void fill_quad(float x0, float y0, float x1, float y1,
-                      float u0, float v0, float u1, float v1)
+                      float u0, float v0, float u1, float v1,
+                      const float shade[4])
 {
     glBegin(GL_QUADS);
+    glColor4f(shade[0], shade[0], shade[0], 1);
     glTexCoord2f(u0, v0); glVertex2f(x0, y0);
+    glColor4f(shade[1], shade[1], shade[1], 1);
     glTexCoord2f(u1, v0); glVertex2f(x1, y0);
+    glColor4f(shade[2], shade[2], shade[2], 1);
     glTexCoord2f(u1, v1); glVertex2f(x1, y1);
+    glColor4f(shade[3], shade[3], shade[3], 1);
     glTexCoord2f(u0, v1); glVertex2f(x0, y1);
     glEnd();
+}
+
+/* Shade at a distance from the art edge: full brightness at the seam,
+ * easing to 85% at the screen edge so mirror joins far out read as
+ * falloff, not pattern. */
+static float fill_shade(int dist, int side_w)
+{
+    if (side_w <= 0)
+        return 1.0f;
+    float t = (float)dist / (float)side_w;
+    if (t > 1.0f)
+        t = 1.0f;
+    return 1.0f - 0.15f * t;
+}
+
+/* Draw the uploaded strip mirrored segment by segment across a left or
+ * right side at natural scale. edge_x is the art edge the strip was
+ * read from; dir is -1 (left side) or +1 (right); the side rect
+ * [side_x0, side_x1] may overlap the art by a pixel. The strip texture
+ * has u at the art edge = (dir < 0 ? 0 : 1): the first segment mirrors
+ * the strip so the seam column matches the art edge, and each further
+ * segment flips again, so joins land in wall noise. */
+static void fill_mirror_lr(int edge_x, int dir, int side_x0, int side_x1,
+                           int y0, int y1, int strip_w)
+{
+    int side_w = dir < 0 ? edge_x - side_x0 : side_x1 - edge_x;
+    float u_edge = dir < 0 ? 0.0f : 1.0f;
+    for (int k = 0;; k++) {
+        int a = edge_x + dir * k * strip_w;
+        int b = edge_x + dir * (k + 1) * strip_w;
+        int lo = a < b ? a : b, hi = a < b ? b : a;
+        int vlo = lo > side_x0 ? lo : side_x0;
+        int vhi = hi < side_x1 ? hi : side_x1;
+        if (vlo >= vhi) {
+            if ((dir < 0 && hi <= side_x0) || (dir > 0 && lo >= side_x1))
+                break;
+            continue;
+        }
+        float ua = (k & 1) ? 1.0f - u_edge : u_edge;
+        float ub = 1.0f - ua;
+        float u_lo = ua + (ub - ua) * (float)(vlo - a) / (float)(b - a);
+        float u_hi = ua + (ub - ua) * (float)(vhi - a) / (float)(b - a);
+        float sh_lo = fill_shade(vlo > edge_x ? vlo - edge_x : edge_x - vlo, side_w);
+        float sh_hi = fill_shade(vhi > edge_x ? vhi - edge_x : edge_x - vhi, side_w);
+        const float shade[4] = { sh_lo, sh_hi, sh_hi, sh_lo };
+        fill_quad((float)vlo, (float)y0, (float)vhi, (float)y1,
+                  u_lo, 0, u_hi, 1, shade);
+    }
+}
+
+/* Same mirrored continuation for a bottom (dir -1) or top (dir +1)
+ * side; the strip texture has v at the art edge = (dir < 0 ? 0 : 1). */
+static void fill_mirror_tb(int edge_y, int dir, int side_y0, int side_y1,
+                           int x0, int x1, int strip_h)
+{
+    int side_h = dir < 0 ? edge_y - side_y0 : side_y1 - edge_y;
+    float v_edge = dir < 0 ? 0.0f : 1.0f;
+    for (int k = 0;; k++) {
+        int a = edge_y + dir * k * strip_h;
+        int b = edge_y + dir * (k + 1) * strip_h;
+        int lo = a < b ? a : b, hi = a < b ? b : a;
+        int vlo = lo > side_y0 ? lo : side_y0;
+        int vhi = hi < side_y1 ? hi : side_y1;
+        if (vlo >= vhi) {
+            if ((dir < 0 && hi <= side_y0) || (dir > 0 && lo >= side_y1))
+                break;
+            continue;
+        }
+        float va = (k & 1) ? 1.0f - v_edge : v_edge;
+        float vb = 1.0f - va;
+        float v_lo = va + (vb - va) * (float)(vlo - a) / (float)(b - a);
+        float v_hi = va + (vb - va) * (float)(vhi - a) / (float)(b - a);
+        float sh_lo = fill_shade(vlo > edge_y ? vlo - edge_y : edge_y - vlo, side_h);
+        float sh_hi = fill_shade(vhi > edge_y ? vhi - edge_y : edge_y - vhi, side_h);
+        const float shade[4] = { sh_lo, sh_lo, sh_hi, sh_hi };
+        fill_quad((float)x0, (float)vlo, (float)x1, (float)vhi,
+                  0, v_lo, 1, v_hi, shade);
+    }
 }
 
 void bk_menu_fill(const void *unused)
@@ -790,7 +947,7 @@ void bk_menu_fill(const void *unused)
     if (key != logged_key) {
         logged_key = key;
         rt_log("menu fill: fb=%dx%d vp=%d,%d %dx%d art=%d,%d %dx%d "
-               "fill L%d R%d B%d T%d wide=%d shift=%.1f glerr=%u",
+               "fill L%d R%d B%d T%d wide=%d shift=%.1f mode=mirror128 glerr=%u",
                B.fb_w, B.fb_h, B.vp_x, B.vp_y, B.vp_w, B.vp_h,
                art_x, art_y, art_w, art_h,
                fill_left, fill_right, fill_bottom, fill_top,
@@ -817,7 +974,10 @@ void bk_menu_fill(const void *unused)
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE);
+    /* MODULATE, not REPLACE: the fill quads carry a per-vertex shade
+     * gradient (full at the art seam, easing down toward the screen
+     * edge). RGB/alpha scales stay 1 so no combiner state leaks in. */
+    glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
 #if defined(GL_RGB_SCALE)
     glTexEnvi(GL_TEXTURE_ENV, GL_RGB_SCALE, 1);
 #endif
@@ -835,49 +995,45 @@ void bk_menu_fill(const void *unused)
     c_load_matrix(GL_PROJECTION, m);
     c_load_matrix(GL_MODELVIEW, identity_matrix);
     c_color(1, 1, 1, 1);
-    const int strip = 64;
-    /* Each side: read the art's edge strip, draw it stretched over the
-     * side rect with u/v mirrored at the seam. A wider strip than the
-     * first version's 8px, so the extension reads as background rather
-     * than a smeared column. */
+    /* Each side: read a 128px strip from the art edge and continue it
+     * mirrored at natural scale (see fill_mirror_lr/tb). The strip is
+     * narrower than the panel margin on the standalone menus, and
+     * foreground inside it is cleaned out before upload, so no text,
+     * panel or cursor pixels repeat into the sides. */
+    const int strip = 128;
     if (fill_left) {
-        int sx = art_x + 1;
         int sw = strip;
-        if (sx + sw > B.fb_w) sw = B.fb_w - sx;
-        if (sw > 0 && fill_upload_strip(sx, art_y, sw, art_h))
-            /* Overlap the art edge by a pixel: no pale seam column. */
-            fill_quad((float)B.vp_x, (float)B.vp_y,
-                      (float)(art_x + 1), (float)(B.vp_y + B.vp_h),
-                      1, 0, 0, 1);
+        if (sw > art_w / 2) sw = art_w / 2;
+        if (art_x + sw > B.fb_w) sw = B.fb_w - art_x;
+        if (sw > 0 && fill_upload_strip(art_x, art_y, sw, art_h))
+            fill_mirror_lr(art_x, -1, B.vp_x, art_x + 1,
+                           B.vp_y, B.vp_y + B.vp_h, sw);
     }
     if (fill_right) {
-        int sx = art_x + art_w - strip - 1;
-        if (sx < 0) sx = 0;
         int sw = strip;
-        if (sx + sw > B.fb_w) sw = B.fb_w - sx;
+        if (sw > art_w / 2) sw = art_w / 2;
+        int sx = art_x + art_w - sw;
+        if (sx < 0) { sw += sx; sx = 0; }
         if (sw > 0 && fill_upload_strip(sx, art_y, sw, art_h))
-            fill_quad((float)(art_x + art_w - 1), (float)B.vp_y,
-                      (float)(B.vp_x + B.vp_w), (float)(B.vp_y + B.vp_h),
-                      1, 0, 0, 1);
+            fill_mirror_lr(art_x + art_w, 1, art_x + art_w - 1,
+                           B.vp_x + B.vp_w, B.vp_y, B.vp_y + B.vp_h, sw);
     }
     if (fill_bottom) {
-        int sy = art_y + 1;
         int sh = strip;
-        if (sy + sh > B.fb_h) sh = B.fb_h - sy;
-        if (sh > 0 && fill_upload_strip(art_x, sy, art_w, sh))
-            fill_quad((float)art_x, (float)B.vp_y,
-                      (float)(art_x + art_w), (float)art_y,
-                      0, 1, 1, 0);
+        if (sh > art_h / 2) sh = art_h / 2;
+        if (art_y + sh > B.fb_h) sh = B.fb_h - art_y;
+        if (sh > 0 && fill_upload_strip(art_x, art_y, art_w, sh))
+            fill_mirror_tb(art_y, -1, B.vp_y, art_y + 1,
+                           art_x, art_x + art_w, sh);
     }
     if (fill_top) {
-        int sy = art_y + art_h - strip - 1;
-        if (sy < 0) sy = 0;
         int sh = strip;
-        if (sy + sh > B.fb_h) sh = B.fb_h - sy;
+        if (sh > art_h / 2) sh = art_h / 2;
+        int sy = art_y + art_h - sh;
+        if (sy < 0) { sh += sy; sy = 0; }
         if (sh > 0 && fill_upload_strip(art_x, sy, art_w, sh))
-            fill_quad((float)art_x, (float)(art_y + art_h),
-                      (float)(art_x + art_w), (float)(B.vp_y + B.vp_h),
-                      0, 1, 1, 0);
+            fill_mirror_tb(art_y + art_h, 1, art_y + art_h - 1,
+                           B.vp_y + B.vp_h, art_x, art_x + art_w, sh);
     }
 #endif
 }
