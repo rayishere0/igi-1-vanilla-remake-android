@@ -344,7 +344,16 @@ static void mouse_motion(int32_t mx, int32_t my)
  * keeps it held until the cutscene state ends, as the old port's title
  * player expected. A finger still down after a completed skip cannot skip
  * the next cutscene in the same unbroken cutscene state: it must lift first.
- * There is deliberately no tap-Skip button. */
+ * There is deliberately no tap-Skip button.
+ *
+ * Post-mission-completion cutscene (Ray): no hold-to-skip option at
+ * all there -- no prompt/ring and no skip action. igi_fixes.c
+ * classifies that scene by state sequence (entered from gameplay
+ * since the last loading screen/standalone menu; see igi_fixes.h for
+ * the named failure modes). Suppression forces progress/opacity to
+ * zero, releases any held Escape, and requires the finger to lift
+ * before a later ordinary cutscene can be skipped, so a hold started
+ * before completion cannot fire into or through it. */
 #define SKIP_HOLD_SECONDS 0.9f
 #define SKIP_SHOWN_SECONDS 3.0f
 #define SKIP_FADE_SECONDS 0.25f
@@ -379,7 +388,7 @@ static void cutscene_skip_touch_up(int64_t id)
     }
 }
 
-static void cutscene_skip_update(int playing)
+static void cutscene_skip_update(int playing, int suppressed)
 {
     uint32_t now = SDL_GetTicks();
     float seconds = skip_last_ms ? (float)(int32_t)(now - skip_last_ms) / 1000.0f : 0.0f;
@@ -389,6 +398,19 @@ static void cutscene_skip_update(int playing)
     if (seconds > 0.1f)
         seconds = 0.1f;
     int held = skip_touch_count > 0;
+    if (suppressed) {
+        skip_was_playing = 0;
+        skip_breaking = 0;
+        skip_progress = 0.0f;
+        skip_opacity = 0.0f;
+        skip_since_active = 0.0f;
+        skip_must_release = held;
+        if (skip_escape_held) {
+            skip_escape_held = 0;
+            pad_key(DIK_ESCAPE, 0);
+        }
+        return;
+    }
     if (!playing) {
         skip_was_playing = 0;
         skip_breaking = 0;
@@ -406,7 +428,11 @@ static void cutscene_skip_update(int playing)
     if (!skip_was_playing) {
         skip_was_playing = 1;
         skip_since_active = 0.0f;
-        skip_must_release = 0;
+        /* skip_must_release is NOT cleared here: it is only set by a
+         * fired skip or by post-mission suppression, and a finger that
+         * has not lifted since must not skip this cutscene either. A
+         * finger merely held over from gameplay has it clear and can
+         * fill the ring, as before. */
     }
     skip_must_release = skip_must_release && held;
     int holding = held && !skip_must_release && !skip_breaking;
@@ -461,7 +487,8 @@ void platform_android_draw_overlays(void)
     int have = old_touch_build_cmd(mode, dw, dh, android_stick_active,
                                    android_stick_fx, android_stick_fy,
                                    android_stick_kx, android_stick_ky, &c);
-    if (skip_opacity > 0.0f && !old_touch_customizing() && c.n < BUTTONS_MAX) {
+    if (skip_opacity > 0.0f && !old_touch_customizing() && c.n < BUTTONS_MAX &&
+        !(igi_ui_state() == WINDOW_STATE_CUTSCENE && igi_cutscene_post_mission())) {
         float scale = (float)dh / 1080.0f;
         float radius = 34.0f * scale;
         float thickness = 6.0f * scale;
@@ -743,7 +770,7 @@ static void front_touch(void)
     old_touch_tick(SDL_GetTicks());
     static int customising = 0;
     if (old_touch_customizing()) {
-        cutscene_skip_update(0);
+        cutscene_skip_update(0, 0);
         if (!customising) {
             customising = 1;
             at_reset();
@@ -816,16 +843,25 @@ static void front_touch(void)
      * separately in handle_event, so that same held finger can still fill
      * the ring, exactly as the old port's AnyDown read did. */
     {
-        static int was_skip_playing = 0;
-        int skip_playing = cutscene && !computer && !menu_open;
-        if (skip_playing && !was_skip_playing) {
+        static int was_cutscene_touch = 0;
+        static int was_skip_suppressed = 0;
+        int post_mission = cutscene && igi_cutscene_post_mission();
+        int skip_playing = cutscene && !computer && !menu_open && !post_mission;
+        int skip_suppressed = cutscene && !computer && !menu_open && post_mission;
+        int cutscene_touch = skip_playing || skip_suppressed;
+        if (cutscene_touch && !was_cutscene_touch) {
             at_reset();
             old_touch_release_all();
             memset(vstick_want, 0, sizeof(vstick_want));
         }
-        was_skip_playing = skip_playing;
-        cutscene_skip_update(skip_playing);
-        if (skip_playing)
+        if (skip_suppressed && !was_skip_suppressed)
+            rt_log("touch: hold-to-skip suppressed in post-mission cutscene");
+        was_cutscene_touch = cutscene_touch;
+        was_skip_suppressed = skip_suppressed;
+        cutscene_skip_update(skip_playing, skip_suppressed);
+        /* Return for every cutscene, suppressed or not: gameplay touch
+         * polling must never run under a cutscene. */
+        if (cutscene_touch)
             return;
     }
     /* Deferred click: fire once the placed cursor has reached the tap point,
