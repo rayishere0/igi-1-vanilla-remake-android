@@ -18,7 +18,10 @@
 #include <string.h>
 
 #define OTC_VERSION 2
-#define OTC_TAP_HOLD_MS 100u
+/* 70 ms > 2 x 33.3 ms, so a tap still spans at least two 30 Hz guest
+ * input samples at any phase (the old 100 ms guarantee), with 30 ms
+ * less release tail. The press itself fires immediately either way. */
+#define OTC_TAP_HOLD_MS 70u
 #define OTC_DIK_ESCAPE 0x01u
 
 typedef enum Anchor { A_BR, A_BL, A_BC, A_TR } Anchor;

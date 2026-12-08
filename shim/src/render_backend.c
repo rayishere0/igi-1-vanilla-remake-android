@@ -625,8 +625,8 @@ void bk_bars(const void *unused)
 
 /* Menu side fill, the guarantee behind the two-layer menu: if no
  * full-target backdrop covered the viewport this frame, extend the
- * 640x480 menu art's edge strips over the sides (mirrored, so the seam
- * is continuous) instead of leaving the clear showing. Covers both
+ * 640x480 menu art's edge strips over the sides as a blurred ambient
+ * extension instead of leaving the clear showing. Covers both
  * shapes: a 4:3 guest mode fitted in a wide viewport, and a wide guest
  * mode with the 640x480 art centred in it. Pause menus keep the 3D
  * scene at their sides (menu_over_gameplay) and the map computer never
@@ -639,7 +639,7 @@ void bk_bars(const void *unused)
  * (non-uniform, so the uniform-side test alone would leave the grid):
  * left/right are therefore always covered on a standalone wide menu,
  * unless a lone opaque backdrop already filled the viewport. The
- * mirrored edge strip replaces the tiling with a smooth continuation
+ * ambient extension replaces the tiling with a smooth continuation
  * of the centred art. Two failure modes from the first version are
  * handled here:
  *  - glCopyTexImage2D of an NPOT strip under gl4es/GLES2 silently left
@@ -662,14 +662,36 @@ void bk_bars(const void *unused)
  * the background is a full-target tiled wall (already full-viewport;
  * un-repeating its UVs would blow the grain up ~10x), and the art
  * window's background is baked into the composed picture with the
- * logo/panel, so it cannot be stretched separately. The fill now
- * continues the art at natural scale: a 128px strip from the art
- * edge, foreground-cleaned (saturated green / bright pixels replaced
- * from the same row, so text/cursor fragments cannot repeat), drawn
- * mirrored segment by segment across the side at 1:1 with a slight
- * darkening toward the screen edge. Grain stays natural, mirror
- * seams fall in wall noise, and the art-edge seam is continuous by
- * construction. */
+ * logo/panel, so it cannot be stretched separately. Cover-fitting the
+ * whole art blurred would drag panel/logo colours to the seam.
+ *
+ * The second fill continued the art at natural scale, mirroring a
+ * cleaned 128px strip segment by segment. On device that still read
+ * as a kaleidoscope: every 128px segment join is a visible vertical
+ * seam, the wall motifs repeat symmetrically on both sides, and the
+ * cursor's black outline/shadow -- neither bright nor saturated, so
+ * the foreground cleaning missed it -- repeated as black cursor-shaped
+ * blobs. Any repeated copy of the strip has all three failure modes,
+ * so the fill no longer repeats anything.
+ *
+ * The fill is now an ambient extension: the 128px edge strip is
+ * reduced on the CPU to a 32 (distance from the art edge) x 128
+ * (along the edge) texture of per-cell medians with foreground pixels
+ * excluded outright (bright, saturated, or near-black: cursor body,
+ * outline and shadow, text, panel, logo), empty cells diffused in
+ * from their neighbours, outliers clamped toward a blurred reference,
+ * then blurred hard in both axes. One quad per side stretches that
+ * texture across the side -- no segments, so no joins; no repeats,
+ * so no symmetry or repeated motifs; foreground never enters the
+ * average, so no cursor/text ghosts. Colour at the seam is the
+ * blurred edge column (full brightness, per-row vertical profile
+ * preserved), fading with distance toward the strip's per-row ambient
+ * average, darkening to 70% and desaturating toward the screen edge,
+ * so the sides read as a soft vignette continuation of the menu
+ * background rather than a pattern. bk_menu_fill runs at present,
+ * after the guest cursor sprite is already in the framebuffer, so
+ * there is no pre-cursor sample to take; exclusion plus median plus
+ * blur is what keeps the cursor out. */
 static void ptr_cache_reset(void);
 static unsigned char *fill_src, *fill_dst;
 static size_t fill_src_cap, fill_dst_cap;
@@ -718,177 +740,250 @@ static int fill_side_has_content(int x0, int y0, int x1, int y1, int vertical)
     return 0;
 }
 
-/* 1 when a strip pixel is foreground, not menu background: saturated
- * green (panel/text) or bright (cursor/logo). The wall background is
- * dark and desaturated, and its faint wireframe lines stay under both
- * thresholds, so they continue into the fill like the rest of the art. */
+/* 1 when a strip pixel is foreground, not menu background, and must
+ * never enter the ambient average: bright (cursor body, logo, white
+ * text), saturated (green panel/text, amber text), or near-black
+ * (cursor outline/shadow -- the pixels the old cleaning missed, which
+ * then repeated as black blobs). The wall background is dark,
+ * desaturated and mid-luminance, so it passes all three tests. */
 static int fill_pixel_foreground(const unsigned char *p)
 {
     int r = p[0], g = p[1], b = p[2];
     int lum = (r * 3 + g * 6 + b) / 10;
-    return (g > 110 && g > r + 50 && g > b + 30) || lum > 185;
+    int hi = r > g ? (r > b ? r : b) : (g > b ? g : b);
+    int lo = r < g ? (r < b ? r : b) : (g < b ? g : b);
+    return lum > 165 || lum < 16 || (hi - lo > 80 && lum > 50);
 }
 
-/* Replace foreground pixels in the strip with the nearest background
- * pixel in the same row, so OK/Cancel text or the cursor near an art
- * edge cannot repeat across the mirrored fill. */
-static void fill_clean_strip(unsigned char *buf, int w, int h)
+/* Ambient texture geometry: 32 texels of distance from the art edge,
+ * 128 along it (both powers of two for gl4es/GLES2). Stretched over a
+ * ~481x1080 side that is one texel per ~15x8 display pixels -- far
+ * below the blur scale, so bilinear sampling stays smooth. */
+#define FILL_DIST 32
+#define FILL_ALONG 128
+static float fill_grid[FILL_ALONG][FILL_DIST][3];
+static float fill_tmp[FILL_ALONG][FILL_DIST][3];
+static unsigned char fill_valid[FILL_ALONG][FILL_DIST];
+
+static unsigned char fill_median(unsigned char *v, int n)
 {
-    for (int y = 0; y < h; y++) {
-        unsigned char *row = buf + (size_t)y * (size_t)w * 4u;
-        int good = -1;
-        for (int x = 0; x < w; x++)
-            if (!fill_pixel_foreground(row + (size_t)x * 4u)) { good = x; break; }
-        if (good < 0)
-            continue;   /* whole row foreground: leave it */
-        for (int x = 0; x < good; x++)
-            memcpy(row + (size_t)x * 4u, row + (size_t)good * 4u, 4);
-        for (int x = good + 1; x < w; x++) {
-            if (fill_pixel_foreground(row + (size_t)x * 4u))
-                memcpy(row + (size_t)x * 4u, row + (size_t)(x - 1) * 4u, 4);
+    for (int i = 1; i < n; i++) {
+        unsigned char x = v[i];
+        int j = i - 1;
+        while (j >= 0 && v[j] > x) {
+            v[j + 1] = v[j];
+            j--;
         }
+        v[j + 1] = x;
     }
+    return v[n / 2];
 }
 
-/* Read the source strip back, clean foreground out of it, and upload it
- * as a power-of-two texture (bilinear-resampled; the strip is drawn at
- * natural scale, so horizontal texels stay 1:1 with display pixels).
- * Returns 0 on allocation failure. */
-static int fill_upload_strip(int sx, int sy, int sw, int sh)
+/* Separable box blur of fill_grid into fill_tmp (edge-clamped), radius
+ * rd along the distance axis and ra along the edge. */
+static void fill_blur(int rd, int ra)
 {
-    int dw = 1, dh = 1;
-    while (dw * 2 <= sw && dw < 1024) dw *= 2;
-    while (dh * 2 <= sh && dh < 1024) dh *= 2;
+    static float row[FILL_ALONG][FILL_DIST][3];
+    for (int a = 0; a < FILL_ALONG; a++)
+        for (int d = 0; d < FILL_DIST; d++)
+            for (int c = 0; c < 3; c++) {
+                float sum = 0.0f;
+                for (int k = -rd; k <= rd; k++) {
+                    int dd = d + k;
+                    if (dd < 0) dd = 0;
+                    if (dd >= FILL_DIST) dd = FILL_DIST - 1;
+                    sum += fill_grid[a][dd][c];
+                }
+                row[a][d][c] = sum / (float)(2 * rd + 1);
+            }
+    for (int a = 0; a < FILL_ALONG; a++)
+        for (int d = 0; d < FILL_DIST; d++)
+            for (int c = 0; c < 3; c++) {
+                float sum = 0.0f;
+                for (int k = -ra; k <= ra; k++) {
+                    int aa = a + k;
+                    if (aa < 0) aa = 0;
+                    if (aa >= FILL_ALONG) aa = FILL_ALONG - 1;
+                    sum += row[aa][d][c];
+                }
+                fill_tmp[a][d][c] = sum / (float)(2 * ra + 1);
+            }
+}
+
+/* Read the edge strip back and upload it as the ambient texture (see
+ * the bk_menu_fill comment). The strip rect is (sx, sy, sw, sh) in
+ * framebuffer pixels; vertical says the distance axis runs along x
+ * (left/right sides, distance into the art from its edge column) as
+ * opposed to y (bottom/top sides); edge_high says the art edge is at
+ * the high end of that axis (right/top). The uploaded texture always
+ * has u = distance from the edge (0 at the seam) and v = position
+ * along the edge (0 at the bottom for left/right, at the left for
+ * bottom/top), so each side is one quad with permuted UVs.
+ * Returns 0 on allocation failure. */
+static int fill_upload_ambient(int sx, int sy, int sw, int sh,
+                               int vertical, int edge_high)
+{
     if (!fill_reserve(&fill_src, &fill_src_cap, (size_t)sw * (size_t)sh * 4u) ||
-        !fill_reserve(&fill_dst, &fill_dst_cap, (size_t)dw * (size_t)dh * 4u))
+        !fill_reserve(&fill_dst, &fill_dst_cap,
+                      (size_t)FILL_DIST * (size_t)FILL_ALONG * 4u))
         return 0;
     glPixelStorei(GL_PACK_ALIGNMENT, 1);
     glReadPixels(sx, sy, sw, sh, GL_RGBA, GL_UNSIGNED_BYTE, fill_src);
-    fill_clean_strip(fill_src, sw, sh);
-    for (int y = 0; y < dh; y++) {
-        float fy = ((float)y + 0.5f) * (float)sh / (float)dh - 0.5f;
-        int y0 = (int)floorf(fy);
-        float ty = fy - (float)y0;
-        if (y0 < 0) { y0 = 0; ty = 0.0f; }
-        if (y0 > sh - 1) { y0 = sh - 1; ty = 0.0f; }
-        int y1 = y0 + 1 < sh ? y0 + 1 : y0;
-        const unsigned char *r0 = fill_src + (size_t)y0 * (size_t)sw * 4u;
-        const unsigned char *r1 = fill_src + (size_t)y1 * (size_t)sw * 4u;
-        unsigned char *drow = fill_dst + (size_t)y * (size_t)dw * 4u;
-        for (int x = 0; x < dw; x++) {
-            float fx = ((float)x + 0.5f) * (float)sw / (float)dw - 0.5f;
-            int x0 = (int)floorf(fx);
-            float tx = fx - (float)x0;
-            if (x0 < 0) { x0 = 0; tx = 0.0f; }
-            if (x0 > sw - 1) { x0 = sw - 1; tx = 0.0f; }
-            int x1 = x0 + 1 < sw ? x0 + 1 : x0;
-            for (int c = 0; c < 4; c++) {
-                float top = (float)r0[(size_t)x0 * 4u + c] * (1.0f - tx) +
-                            (float)r0[(size_t)x1 * 4u + c] * tx;
-                float bot = (float)r1[(size_t)x0 * 4u + c] * (1.0f - tx) +
-                            (float)r1[(size_t)x1 * 4u + c] * tx;
-                drow[(size_t)x * 4u + c] =
-                    (unsigned char)(top * (1.0f - ty) + bot * ty + 0.5f);
+    int dist_len = vertical ? sw : sh;
+    int along_len = vertical ? sh : sw;
+    /* Safety: on a hypothetical bright/saturated backdrop almost
+     * every pixel would count as foreground and the ambient would
+     * collapse to black. If the strip is nearly all foreground, it
+     * IS the background: sample it unfiltered instead. */
+    int fg = 0, sampled = 0;
+    for (int y = 0; y < sh; y += 7)
+        for (int x = 0; x < sw; x += 7) {
+            fg += fill_pixel_foreground(
+                fill_src + ((size_t)y * (size_t)sw + (size_t)x) * 4u);
+            sampled++;
+        }
+    int exclude_fg = sampled == 0 || fg * 10 < sampled * 9;
+    /* Per-cell median of the background pixels only. A median (not a
+     * mean) so a cursor covering part of a cell cannot tint it, and
+     * foreground exclusion so its outline/shadow cannot either. */
+    for (int a = 0; a < FILL_ALONG; a++) {
+        int a0 = a * along_len / FILL_ALONG;
+        int a1 = (a + 1) * along_len / FILL_ALONG;
+        if (a1 <= a0) a1 = a0 + 1;
+        int astep = (a1 - a0 + 7) / 8;
+        for (int d = 0; d < FILL_DIST; d++) {
+            int d0 = d * dist_len / FILL_DIST;
+            int d1 = (d + 1) * dist_len / FILL_DIST;
+            if (d1 <= d0) d1 = d0 + 1;
+            int dstep = (d1 - d0 + 7) / 8;
+            unsigned char rs[64], gs[64], bs[64];
+            int n = 0;
+            for (int sa = a0; sa < a1 && n < 64; sa += astep)
+                for (int sd = d0; sd < d1 && n < 64; sd += dstep) {
+                    int ld = edge_high ? dist_len - 1 - sd : sd;
+                    int x = vertical ? ld : sa;
+                    int y = vertical ? sa : ld;
+                    const unsigned char *p =
+                        fill_src + ((size_t)y * (size_t)sw + (size_t)x) * 4u;
+                    if (exclude_fg && fill_pixel_foreground(p))
+                        continue;
+                    rs[n] = p[0];
+                    gs[n] = p[1];
+                    bs[n] = p[2];
+                    n++;
+                }
+            fill_valid[a][d] = n > 0;
+            if (n > 0) {
+                fill_grid[a][d][0] = (float)fill_median(rs, n);
+                fill_grid[a][d][1] = (float)fill_median(gs, n);
+                fill_grid[a][d][2] = (float)fill_median(bs, n);
             }
         }
     }
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, dw, dh, 0, GL_RGBA,
-                 GL_UNSIGNED_BYTE, fill_dst);
+    /* Cells that were all foreground (cursor body, a text glyph)
+     * diffuse in from their neighbours: background interpolation, no
+     * hole and no shape left behind. */
+    for (int iter = 0; iter < FILL_ALONG; iter++) {
+        int filled = 0, remaining = 0;
+        for (int a = 0; a < FILL_ALONG; a++)
+            for (int d = 0; d < FILL_DIST; d++) {
+                if (fill_valid[a][d])
+                    continue;
+                float sum[3] = { 0.0f, 0.0f, 0.0f };
+                int cnt = 0;
+                const int da[4] = { -1, 1, 0, 0 };
+                const int dd[4] = { 0, 0, -1, 1 };
+                for (int k = 0; k < 4; k++) {
+                    int aa = a + da[k], ddd = d + dd[k];
+                    if (aa < 0 || aa >= FILL_ALONG || ddd < 0 || ddd >= FILL_DIST)
+                        continue;
+                    if (!fill_valid[aa][ddd])
+                        continue;
+                    for (int c = 0; c < 3; c++)
+                        sum[c] += fill_grid[aa][ddd][c];
+                    cnt++;
+                }
+                if (cnt > 0) {
+                    for (int c = 0; c < 3; c++)
+                        fill_grid[a][d][c] = sum[c] / (float)cnt;
+                    fill_valid[a][d] = 2;   /* usable, but not a source yet */
+                    filled++;
+                } else {
+                    remaining++;
+                }
+            }
+        for (int a = 0; a < FILL_ALONG; a++)
+            for (int d = 0; d < FILL_DIST; d++)
+                if (fill_valid[a][d] == 2)
+                    fill_valid[a][d] = 1;
+        if (!remaining || !filled)
+            break;
+    }
+    /* Clamp outliers (a cursor shadow grey enough to pass as
+     * background, a wireframe line, a dark wall spot) toward a blurred
+     * reference, then blur hard twice. What survives is only the
+     * strip's slow colour variation. */
+    fill_blur(3, 5);
+    for (int a = 0; a < FILL_ALONG; a++)
+        for (int d = 0; d < FILL_DIST; d++)
+            for (int c = 0; c < 3; c++) {
+                float ref = fill_tmp[a][d][c];
+                float v = fill_grid[a][d][c];
+                if (v > ref + 26.0f) v = ref + 26.0f;
+                if (v < ref - 26.0f) v = ref - 26.0f;
+                fill_grid[a][d][c] = v;
+            }
+    fill_blur(3, 5);
+    memcpy(fill_grid, fill_tmp, sizeof fill_grid);
+    fill_blur(3, 5);
+    memcpy(fill_grid, fill_tmp, sizeof fill_grid);
+    /* Bake the distance falloff: at the seam the blurred edge colour
+     * at full brightness; toward the screen edge, fade to the strip's
+     * per-row ambient average (vertical profile kept, pattern gone),
+     * darken to 65% and desaturate, so the side reads as vignette. */
+    for (int a = 0; a < FILL_ALONG; a++) {
+        float avg[3] = { 0.0f, 0.0f, 0.0f };
+        for (int d = 0; d < FILL_DIST; d++)
+            for (int c = 0; c < 3; c++)
+                avg[c] += fill_grid[a][d][c] / (float)FILL_DIST;
+        for (int d = 0; d < FILL_DIST; d++) {
+            float t = ((float)d + 0.5f) / (float)FILL_DIST;
+            float ease = t * t * (3.0f - 2.0f * t);
+            float fade = 0.75f * ease;
+            float dark = 1.0f - 0.30f * ease;
+            float col[3];
+            for (int c = 0; c < 3; c++)
+                col[c] = fill_grid[a][d][c] * (1.0f - fade) + avg[c] * fade;
+            float lum = (col[0] * 3.0f + col[1] * 6.0f + col[2]) / 10.0f;
+            unsigned char *dst = fill_dst +
+                ((size_t)a * (size_t)FILL_DIST + (size_t)d) * 4u;
+            for (int c = 0; c < 3; c++) {
+                float v = (col[c] + (lum - col[c]) * 0.25f * t) * dark;
+                if (v < 0.0f) v = 0.0f;
+                if (v > 255.0f) v = 255.0f;
+                dst[c] = (unsigned char)(v + 0.5f);
+            }
+            dst[3] = 255;
+        }
+    }
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, FILL_DIST, FILL_ALONG, 0,
+                 GL_RGBA, GL_UNSIGNED_BYTE, fill_dst);
     return 1;
 }
 
-static void fill_quad(float x0, float y0, float x1, float y1,
-                      float u0, float v0, float u1, float v1,
-                      const float shade[4])
+/* One side quad with explicit corner UVs (u = distance from the art
+ * edge, v = along it; see fill_upload_ambient). The falloff is baked
+ * into the texture, so the vertex colour is plain white. */
+static void fill_quad_uv(float x0, float y0, float x1, float y1,
+                         const float uv[4][2])
 {
+    glColor4f(1, 1, 1, 1);
     glBegin(GL_QUADS);
-    glColor4f(shade[0], shade[0], shade[0], 1);
-    glTexCoord2f(u0, v0); glVertex2f(x0, y0);
-    glColor4f(shade[1], shade[1], shade[1], 1);
-    glTexCoord2f(u1, v0); glVertex2f(x1, y0);
-    glColor4f(shade[2], shade[2], shade[2], 1);
-    glTexCoord2f(u1, v1); glVertex2f(x1, y1);
-    glColor4f(shade[3], shade[3], shade[3], 1);
-    glTexCoord2f(u0, v1); glVertex2f(x0, y1);
+    glTexCoord2f(uv[0][0], uv[0][1]); glVertex2f(x0, y0);
+    glTexCoord2f(uv[1][0], uv[1][1]); glVertex2f(x1, y0);
+    glTexCoord2f(uv[2][0], uv[2][1]); glVertex2f(x1, y1);
+    glTexCoord2f(uv[3][0], uv[3][1]); glVertex2f(x0, y1);
     glEnd();
-}
-
-/* Shade at a distance from the art edge: full brightness at the seam,
- * easing to 85% at the screen edge so mirror joins far out read as
- * falloff, not pattern. */
-static float fill_shade(int dist, int side_w)
-{
-    if (side_w <= 0)
-        return 1.0f;
-    float t = (float)dist / (float)side_w;
-    if (t > 1.0f)
-        t = 1.0f;
-    return 1.0f - 0.15f * t;
-}
-
-/* Draw the uploaded strip mirrored segment by segment across a left or
- * right side at natural scale. edge_x is the art edge the strip was
- * read from; dir is -1 (left side) or +1 (right); the side rect
- * [side_x0, side_x1] may overlap the art by a pixel. The strip texture
- * has u at the art edge = (dir < 0 ? 0 : 1): the first segment mirrors
- * the strip so the seam column matches the art edge, and each further
- * segment flips again, so joins land in wall noise. */
-static void fill_mirror_lr(int edge_x, int dir, int side_x0, int side_x1,
-                           int y0, int y1, int strip_w)
-{
-    int side_w = dir < 0 ? edge_x - side_x0 : side_x1 - edge_x;
-    float u_edge = dir < 0 ? 0.0f : 1.0f;
-    for (int k = 0;; k++) {
-        int a = edge_x + dir * k * strip_w;
-        int b = edge_x + dir * (k + 1) * strip_w;
-        int lo = a < b ? a : b, hi = a < b ? b : a;
-        int vlo = lo > side_x0 ? lo : side_x0;
-        int vhi = hi < side_x1 ? hi : side_x1;
-        if (vlo >= vhi) {
-            if ((dir < 0 && hi <= side_x0) || (dir > 0 && lo >= side_x1))
-                break;
-            continue;
-        }
-        float ua = (k & 1) ? 1.0f - u_edge : u_edge;
-        float ub = 1.0f - ua;
-        float u_lo = ua + (ub - ua) * (float)(vlo - a) / (float)(b - a);
-        float u_hi = ua + (ub - ua) * (float)(vhi - a) / (float)(b - a);
-        float sh_lo = fill_shade(vlo > edge_x ? vlo - edge_x : edge_x - vlo, side_w);
-        float sh_hi = fill_shade(vhi > edge_x ? vhi - edge_x : edge_x - vhi, side_w);
-        const float shade[4] = { sh_lo, sh_hi, sh_hi, sh_lo };
-        fill_quad((float)vlo, (float)y0, (float)vhi, (float)y1,
-                  u_lo, 0, u_hi, 1, shade);
-    }
-}
-
-/* Same mirrored continuation for a bottom (dir -1) or top (dir +1)
- * side; the strip texture has v at the art edge = (dir < 0 ? 0 : 1). */
-static void fill_mirror_tb(int edge_y, int dir, int side_y0, int side_y1,
-                           int x0, int x1, int strip_h)
-{
-    int side_h = dir < 0 ? edge_y - side_y0 : side_y1 - edge_y;
-    float v_edge = dir < 0 ? 0.0f : 1.0f;
-    for (int k = 0;; k++) {
-        int a = edge_y + dir * k * strip_h;
-        int b = edge_y + dir * (k + 1) * strip_h;
-        int lo = a < b ? a : b, hi = a < b ? b : a;
-        int vlo = lo > side_y0 ? lo : side_y0;
-        int vhi = hi < side_y1 ? hi : side_y1;
-        if (vlo >= vhi) {
-            if ((dir < 0 && hi <= side_y0) || (dir > 0 && lo >= side_y1))
-                break;
-            continue;
-        }
-        float va = (k & 1) ? 1.0f - v_edge : v_edge;
-        float vb = 1.0f - va;
-        float v_lo = va + (vb - va) * (float)(vlo - a) / (float)(b - a);
-        float v_hi = va + (vb - va) * (float)(vhi - a) / (float)(b - a);
-        float sh_lo = fill_shade(vlo > edge_y ? vlo - edge_y : edge_y - vlo, side_h);
-        float sh_hi = fill_shade(vhi > edge_y ? vhi - edge_y : edge_y - vhi, side_h);
-        const float shade[4] = { sh_lo, sh_lo, sh_hi, sh_hi };
-        fill_quad((float)x0, (float)vlo, (float)x1, (float)vhi,
-                  0, v_lo, 1, v_hi, shade);
-    }
 }
 
 void bk_menu_fill(const void *unused)
@@ -947,7 +1042,7 @@ void bk_menu_fill(const void *unused)
     if (key != logged_key) {
         logged_key = key;
         rt_log("menu fill: fb=%dx%d vp=%d,%d %dx%d art=%d,%d %dx%d "
-               "fill L%d R%d B%d T%d wide=%d shift=%.1f mode=mirror128 glerr=%u",
+               "fill L%d R%d B%d T%d wide=%d shift=%.1f mode=ambient32x128 glerr=%u",
                B.fb_w, B.fb_h, B.vp_x, B.vp_y, B.vp_w, B.vp_h,
                art_x, art_y, art_w, art_h,
                fill_left, fill_right, fill_bottom, fill_top,
@@ -974,9 +1069,9 @@ void bk_menu_fill(const void *unused)
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    /* MODULATE, not REPLACE: the fill quads carry a per-vertex shade
-     * gradient (full at the art seam, easing down toward the screen
-     * edge). RGB/alpha scales stay 1 so no combiner state leaks in. */
+    /* MODULATE with white vertices: the distance falloff is baked
+     * into the ambient texture. RGB/alpha scales stay 1 so no
+     * combiner state leaks in. */
     glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
 #if defined(GL_RGB_SCALE)
     glTexEnvi(GL_TEXTURE_ENV, GL_RGB_SCALE, 1);
@@ -995,45 +1090,49 @@ void bk_menu_fill(const void *unused)
     c_load_matrix(GL_PROJECTION, m);
     c_load_matrix(GL_MODELVIEW, identity_matrix);
     c_color(1, 1, 1, 1);
-    /* Each side: read a 128px strip from the art edge and continue it
-     * mirrored at natural scale (see fill_mirror_lr/tb). The strip is
-     * narrower than the panel margin on the standalone menus, and
-     * foreground inside it is cleaned out before upload, so no text,
-     * panel or cursor pixels repeat into the sides. */
+    /* Each side: read a 128px strip from the art edge, reduce it to
+     * the ambient texture and stretch that across the side in one
+     * quad (see fill_upload_ambient). The quad overlaps the art by a
+     * pixel so no clear-colour hairline can open at the seam; the
+     * texel there is the full-brightness blurred edge column. */
     const int strip = 128;
     if (fill_left) {
         int sw = strip;
         if (sw > art_w / 2) sw = art_w / 2;
         if (art_x + sw > B.fb_w) sw = B.fb_w - art_x;
-        if (sw > 0 && fill_upload_strip(art_x, art_y, sw, art_h))
-            fill_mirror_lr(art_x, -1, B.vp_x, art_x + 1,
-                           B.vp_y, B.vp_y + B.vp_h, sw);
+        static const float uv[4][2] = { { 1, 0 }, { 0, 0 }, { 0, 1 }, { 1, 1 } };
+        if (sw > 0 && fill_upload_ambient(art_x, art_y, sw, art_h, 1, 0))
+            fill_quad_uv((float)B.vp_x, (float)B.vp_y,
+                         (float)(art_x + 1), (float)(B.vp_y + B.vp_h), uv);
     }
     if (fill_right) {
         int sw = strip;
         if (sw > art_w / 2) sw = art_w / 2;
         int sx = art_x + art_w - sw;
         if (sx < 0) { sw += sx; sx = 0; }
-        if (sw > 0 && fill_upload_strip(sx, art_y, sw, art_h))
-            fill_mirror_lr(art_x + art_w, 1, art_x + art_w - 1,
-                           B.vp_x + B.vp_w, B.vp_y, B.vp_y + B.vp_h, sw);
+        static const float uv[4][2] = { { 0, 0 }, { 1, 0 }, { 1, 1 }, { 0, 1 } };
+        if (sw > 0 && fill_upload_ambient(sx, art_y, sw, art_h, 1, 1))
+            fill_quad_uv((float)(art_x + art_w - 1), (float)B.vp_y,
+                         (float)(B.vp_x + B.vp_w), (float)(B.vp_y + B.vp_h), uv);
     }
     if (fill_bottom) {
         int sh = strip;
         if (sh > art_h / 2) sh = art_h / 2;
         if (art_y + sh > B.fb_h) sh = B.fb_h - art_y;
-        if (sh > 0 && fill_upload_strip(art_x, art_y, art_w, sh))
-            fill_mirror_tb(art_y, -1, B.vp_y, art_y + 1,
-                           art_x, art_x + art_w, sh);
+        static const float uv[4][2] = { { 1, 0 }, { 1, 1 }, { 0, 1 }, { 0, 0 } };
+        if (sh > 0 && fill_upload_ambient(art_x, art_y, art_w, sh, 0, 0))
+            fill_quad_uv((float)art_x, (float)B.vp_y,
+                         (float)(art_x + art_w), (float)(art_y + 1), uv);
     }
     if (fill_top) {
         int sh = strip;
         if (sh > art_h / 2) sh = art_h / 2;
         int sy = art_y + art_h - sh;
         if (sy < 0) { sh += sy; sy = 0; }
-        if (sh > 0 && fill_upload_strip(art_x, sy, art_w, sh))
-            fill_mirror_tb(art_y + art_h, 1, art_y + art_h - 1,
-                           B.vp_y + B.vp_h, art_x, art_x + art_w, sh);
+        static const float uv[4][2] = { { 0, 0 }, { 0, 1 }, { 1, 1 }, { 1, 0 } };
+        if (sh > 0 && fill_upload_ambient(art_x, sy, art_w, sh, 0, 1))
+            fill_quad_uv((float)art_x, (float)(art_y + art_h - 1),
+                         (float)(art_x + art_w), (float)(B.vp_y + B.vp_h), uv);
     }
 #endif
 }

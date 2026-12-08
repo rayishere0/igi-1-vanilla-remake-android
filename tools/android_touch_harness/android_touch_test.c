@@ -54,9 +54,7 @@ int main(void){
         down(1,spots[i].x,spots[i].y);o=poll(AT_MODE_PLAY);
         CHECK(has(&o,spots[i].id,1),"button down");
         at_finger_up(1);o=poll(AT_MODE_PLAY);
-        CHECK(!has(&o,spots[i].id,0),"ended finger still held this poll");
-        o=poll(AT_MODE_PLAY);
-        CHECK(has(&o,spots[i].id,0),"button up next poll");
+        CHECK(has(&o,spots[i].id,0),"button up in the lift poll (press was sent)");
     }
     /* Hit priority: first layout element wins an overlap. */
     at_reset();o=poll(AT_MODE_PLAY);
@@ -92,13 +90,14 @@ int main(void){
     down(2,500,800);o=poll(AT_MODE_PLAY);move(2,700,800);o=poll(AT_MODE_PLAY);
     CHECK(mouse_x(&o)>0,"second left finger looks");
     at_finger_up(1);at_finger_up(2);o=poll(AT_MODE_PLAY);o=poll(AT_MODE_PLAY);
-    /* Look smoothing + sensitivity: raw 200px, then 0 -> smoothed 100,50. */
+    /* Look smoothing 3/4+1/4: raw 200px, then 0 -> 150px, then 50px
+     * (x1276/1920 counts/px = ~99, then ~33; remainder carried). */
     at_reset();o=poll(AT_MODE_PLAY);down(1,1000,500);o=poll(AT_MODE_PLAY);
     move(1,1200,500);o=poll(AT_MODE_PLAY);
     int first=mouse_x(&o);
     o=poll(AT_MODE_PLAY);int second=mouse_x(&o);
-    CHECK(first>60&&first<75,"look two-frame smoothing first");
-    CHECK(second>60&&second<75,"look two-frame smoothing tail");
+    CHECK(first>95&&first<105,"look smoothing puts 3/4 in first poll");
+    CHECK(second>30&&second<38,"look smoothing 1/4 tail next poll");
     o=poll(AT_MODE_PLAY); CHECK(mouse_x(&o)==0,"look smoothing ends");
     at_finger_up(1);o=poll(AT_MODE_PLAY);
     /* Mode change ignores fingers already down and releases buttons. */
@@ -122,6 +121,42 @@ int main(void){
     at_finger_up(1);o=poll(AT_MODE_COMPUTER);
     at_reset();o=poll(AT_MODE_CUTSCENE);down(1,960,540);o=poll(AT_MODE_CUTSCENE);
     CHECK(o.n_events==0,"cutscene buttons inert");
+    /* Motion dragged before the lift counts in the lift poll. */
+    at_reset();o=poll(AT_MODE_PLAY);down(1,1000,500);o=poll(AT_MODE_PLAY);
+    move(1,1200,500);at_finger_up(1);o=poll(AT_MODE_PLAY);
+    CHECK(mouse_x(&o)>95,"ended look finger's final delta not dropped");
+    /* Two fingers on one button: release only when the last lifts,
+     * and in that same poll. */
+    at_reset();o=poll(AT_MODE_PLAY);
+    down(1,DW-300,DH-230);down(2,DW-320,DH-230);o=poll(AT_MODE_PLAY);
+    CHECK(has(&o,FIRE_R,1),"shared button down");
+    at_finger_up(1);o=poll(AT_MODE_PLAY);
+    CHECK(!has(&o,FIRE_R,0),"shared button held by second finger");
+    at_finger_up(2);o=poll(AT_MODE_PLAY);
+    CHECK(has(&o,FIRE_R,0),"shared button up in last lift poll");
+    /* Slow drag: 1px/poll for 30 polls keeps its true total
+     * (~30*1276/1920 = 20 counts) via the carried remainder, instead
+     * of rounding to 0 or 1 count every poll. */
+    at_reset();o=poll(AT_MODE_PLAY);down(1,1000,500);o=poll(AT_MODE_PLAY);
+    { int total=0; for(int i=1;i<=30;i++){move(1,1000+i,500);o=poll(AT_MODE_PLAY);total+=mouse_x(&o);}
+      o=poll(AT_MODE_PLAY);total+=mouse_x(&o);
+      CHECK(total>=18&&total<=21,"slow drag total preserved by remainder carry"); }
+    at_finger_up(1);o=poll(AT_MODE_PLAY);
+    /* Tap-hold bound at a 30 Hz guest sample: a 70 ms hold contains
+     * >=2 sample instants at every phase; 34 ms guarantees >=1;
+     * 33 ms can fall entirely between samples. (OTC_TAP_HOLD_MS=70
+     * keeps the old 100 ms >=2-tick guarantee.) */
+    { const double period=1000.0/30.0;
+      struct{double hold;int min;} cases[]={{70,2},{34,1},{33,0}};
+      for(unsigned ci=0;ci<sizeof(cases)/sizeof(cases[0]);ci++){
+        int worst=99;
+        for(int ph=0;ph<1000;ph++){
+          double first=ph/1000.0*period; int n=0;
+          for(double t=first;t<cases[ci].hold;t+=period)n++;
+          if(n<worst)worst=n;
+        }
+        CHECK(worst==cases[ci].min,"tap hold sample-count bound");
+      } }
     printf("%d checks, %d failures\n",checks,failures);
     return failures?1:0;
 }

@@ -1085,7 +1085,10 @@ static void handle_event(const SDL_Event *e)
         int dw, dh;
         platform_get_drawable_size(&dw, &dh);
         at_finger_move(e->tfinger.fingerId, e->tfinger.x, e->tfinger.y, dw, dh);
-        rt_log("touch: FINGERMOTION id=%lld x=%.3f y=%.3f", (long long)e->tfinger.fingerId, e->tfinger.x, e->tfinger.y);
+        /* No per-motion rt_log: it is a synchronous vsnprintf + stderr +
+         * log-file fflush + logcat write on the game thread, inside the
+         * SDL drain, at touch-report rate -- it delayed applying the
+         * whole event batch and stole frame time. Down/up stay logged. */
         if (raw_menu_active() && raw_finger_id == e->tfinger.fingerId)
             raw_menu_place(e->tfinger.x, e->tfinger.y, 0);
         break;
