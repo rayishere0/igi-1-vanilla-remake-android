@@ -24,6 +24,16 @@ void igi_end_frame(void);
 #define WINDOW_STATE_CUTSCENE 16u
 uint32_t igi_ui_state(void);
 
+/* 1 while the current in-engine cutscene is classified as the
+ * post-mission-completion scene. No guest mission-complete flag is
+ * established in this repo, so classification is by proven state
+ * sequence: a cutscene entered after gameplay since the last loading
+ * screen / standalone menu is the end-of-mission scene; a cutscene
+ * entered straight from loading/menu (the briefing) is ordinary.
+ * A hypothetical mid-mission state-16 cutscene would therefore also
+ * classify as post-mission -- see igi_fixes.c. */
+int igi_cutscene_post_mission(void);
+
 /* 1 while a menu window is up over gameplay (the pause menu, its options and
  * its dialogs): a menu window rendered recently and the gameplay HUD window
  * rendered recently too. False on the main menu, where no HUD window renders.

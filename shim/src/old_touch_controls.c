@@ -751,7 +751,7 @@ int old_touch_build_cmd(OldTouchMode mode, int dw, int dh,
             strip->icon = AND_ICON_OLD_PANEL;
             strip->x = 0; strip->y = 0; strip->w = (float)dw; strip->h = 76.0f * cs;
             strip->alpha = 230.0f / 255.0f;
-            strip->pressed = 1;   /* renderer: dark green strip + hairline */
+            strip->pressed = 1;   /* renderer: dark strip + white hairline */
         }
         OnscreenButton *title = next_cmd(cmd);
         if (title) {
@@ -760,7 +760,7 @@ int old_touch_build_cmd(OldTouchMode mode, int dw, int dh,
             title->w = 620.0f * cs; title->h = 44.0f * cs;
             title->alpha = 1.0f;
             set_text(title, "TACTICAL HUD CONFIGURATION // DRAG TO MOVE",
-                     22.0f * cs, 1, 78, 255, 120);
+                     22.0f * cs, 1, 255, 255, 255);
         }
         for (int k = 0; k < TOOLBAR_N; k++) {
             OnscreenButton *b = next_cmd(cmd);
@@ -776,12 +776,12 @@ int old_touch_build_cmd(OldTouchMode mode, int dw, int dh,
                 char label[32];
                 snprintf(label, sizeof(label), "OPACITY: %d%%",
                          (int)(global_opacity * 100.0f + 0.5f));
-                set_text(b, label, 18.0f * cs, 0, 238, 242, 224);
+                set_text(b, label, 18.0f * cs, 0, 255, 255, 255);
             } else {
                 set_text(b, toolbar[k].label, 18.0f * cs, 0,
-                         k == TOOLBAR_N - 1 ? 6 : 238,
-                         k == TOOLBAR_N - 1 ? 20 : 242,
-                         k == TOOLBAR_N - 1 ? 8 : 224);
+                         k == TOOLBAR_N - 1 ? 10 : 255,
+                         k == TOOLBAR_N - 1 ? 10 : 255,
+                         k == TOOLBAR_N - 1 ? 10 : 255);
             }
         }
         OnscreenButton *tip = next_cmd(cmd);
@@ -791,7 +791,7 @@ int old_touch_build_cmd(OldTouchMode mode, int dw, int dh,
             tip->w = (float)dw; tip->h = 32.0f * cs;
             tip->alpha = 1.0f;
             set_text(tip, "TAP & DRAG TO POSITION - USE SIZE +/- TO RESCALE - TAP SAVE & EXIT WHEN DONE",
-                     14.0f * cs, 0, 150, 165, 115);
+                     14.0f * cs, 0, 200, 200, 200);
         }
     }
 
@@ -820,7 +820,7 @@ int old_touch_build_cmd(OldTouchMode mode, int dw, int dh,
         }
         if (d->text) {
             set_text(b, d->text, 34.0f * s * clampf(config[spot->id].scale, 0.5f, 2.0f),
-                     0, 238, 242, 224);
+                     0, 255, 255, 255);
         }
         if (mode == OTC_MODE_CUSTOMIZING) {
             OnscreenButton *label = next_cmd(cmd);
@@ -834,9 +834,9 @@ int old_touch_build_cmd(OldTouchMode mode, int dw, int dh,
             label->h = 20.0f * cs;
             label->alpha = config[spot->id].hidden ? 0.35f : 1.0f;
             if (spot->id == selected)
-                set_text(label, d->label, 12.0f * cs, 0, 125, 255, 155);
+                set_text(label, d->label, 12.0f * cs, 0, 255, 255, 255);
             else
-                set_text(label, d->label, 12.0f * cs, 0, 150, 165, 115);
+                set_text(label, d->label, 12.0f * cs, 0, 190, 190, 190);
         }
     }
     return cmd->n > 0;

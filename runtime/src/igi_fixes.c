@@ -76,6 +76,24 @@
 #define ROW_FRAME_MAX_H 30
 
 static uint32_t cutscene_window;     /* window object seen in the cutscene state */
+/* Post-mission cutscene classification (see igi_fixes.h). The state-16
+ * window is used for both the briefing fly-over and the end-of-mission
+ * scene, and no guest mission-complete/objectives flag is established
+ * anywhere in this repo, so the discriminator is the state sequence
+ * around entry, which the hooks below do prove: the briefing is
+ * entered from the loading screen / menus before any gameplay in the
+ * mission, the completion scene is entered from gameplay (state 9)
+ * with no loading screen or standalone menu in between. Latching at
+ * first cutscene render and aggregating the other states per
+ * presented frame keeps a HUD/menu window rendering in the same frame
+ * as the cutscene from flipping the classification. Failure modes,
+ * named: a mid-mission state-16 cutscene entered from gameplay would
+ * also classify as post-mission, and a completion scene preceded by
+ * a loading screen would classify as ordinary. */
+static int cutscene_active;          /* a state-16 window rendered this/last frame */
+static int cutscene_post_mission;    /* latched classification for this cutscene */
+static int gameplay_since_load;      /* state 9 seen since loading/standalone menu */
+static int frame_cutscene_seen, frame_gameplay_seen, frame_menu_seen;
 static uint32_t ui_window, ui_state = IGI_UI_NONE;   /* last UI window rendered and its state */
 static uint32_t ui_frames;           /* frames presented since a UI window was last rendered */
 static uint32_t flushing_state;      /* node state of the 2D queue entry being drawn */
@@ -185,9 +203,28 @@ int igi_skip_cutscene_2d(void)
     return RD32(cutscene_window + 0x28u) == WINDOW_STATE_CUTSCENE;
 }
 
+int igi_cutscene_post_mission(void)
+{
+    return cutscene_active && cutscene_post_mission;
+}
+
 void igi_end_frame(void)
 {
     flushing_state = 0;
+    /* Aggregate this frame's window states (see classification note
+     * above): gameplay only counts when no cutscene shared the frame,
+     * and a menu-only frame (main menu, debrief, mission select --
+     * not pause, which shares its frames with the HUD) resets the
+     * sequence so the next briefing classifies as ordinary. */
+    if (!frame_cutscene_seen) {
+        cutscene_active = 0;
+        cutscene_post_mission = 0;
+        if (frame_gameplay_seen)
+            gameplay_since_load = 1;
+        else if (frame_menu_seen)
+            gameplay_since_load = 0;
+    }
+    frame_cutscene_seen = frame_gameplay_seen = frame_menu_seen = 0;
     igi_controls_end_frame();
     if (++ui_frames > 2u)
         ui_state = IGI_UI_NONE;   /* no UI window drawn lately (videos, loading) */
@@ -559,6 +596,11 @@ static void loading_screen(uint32_t func, uint32_t sp)
     static uint32_t done;
     uint64_t now = win32_perf_counter();
     if (func == 0x0048A440u) {
+        /* A loading screen starts a new mission sequence: the cutscene
+         * after it is the briefing, never the completion scene. */
+        gameplay_since_load = 0;
+        cutscene_active = 0;
+        cutscene_post_mission = 0;
         start_us = last_us = now;
         done = 0;
         rt_log("loading screen: up, %u steps", RD32(sp + 4u));
@@ -667,8 +709,21 @@ void rt_probe(Ctx *c, uint32_t func)
     case 0x00418970u: {
         uint32_t obj = RD32(sp + 4u);
         uint32_t state = RD32(obj + 0x28u);
-        if (state == WINDOW_STATE_CUTSCENE)
+        if (state == WINDOW_STATE_CUTSCENE) {
+            frame_cutscene_seen = 1;
+            if (!cutscene_active) {
+                cutscene_active = 1;
+                cutscene_post_mission = gameplay_since_load;
+                rt_log("cutscene: entered classification=%s (gameplay_since_load=%d)",
+                       cutscene_post_mission ? "post-mission" : "ordinary",
+                       gameplay_since_load);
+            }
             cutscene_window = obj;
+        } else if (state == WINDOW_STATE_GAMEPLAY) {
+            frame_gameplay_seen = 1;
+        } else {
+            frame_menu_seen = 1;
+        }
         if (state == WINDOW_STATE_ACTIVE)
             mission_dump(obj);
         static int log_states = -1;
