@@ -14,10 +14,8 @@
  * the .AFP files at its root. NULL before SDL is initialised. */
 const char *android_storage_path(void);
 
-/* Path of the custom touch-button layout file (<storage>/controls_layout.cfg,
- * one line per button: "FIRE 0.867 0.758 0.133"). A separate file from
- * igi.cfg, so a layout save never clobbers the settings. NULL before SDL is
- * initialised. */
+/* Path of the old-port touch layout file (<storage>/touch_layout.json).
+ * The deleted recomp controls_layout.cfg is never read. */
 const char *android_controls_path(void);
 
 /* Read <storage>/igi.cfg once. Safe to call again (a no-op after the first). */
@@ -27,38 +25,9 @@ void android_settings_init(void);
  * terrain-exact settings (the same keys the Vita reads). */
 const char *android_cfg_get(const char *key);
 
-/* Touch: which half of the screen is the aim pad (PAD_TOUCH_DRAG: a drag
- * anywhere aims; PAD_TOUCH_SPLIT: right half aims, left half is a virtual
- * movement stick). igi.cfg touch_mode=drag|split, default drag. */
-int android_settings_touch_mode(void);
-/* Touch sensitivity multiplier (old-port design): scales touch look and
- * stick reach. igi.cfg touch_sensitivity=<float> clamped 0.2..3.0,
- * default 1.0. The legacy stick_sensitivity key is read as a fallback so
- * an existing igi.cfg keeps working; touch_sensitivity wins. */
-float android_settings_touch_sensitivity(void);
-/* Global opacity of the on-screen touch controls (old-port design).
- * igi.cfg touch_opacity=<float> clamped 0.2..1.0, default 0.75. The
- * customiser's OPACITY button cycles it and persists it back to igi.cfg
- * (android_settings_set_touch_opacity) and to controls_layout.cfg. */
-float android_settings_touch_opacity(void);
-void android_settings_set_touch_opacity(float opacity);
-/* Floating movement stick (old-port default ON). igi.cfg
- * stick_floating=0|1, default 1: a touch near the stick's rest spot, or
- * in the left 42% of the screen below 30% height (and not on a button),
- * anchors the stick where the thumb lands; the ring/knob are drawn there.
- * stick_floating=0 restores the fixed circle. */
-int android_settings_stick_floating(void);
-/* Whether the touchscreen drives the game at all. igi.cfg front_touch=0|1,
- * default 1. */
-int android_settings_front_touch(void);
-/* On-screen touch buttons (Phase 2; the visible buttons are drawn by the
- * game's own HUD, in-UI). igi.cfg onscreen_buttons=0|1, default 1 (on).
- * Design (Ray, 2026-12-04; reference image-18d6a48c.png): subtle white
- * only, thin outlines, semi-transparent, no padding/glass/glow -- top-left
- * hamburger, top-right "Map", left small white circular joystick + stance
- * icon, right large circular fire button (bullet icon) + aim + sprint +
- * bottom-right cluster. Do NOT use the Vita's rect+letter button look. */
-int android_settings_onscreen_buttons(void);
+/* Touch controls are owned solely by old_touch_controls.c. Their
+ * opacity/sensitivity/layout live in touch_layout.json; igi.cfg touch
+ * keys from the deleted implementation are deliberately not read. */
 /* Aspect framing. igi.cfg aspect=keep|widescreen, default widescreen: the
  * game fills the whole phone display and the renderer widens the
  * horizontal FOV to match, so nothing is stretched and circles stay

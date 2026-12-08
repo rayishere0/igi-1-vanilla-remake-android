@@ -22,7 +22,9 @@
  * themselves (and igi.cfg) are owned by shim/src/vita_settings.c. */
 #include "vita_menu.h"
 
-#include "android_customize.h"
+#if defined(__ANDROID__)
+#include "old_touch_controls.h"
+#endif
 #include "recomp.h"
 #include "runtime.h"
 #include "vita_settings.h"
@@ -218,10 +220,12 @@ static void dispatch(Ctx *c)
     uint32_t t = g_current_thunk;
     if (t == customise_open_addr || t == customise_reset_addr) {
         uint32_t ret = RET_CELL(c);
+#if defined(__ANDROID__)
         if (t == customise_reset_addr)
-            android_customize_reset();
+            old_touch_reset_layout();
         else
-            android_customize_open();
+            old_touch_customizer_open();
+#endif
         rt_log("customise: %s", t == customise_reset_addr ? "reset" : "open");
         write_number(ret, 1.0);
         handler_return(c, ret);
