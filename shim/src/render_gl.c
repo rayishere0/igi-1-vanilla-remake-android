@@ -642,6 +642,7 @@ void render_present(void)
     platform_vita_draw_overlays();   /* on-screen touch buttons, if enabled */
 #elif defined(__ANDROID__)
     platform_android_draw_overlays();   /* on-screen touch buttons, if enabled */
+    bk_splash();
 #endif
     draw_rotate_prompt();   /* portrait: the prompt paints last, over the frame and the buttons */
     perf_frame_begin_swap();

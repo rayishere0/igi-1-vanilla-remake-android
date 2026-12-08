@@ -13,3 +13,5 @@ __pycache__/
 /android/.cxx/
 /android/app/build/
 /android/app/.cxx/
+/android/app/src/main/assets/pc/
+Project_IGI_Android.apk*
