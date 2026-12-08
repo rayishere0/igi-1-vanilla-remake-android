@@ -27,6 +27,7 @@
 extern uint64_t win32_perf_counter(void);   /* microseconds (the game's clock: single thread only) */
 
 static FrameParams B;
+static GLuint overlay_font_tex;
 
 /* The fitted menu rect (GL space, y up, like B.vp): the render target's
  * aspect fitted inside the game viewport, centred. Used for pre-transformed
@@ -603,6 +604,7 @@ void bk_bars(const void *unused)
 void bk_init(const void *unused)
 {
     (void)unused;
+    overlay_font_tex = 0;  /* GL context may have been recreated */
     c_viewport(0, 0, B.fb_w, B.fb_h);
     glClearColor(0, 0, 0, 1);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
@@ -1493,89 +1495,143 @@ void bk_draw(const void *cmd)
     t_gl_us += bk_now() - t1;
 }
 
-/* ---- on-screen performance overlay ---------------------------------------- */
+/* ---- standard overlay text (Oswald, SIL OFL) ------------------------------
+ * Every overlay word uses this real font atlas: performance overlay,
+ * rotate prompt, Vita labels, old-port Menu/Map, customiser chrome and
+ * HOLD TO SKIP. The deleted 3x5 pixel glyph renderer is gone. Icons are
+ * still vector shapes below; words are never drawn as pixel art. */
+#include "overlay_font.h"
 
-/* 3x5 pixel glyphs, one bit per pixel (4 = left column), rows top to bottom. */
-static const uint16_t *glyph(char ch)
+static int overlay_font_ensure(void)
 {
-    static const uint16_t digits[10][5] = {
-        { 7, 5, 5, 5, 7 }, { 2, 6, 2, 2, 7 }, { 7, 1, 7, 4, 7 }, { 7, 1, 7, 1, 7 }, { 5, 5, 7, 1, 1 },
-        { 7, 4, 7, 1, 7 }, { 7, 4, 7, 5, 7 }, { 7, 1, 1, 1, 1 }, { 7, 5, 7, 5, 7 }, { 7, 5, 7, 1, 7 },
-    };
-    static const uint16_t letters[26][5] = {
-        { 2, 5, 7, 5, 5 }, { 6, 5, 6, 5, 6 }, { 3, 4, 4, 4, 3 }, { 6, 5, 5, 5, 6 }, { 7, 4, 6, 4, 7 },   /* A-E */
-        { 7, 4, 6, 4, 4 }, { 7, 4, 5, 5, 7 }, { 5, 5, 7, 5, 5 }, { 7, 2, 2, 2, 7 }, { 1, 1, 1, 5, 2 },   /* F-J */
-        { 5, 5, 6, 5, 5 }, { 4, 4, 4, 4, 7 }, { 5, 7, 7, 5, 5 }, { 5, 7, 7, 7, 5 }, { 2, 5, 5, 5, 2 },   /* K-O */
-        { 6, 5, 6, 4, 4 }, { 2, 5, 5, 6, 3 }, { 6, 5, 6, 5, 5 }, { 7, 4, 7, 1, 7 }, { 7, 2, 2, 2, 2 },   /* P-T */
-        { 5, 5, 5, 5, 7 }, { 5, 5, 5, 5, 2 }, { 5, 5, 7, 7, 5 }, { 5, 5, 2, 5, 5 }, { 5, 5, 2, 2, 2 },   /* U-Y */
-        { 7, 1, 2, 4, 7 },                                                                             /* Z */
-    };
-    static const uint16_t dot[5] = { 0, 0, 0, 0, 2 };
-    static const uint16_t plus[5] = { 0, 2, 7, 2, 0 };
-    static const uint16_t minus[5] = { 0, 0, 7, 0, 0 };
-    static const uint16_t amp[5] = { 2, 5, 2, 5, 3 };
-    static const uint16_t slash[5] = { 1, 1, 2, 4, 4 };
-    if (ch >= '0' && ch <= '9')
-        return digits[ch - '0'];
-    if (ch >= 'A' && ch <= 'Z')
-        return letters[ch - 'A'];
-    if (ch >= 'a' && ch <= 'z')   /* plain-text buttons: "Menu", "Map" */
-        return letters[ch - 'a'];
-    if (ch == '.')
-        return dot;
-    if (ch == '+')
-        return plus;
-    if (ch == '-')
-        return minus;
-    if (ch == '&')
-        return amp;
-    if (ch == '/')
-        return slash;
-    return NULL;
+    if (overlay_font_tex)
+        return 1;
+    static unsigned char *rgba;
+    if (!rgba) {
+        rgba = malloc((size_t)OVERLAY_FONT_ATLAS_W * OVERLAY_FONT_ATLAS_H * 4u);
+        if (!rgba)
+            return 0;
+        size_t out = 0;
+        size_t total = (size_t)OVERLAY_FONT_ATLAS_W * OVERLAY_FONT_ATLAS_H;
+        for (size_t i = 0; i + 1 < sizeof(overlay_font_rle) && out < total; i += 2) {
+            int count = overlay_font_rle[i] + 1;
+            unsigned char a = overlay_font_rle[i + 1];
+            for (int k = 0; k < count && out < total; k++, out++) {
+                rgba[out * 4 + 0] = 255;
+                rgba[out * 4 + 1] = 255;
+                rgba[out * 4 + 2] = 255;
+                rgba[out * 4 + 3] = a;
+            }
+        }
+    }
+    glGenTextures(1, &overlay_font_tex);
+    if (!overlay_font_tex)
+        return 0;
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, overlay_font_tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, OVERLAY_FONT_ATLAS_W,
+                 OVERLAY_FONT_ATLAS_H, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+    return 1;
 }
 
-/* Overlay quads as a vertex array (immediate mode is a call per vertex in vitaGL),
- * rebuilt only when the text changes. Each quad is two triangles: GL_TRIANGLES is
- * a native sceGxm primitive, unlike the emulated GL_QUADS (see bk_buttons). */
-#define OVERLAY_MAX_VERTS 49152
-static float ov_verts[OVERLAY_MAX_VERTS * 2];
-static int ov_count;
-
-static void ov_quad(float x0, float y0, float x1, float y1)
+static float overlay_text_width(const char *s, float size)
 {
-    if (ov_count + 6 > OVERLAY_MAX_VERTS)
+    if (!s || size <= 0.0f)
+        return 0.0f;
+    float scale = size / (float)OVERLAY_FONT_SIZE;
+    float w = 0.0f;
+    for (; *s; s++) {
+        unsigned char ch = (unsigned char)*s;
+        if (ch < OVERLAY_FONT_FIRST ||
+            ch >= OVERLAY_FONT_FIRST + OVERLAY_FONT_COUNT)
+            ch = '?';
+        w += overlay_glyphs[ch - OVERLAY_FONT_FIRST].advance * scale;
+    }
+    return w;
+}
+
+#define TEXT_MAX_VERTS 8192
+static float text_verts[TEXT_MAX_VERTS * 4];  /* x, y, u, v */
+static int text_count;
+
+static void text_quad(float x0, float y0, float x1, float y1,
+                      float u0, float v0, float u1, float v1)
+{
+    if (text_count + 6 > TEXT_MAX_VERTS)
         return;
-    float *v = &ov_verts[ov_count * 2];
-    v[0] = x0; v[1] = y0; v[2] = x1; v[3] = y0; v[4] = x1; v[5] = y1;   /* tri 1 */
-    v[6] = x0; v[7] = y0; v[8] = x1; v[9] = y1; v[10] = x0; v[11] = y1; /* tri 2 */
-    ov_count += 6;
+    float *v = &text_verts[text_count * 4];
+    v[0]=x0; v[1]=y0; v[2]=u0; v[3]=v0;
+    v[4]=x1; v[5]=y0; v[6]=u1; v[7]=v0;
+    v[8]=x1; v[9]=y1; v[10]=u1; v[11]=v1;
+    v[12]=x0; v[13]=y0; v[14]=u0; v[15]=v0;
+    v[16]=x1; v[17]=y1; v[18]=u1; v[19]=v1;
+    v[20]=x0; v[21]=y1; v[22]=u0; v[23]=v1;
+    text_count += 6;
 }
 
-static void overlay_text(float x, float y, float px, const char *s)
+/* Draw standard text with its baseline at (x, baseline). align:
+ * 0 = x is centre, 1 = x is left, 2 = x is right. Caller sets the
+ * ortho projection/viewport; this sets texture/blend state. */
+static void draw_standard_text(const char *s, float x, float baseline,
+                               float size, int align,
+                               float r, float g, float b, float a)
 {
-    for (; *s; s++, x += 4.0f * px) {
-        const uint16_t *g = glyph(*s);
-        if (!g)
-            continue;
-        for (int row = 0; row < 5; row++)
-            for (int col = 0; col < 3; col++)
-                if (g[row] & (4u >> col)) {
-                    float x0 = x + (float)col * px, y0 = y + (float)row * px;
-                    ov_quad(x0, y0, x0 + px, y0 + px);
-                }
+    if (!s || !*s || size <= 0.0f || a <= 0.0f || !overlay_font_ensure())
+        return;
+    float scale = size / (float)OVERLAY_FONT_SIZE;
+    float width = overlay_text_width(s, size);
+    float pen = align == 1 ? x : align == 2 ? x - width : x - width * 0.5f;
+    text_count = 0;
+    for (const char *p = s; *p; p++) {
+        unsigned char ch = (unsigned char)*p;
+        if (ch < OVERLAY_FONT_FIRST ||
+            ch >= OVERLAY_FONT_FIRST + OVERLAY_FONT_COUNT)
+            ch = '?';
+        const OverlayGlyph *gl = &overlay_glyphs[ch - OVERLAY_FONT_FIRST];
+        if (gl->w > 0 && gl->h > 0) {
+            float x0 = pen + (float)gl->bx * scale;
+            float y0 = baseline + (float)gl->by * scale;
+            float x1 = x0 + (float)gl->w * scale;
+            float y1 = y0 + (float)gl->h * scale;
+            text_quad(x0, y0, x1, y1,
+                      (float)gl->x / (float)OVERLAY_FONT_ATLAS_W,
+                      (float)gl->y / (float)OVERLAY_FONT_ATLAS_H,
+                      (float)(gl->x + gl->w) / (float)OVERLAY_FONT_ATLAS_W,
+                      (float)(gl->y + gl->h) / (float)OVERLAY_FONT_ATLAS_H);
+        }
+        pen += gl->advance * scale;
     }
+    if (!text_count)
+        return;
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glActiveTexture(GL_TEXTURE1);
+    glDisable(GL_TEXTURE_2D);
+    glActiveTexture(GL_TEXTURE0);
+    glEnable(GL_TEXTURE_2D);
+    glBindTexture(GL_TEXTURE_2D, overlay_font_tex);
+    glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+    glDisableClientState(GL_COLOR_ARRAY);
+    glDisableClientState(GL_NORMAL_ARRAY);
+    glEnableClientState(GL_VERTEX_ARRAY);
+    glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+    glVertexPointer(2, GL_FLOAT, 4 * (GLsizei)sizeof(float), text_verts);
+    glTexCoordPointer(2, GL_FLOAT, 4 * (GLsizei)sizeof(float), &text_verts[2]);
+    ptr_cache_reset();
+    glColor4f(r, g, b, a);
+    glDrawArrays(GL_TRIANGLES, 0, text_count);
+    glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+    glDisable(GL_TEXTURE_2D);
+    glColor4f(1, 1, 1, 1);
 }
 
-void bk_overlay(const void *p)
+static void overlay_state(void)
 {
-    const OverlayCmd *o = p;
-    size_t width = 0;
-    for (int i = 0; i < OVERLAY_LINES; i++) {
-        size_t l = strlen(o->lines[i]);
-        width = l > width ? l : width;
-    }
     glDisable(GL_SCISSOR_TEST);
-    glDisable(GL_BLEND);
     glDisable(GL_DEPTH_TEST);
     glDisable(GL_ALPHA_TEST);
     glDisable(GL_CULL_FACE);
@@ -1593,689 +1649,403 @@ void bk_overlay(const void *p)
     ortho_matrix(0, B.fb_w, B.fb_h, 0, -1, 1, m);
     c_load_matrix(GL_PROJECTION, m);
     c_load_matrix(GL_MODELVIEW, identity_matrix);
-    float px = (float)B.fb_h / 181.0f;   /* ~3 px per font pixel at 544 lines */
-    float bw = px * (float)(width * 4u + 2u), bh = px * (float)(OVERLAY_LINES * 6 + 1);
-    static char prev[OVERLAY_LINES][40];
-    static float prev_px;
-    if (memcmp(prev, o->lines, sizeof(prev)) || prev_px != px) {
-        memcpy(prev, o->lines, sizeof(prev));
-        prev_px = px;
-        ov_count = 0;
-        ov_quad(0, 0, bw, bh);   /* background: first quad */
-        for (int i = 0; i < OVERLAY_LINES; i++)
-            overlay_text(px, px * (1.0f + 6.0f * (float)i), px, o->lines[i]);
-    }
-    /* Background (first quad = 6 verts) in black, then the glyphs in yellow, each
-     * group from the start of its own vertex pointer (first = 0). */
-    glEnableClientState(GL_VERTEX_ARRAY);
-    glVertexPointer(2, GL_FLOAT, 0, ov_verts);
-    ptr_cache_reset();
-    glColor4f(0, 0, 0, 1);
-    glDrawArrays(GL_TRIANGLES, 0, 6);
-    glColor4f(1, 1, 0, 1);
-    if (ov_count > 6) {
-        glVertexPointer(2, GL_FLOAT, 0, &ov_verts[6 * 2]);
-        ptr_cache_reset();
-        glDrawArrays(GL_TRIANGLES, 0, ov_count - 6);
-    }
-    glColor4f(1, 1, 1, 1);
 }
 
-/* ---- portrait refuse prompt ---------------------------------------------- */
-
-/* The prompt's own vertex buffer: bk_overlay's ov_verts carries that
- * overlay's cached geometry, so the prompt must not write into it. Two
- * lines of glyphs are ~300 quads worst case, plus the cover quad. */
-#define RP_MAX_VERTS 4096
-static float rp_verts[RP_MAX_VERTS * 2];
-static int rp_count;
-
-static void rp_quad(float x0, float y0, float x1, float y1)
-{
-    if (rp_count + 6 > RP_MAX_VERTS)
-        return;
-    float *v = &rp_verts[rp_count * 2];
-    v[0] = x0; v[1] = y0; v[2] = x1; v[3] = y0; v[4] = x1; v[5] = y1;   /* tri 1 */
-    v[6] = x0; v[7] = y0; v[8] = x1; v[9] = y1; v[10] = x0; v[11] = y1; /* tri 2 */
-    rp_count += 6;
-}
-
-static void rp_text(float x, float y, float px, const char *s)
-{
-    for (; *s; s++, x += 4.0f * px) {
-        const uint16_t *g = glyph(*s);
-        if (!g)
-            continue;
-        for (int row = 0; row < 5; row++)
-            for (int col = 0; col < 3; col++)
-                if (g[row] & (4u >> col)) {
-                    float x0 = x + (float)col * px, y0 = y + (float)row * px;
-                    rp_quad(x0, y0, x0 + px, y0 + px);
-                }
-    }
-}
-
-/* Portrait: cover the whole drawable black and show "TURN YOUR DEVICE /
- * SIDEWAYS TO PLAY", centred, in the overlay's 3x5 glyphs (capitals only,
- * same scale as the overlay). Drawn after the frame and the touch buttons,
- * so it paints last; the game underneath is untouched -- pausing it is the
- * platform layer's job. The geometry is rebuilt every call (a few hundred
- * quads, portrait only), so there is no cache to go stale on rotation. */
-void bk_rotate_prompt(const void *unused)
-{
-    (void)unused;
-    if (B.fb_w <= 0 || B.fb_h <= 0)
-        return;
-    glDisable(GL_SCISSOR_TEST);
-    glDisable(GL_BLEND);
-    glDisable(GL_DEPTH_TEST);
-    glDisable(GL_ALPHA_TEST);
-    glDisable(GL_CULL_FACE);
-    glDisable(GL_LIGHTING);
-    glDisable(GL_FOG);
-    glActiveTexture(GL_TEXTURE1);
-    glDisable(GL_TEXTURE_2D);
-    glActiveTexture(GL_TEXTURE0);
-    glDisable(GL_TEXTURE_2D);
-    glDisableClientState(GL_COLOR_ARRAY);
-    glDisableClientState(GL_NORMAL_ARRAY);
-    glDisableClientState(GL_TEXTURE_COORD_ARRAY);
-    c_viewport(0, 0, B.fb_w, B.fb_h);
-    float m[16];
-    ortho_matrix(0, B.fb_w, B.fb_h, 0, -1, 1, m);
-    c_load_matrix(GL_PROJECTION, m);
-    c_load_matrix(GL_MODELVIEW, identity_matrix);
-    static const char *const line1 = "TURN YOUR DEVICE";
-    static const char *const line2 = "SIDEWAYS TO PLAY";
-    float px = (float)B.fb_h / 181.0f;   /* same glyph scale as the overlay */
-    float w1 = (float)strlen(line1) * 4.0f * px, w2 = (float)strlen(line2) * 4.0f * px;
-    float line_h = 6.0f * px, block_h = 2.0f * line_h;
-    float y0 = ((float)B.fb_h - block_h) * 0.5f;
-    rp_count = 0;
-    rp_quad(0, 0, (float)B.fb_w, (float)B.fb_h);   /* cover: first quad, black */
-    rp_text(((float)B.fb_w - w1) * 0.5f, y0, px, line1);
-    rp_text(((float)B.fb_w - w2) * 0.5f, y0 + line_h, px, line2);
-    /* Cover (first quad = 6 verts) in black, then the glyphs in white, each
-     * group from the start of its own vertex pointer (first = 0). */
-    glEnableClientState(GL_VERTEX_ARRAY);
-    glVertexPointer(2, GL_FLOAT, 0, rp_verts);
-    ptr_cache_reset();
-    glColor4f(0, 0, 0, 1);
-    glDrawArrays(GL_TRIANGLES, 0, 6);
-    glColor4f(1, 1, 1, 1);
-    if (rp_count > 6) {
-        glVertexPointer(2, GL_FLOAT, 0, &rp_verts[6 * 2]);
-        ptr_cache_reset();
-        glDrawArrays(GL_TRIANGLES, 0, rp_count - 6);
-    }
-    glColor4f(1, 1, 1, 1);
-}
-
-/* ---- on-screen touch buttons ---------------------------------------------- */
-
-/* The buttons are untextured, blended quads over the HUD (semi-transparent), in
- * three groups each drawn with one glDrawArrays: bodies (filled, dark), a thin
- * border per button, and labels (bright glyphs). A separate vertex buffer keeps
- * the overlay's cached geometry intact.
- *
- * Each rectangle is two triangles (GL_TRIANGLES): unlike GL_QUADS, which vitaGL
- * emulates as a non-native primitive drawn through a shared, zero-based index
- * buffer (the `first` offset only shifts the vertex stream), GL_TRIANGLES maps
- * straight to a native sceGxm draw. On the real Vita the GL_QUADS path closed the
- * game when the buttons were enabled; the native triangle path draws them fine. */
-#define BTN_MAX_VERTS 32768  /* Android discs+rings+solid icons need more than the Vita rects:
-                              * a ring button is ~60 (disc) + ~168 (ring) + ~250 (solid icon)
-                              * vertices worst case, x12 buttons; 8192 was too close. */
+/* ---- shape helpers (icons/panels/discs) --------------------------------- */
+#define BTN_MAX_VERTS 32768
 static float btn_verts[BTN_MAX_VERTS * 2];
 static int btn_count;
-
-static void btn_quad(float x0, float y0, float x1, float y1)
-{
-    if (btn_count + 6 > BTN_MAX_VERTS)
-        return;
-    float *v = &btn_verts[btn_count * 2];
-    v[0] = x0; v[1] = y0; v[2] = x1; v[3] = y0; v[4] = x1; v[5] = y1;   /* tri 1 */
-    v[6] = x0; v[7] = y0; v[8] = x1; v[9] = y1; v[10] = x0; v[11] = y1; /* tri 2 */
-    btn_count += 6;
-}
-
-/* A label glyph centred in the button (px = font-pixel size). */
-static void btn_label(char ch, float cx, float cy, float px)
-{
-    const uint16_t *g = glyph(ch);
-    if (!g)
-        return;
-    float x = cx - 1.5f * px, y = cy - 2.5f * px;   /* 3x5 glyph centred */
-    for (int row = 0; row < 5; row++)
-        for (int col = 0; col < 3; col++)
-            if (g[row] & (4u >> col)) {
-                float x0 = x + (float)col * px, y0 = y + (float)row * px;
-                btn_quad(x0, y0, x0 + px, y0 + px);
-            }
-}
-
-/* ---- Android on-screen buttons (style 1) ----------------------------------
- * Ray's 1:1 reference (image-a6076f75.png): a dark translucent disc, a thin
- * light circle outline, and a SOLID white filled icon inside. Everything is
- * built from triangles into btn_verts like the Vita path (gl4es/GLES has no
- * reliable line width), so a "line" is a thin quad and a circle is a ring of
- * quads. Coordinates are drawable pixels, y down. "Solid" here means thick
- * strokes (limbs ~7-8u wide, u = s/100) plus filled heads / tips, which read
- * as a filled silhouette at button scale; the disc and the ring are drawn by
- * bk_buttons, not here. The joystick (AND_ICON_STICK) is NOT drawn here at
- * all: bk_buttons draws it in two colour groups (green ring, grey knob),
- * because btn_icon's group is single-colour white. */
 
 static void btn_tri(float ax, float ay, float bx, float by, float cx, float cy)
 {
     if (btn_count + 3 > BTN_MAX_VERTS)
         return;
     float *v = &btn_verts[btn_count * 2];
-    v[0] = ax; v[1] = ay; v[2] = bx; v[3] = by; v[4] = cx; v[5] = cy;
+    v[0]=ax; v[1]=ay; v[2]=bx; v[3]=by; v[4]=cx; v[5]=cy;
     btn_count += 3;
 }
-
-static void btn_quad4(float x0, float y0, float x1, float y1, float x2, float y2, float x3, float y3)
+static void btn_quad(float x0, float y0, float x1, float y1)
 {
-    btn_tri(x0, y0, x1, y1, x2, y2);
-    btn_tri(x0, y0, x2, y2, x3, y3);
+    btn_tri(x0,y0,x1,y0,x1,y1);
+    btn_tri(x0,y0,x1,y1,x0,y1);
 }
-
-/* A thick line segment (x0,y0)-(x1,y1), thickness t, as one quad. */
-static void btn_line(float x0, float y0, float x1, float y1, float t)
+static void btn_quad4(float x0,float y0,float x1,float y1,
+                      float x2,float y2,float x3,float y3)
 {
-    float dx = x1 - x0, dy = y1 - y0;
-    float len = sqrtf(dx * dx + dy * dy);
-    if (len < 0.001f)
-        return;
-    float nx = -dy / len * t * 0.5f, ny = dx / len * t * 0.5f;
-    btn_quad4(x0 + nx, y0 + ny, x1 + nx, y1 + ny, x1 - nx, y1 - ny, x0 - nx, y0 - ny);
+    btn_tri(x0,y0,x1,y1,x2,y2);
+    btn_tri(x0,y0,x2,y2,x3,y3);
 }
-
-/* A circle outline (ring) of radius r and thickness t, as quads. */
-static void btn_circle_outline(float cx, float cy, float r, float t)
+static void btn_line(float x0,float y0,float x1,float y1,float t)
 {
-    if (r <= 0.0f || t <= 0.0f)
+    float dx=x1-x0, dy=y1-y0;
+    float len=sqrtf(dx*dx+dy*dy);
+    if (len < 0.001f || t <= 0.0f)
         return;
-    const int N = 28;
-    float ri = r - t;
-    if (ri < 0.0f)
-        ri = 0.0f;
-    for (int i = 0; i < N; i++) {
-        float a0 = (float)i / (float)N * 6.283185307f, a1 = (float)(i + 1) / (float)N * 6.283185307f;
-        float c0 = cosf(a0), s0 = sinf(a0), c1 = cosf(a1), s1 = sinf(a1);
-        btn_quad4(cx + c0 * r, cy + s0 * r, cx + c1 * r, cy + s1 * r,
-                  cx + c1 * ri, cy + s1 * ri, cx + c0 * ri, cy + s0 * ri);
+    float nx=-dy/len*t*0.5f, ny=dx/len*t*0.5f;
+    btn_quad4(x0+nx,y0+ny,x1+nx,y1+ny,x1-nx,y1-ny,x0-nx,y0-ny);
+}
+static void btn_circle_outline(float cx,float cy,float r,float t)
+{
+    if (r<=0.0f||t<=0.0f) return;
+    const int N=40;
+    float ri=r-t; if (ri<0.0f) ri=0.0f;
+    for (int i=0;i<N;i++) {
+        float a0=(float)i/(float)N*6.283185307f;
+        float a1=(float)(i+1)/(float)N*6.283185307f;
+        btn_quad4(cx+cosf(a0)*r,cy+sinf(a0)*r,cx+cosf(a1)*r,cy+sinf(a1)*r,
+                  cx+cosf(a1)*ri,cy+sinf(a1)*ri,cx+cosf(a0)*ri,cy+sinf(a0)*ri);
     }
 }
-
-/* A ring arc from angle a0 to a1 (radians, y down: 0 = right, PI/2 = down),
- * radius r, thickness t, as quads -- for the reload circular arrows, which
- * are two arcs, not a full ring. */
-static void btn_arc_outline(float cx, float cy, float r, float t, float a0, float a1)
+static void btn_arc_outline(float cx,float cy,float r,float t,float a0,float a1)
 {
-    if (r <= 0.0f || t <= 0.0f)
-        return;
-    const int N = 48;
-    float ri = r - t;
-    if (ri < 0.0f)
-        ri = 0.0f;
-    for (int i = 0; i < N; i++) {
-        float f0 = (float)i / (float)N, f1 = (float)(i + 1) / (float)N;
-        float ang0 = a0 + (a1 - a0) * f0, ang1 = a0 + (a1 - a0) * f1;
-        float c0 = cosf(ang0), s0 = sinf(ang0), c1 = cosf(ang1), s1 = sinf(ang1);
-        btn_quad4(cx + c0 * r, cy + s0 * r, cx + c1 * r, cy + s1 * r,
-                  cx + c1 * ri, cy + s1 * ri, cx + c0 * ri, cy + s0 * ri);
+    if (r<=0.0f||t<=0.0f) return;
+    const int N=48;
+    float ri=r-t; if (ri<0.0f) ri=0.0f;
+    for (int i=0;i<N;i++) {
+        float f0=(float)i/(float)N, f1=(float)(i+1)/(float)N;
+        float g0=a0+(a1-a0)*f0, g1=a0+(a1-a0)*f1;
+        btn_quad4(cx+cosf(g0)*r,cy+sinf(g0)*r,cx+cosf(g1)*r,cy+sinf(g1)*r,
+                  cx+cosf(g1)*ri,cy+sinf(g1)*ri,cx+cosf(g0)*ri,cy+sinf(g0)*ri);
     }
 }
-
-/* A filled arrowhead triangle at (ex, ey), pointing along the unit tangent
- * (tx, ty): tip `len` ahead, base `wid` wide, centred `len * 0.3` behind. */
-static void btn_arrowhead(float ex, float ey, float tx, float ty, float len, float wid)
+static void btn_arrowhead(float ex,float ey,float tx,float ty,float len,float wid)
 {
-    float px = -ty, py = tx;   /* perpendicular */
-    btn_tri(ex + tx * len, ey + ty * len,
-            ex - tx * len * 0.3f + px * wid * 0.5f, ey - ty * len * 0.3f + py * wid * 0.5f,
-            ex - tx * len * 0.3f - px * wid * 0.5f, ey - ty * len * 0.3f - py * wid * 0.5f);
+    float px=-ty, py=tx;
+    btn_tri(ex+tx*len,ey+ty*len,
+            ex-tx*len*0.3f+px*wid*0.5f,ey-ty*len*0.3f+py*wid*0.5f,
+            ex-tx*len*0.3f-px*wid*0.5f,ey-ty*len*0.3f-py*wid*0.5f);
 }
-
-/* A filled circle of radius r (triangle fan). */
-static void btn_circle_fill(float cx, float cy, float r)
+static void btn_circle_fill(float cx,float cy,float r)
 {
-    if (r <= 0.0f)
-        return;
-    const int N = 20;
-    for (int i = 0; i < N; i++) {
-        float a0 = (float)i / (float)N * 6.283185307f, a1 = (float)(i + 1) / (float)N * 6.283185307f;
-        btn_tri(cx, cy, cx + cosf(a0) * r, cy + sinf(a0) * r, cx + cosf(a1) * r, cy + sinf(a1) * r);
+    if (r<=0.0f) return;
+    const int N=36;
+    for (int i=0;i<N;i++) {
+        float a0=(float)i/(float)N*6.283185307f;
+        float a1=(float)(i+1)/(float)N*6.283185307f;
+        btn_tri(cx,cy,cx+cosf(a0)*r,cy+sinf(a0)*r,
+                cx+cosf(a1)*r,cy+sinf(a1)*r);
     }
 }
-
-/* Multi-character text (the 3x5 glyphs, same scale as the overlay); x,y is the
- * top-left of the first glyph, px the font-pixel size. */
-static void btn_text(const char *s, float x, float y, float px)
+static void btn_flush(int first,float r,float g,float b,float a)
 {
-    if (!s)
-        return;
-    for (; *s; s++, x += 4.0f * px) {
-        const uint16_t *g = glyph(*s);
-        if (!g)
-            continue;
-        for (int row = 0; row < 5; row++)
-            for (int col = 0; col < 3; col++)
-                if (g[row] & (4u >> col)) {
-                    float x0 = x + (float)col * px, y0 = y + (float)row * px;
-                    btn_quad(x0, y0, x0 + px, y0 + px);
-                }
+    int n=btn_count-first;
+    if (n<=0||a<=0.0f) return;
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);
+    glActiveTexture(GL_TEXTURE0);
+    glDisable(GL_TEXTURE_2D);
+    glDisableClientState(GL_COLOR_ARRAY);
+    glDisableClientState(GL_NORMAL_ARRAY);
+    glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+    glEnableClientState(GL_VERTEX_ARRAY);
+    glVertexPointer(2,GL_FLOAT,0,&btn_verts[first*2]);
+    ptr_cache_reset();
+    glColor4f(r,g,b,a);
+    glDrawArrays(GL_TRIANGLES,0,n);
+    glColor4f(1,1,1,1);
+}
+
+/* ---- performance overlay / rotate prompt -------------------------------- */
+void bk_overlay(const void *p)
+{
+    const OverlayCmd *o=p;
+    if (B.fb_w<=0||B.fb_h<=0) return;
+    overlay_state();
+    float size=(float)B.fb_h/36.0f;
+    if (size<12.0f) size=12.0f;
+    float line_h=size*1.25f, pad=size*0.45f, width=0.0f;
+    for (int i=0;i<OVERLAY_LINES;i++) {
+        float w=overlay_text_width(o->lines[i],size);
+        if (w>width) width=w;
     }
+    btn_count=0;
+    int v0=btn_count;
+    btn_quad(0,0,width+pad*2.0f,line_h*(float)OVERLAY_LINES+pad*1.4f);
+    btn_flush(v0,0,0,0,0.82f);
+    for (int i=0;i<OVERLAY_LINES;i++)
+        draw_standard_text(o->lines[i],pad,pad+size*0.82f+line_h*(float)i,
+                           size,1,1.0f,0.92f,0.25f,1.0f);
 }
 
-/* Width of a text string at font-pixel size px (for centring / hit rects). */
-static float btn_text_w(const char *s, float px)
+void bk_rotate_prompt(const void *unused)
 {
-    if (!s || !*s)
-        return 0.0f;
-    return (float)strlen(s) * 4.0f * px - px;
+    (void)unused;
+    if (B.fb_w<=0||B.fb_h<=0) return;
+    overlay_state();
+    btn_count=0;
+    int v0=btn_count;
+    btn_quad(0,0,(float)B.fb_w,(float)B.fb_h);
+    btn_flush(v0,0,0,0,1.0f);
+    float size=(float)B.fb_w/11.0f;
+    float max_size=(float)B.fb_h/18.0f;
+    if (size>max_size) size=max_size;
+    float cy=(float)B.fb_h*0.5f;
+    draw_standard_text("TURN YOUR DEVICE",(float)B.fb_w*0.5f,cy-size*0.15f,
+                       size,0,1,1,1,1);
+    draw_standard_text("SIDEWAYS TO PLAY",(float)B.fb_w*0.5f,cy+size*1.05f,
+                       size,0,1,1,1,1);
 }
 
-/* One Android icon, centred at (cx,cy) in a button of diameter s; px is the
- * font-pixel size. kx,ky is the joystick knob offset (only AND_ICON_STICK
- * uses it, and that icon is drawn by bk_buttons, not here). All icons are
- * SOLID white filled shapes. u = s/100 is the icon unit. */
-static void btn_icon(uint8_t icon, float cx, float cy, float s, float px, float kx, float ky)
+/* ---- old-port Android icons ---------------------------------------------- */
+static void old_icon(uint8_t icon,float cx,float cy,float diameter)
 {
-    float r = s * 0.5f, t = px * 0.5f;   /* button radius, line thickness (half a glyph pixel, as in the reference) */
-    float u = s / 100.0f;         /* icon unit: 1/100 of the button diameter */
+    float r=diameter*0.5f;
+    float u=diameter/100.0f;
+    float t=r*0.10f;
+    if (t<2.0f) t=2.0f;
     switch (icon) {
-    case AND_ICON_BULLET:        /* fire: a SOLID diagonal rifle bullet (thick body + pointed tip, up-right) */
-        btn_line(cx - 16 * u, cy + 16 * u, cx + 6 * u, cy - 6 * u, 14 * u);      /* body */
-        btn_circle_fill(cx - 17 * u, cy + 17 * u, 7 * u);                       /* rounded base */
-        btn_tri(cx + 10 * u, cy - 2 * u, cx + 2 * u, cy - 10 * u, cx + 26 * u, cy - 26 * u);  /* tip */
+    case AND_ICON_BULLET:
+        btn_line(cx-16*u,cy+16*u,cx+5*u,cy-5*u,13*u);
+        btn_circle_fill(cx-17*u,cy+17*u,6.5f*u);
+        btn_tri(cx+9*u,cy-1*u,cx+1*u,cy-9*u,cx+25*u,cy-25*u);
         break;
-    case AND_ICON_CROSSHAIR:     /* aim: ring + four thick ticks + centre dot, solid white */
-        btn_circle_outline(cx, cy, r * 0.60f, t * 2.0f);
-        btn_circle_fill(cx, cy, r * 0.11f);
-        btn_line(cx - r * 0.80f, cy, cx - r * 0.30f, cy, t * 2.0f);
-        btn_line(cx + r * 0.30f, cy, cx + r * 0.80f, cy, t * 2.0f);
-        btn_line(cx, cy - r * 0.80f, cx, cy - r * 0.30f, t * 2.0f);
-        btn_line(cx, cy + r * 0.30f, cx, cy + r * 0.80f, t * 2.0f);
+    case AND_ICON_OLD_SCOPE:
+        btn_circle_outline(cx,cy,r*0.58f,t);
+        btn_circle_fill(cx,cy,r*0.09f);
+        btn_line(cx-r*0.82f,cy,cx-r*0.30f,cy,t);
+        btn_line(cx+r*0.30f,cy,cx+r*0.82f,cy,t);
+        btn_line(cx,cy-r*0.82f,cx,cy-r*0.30f,t);
+        btn_line(cx,cy+r*0.30f,cx,cy+r*0.82f,t);
         break;
-    case AND_ICON_RUN:           /* sprint: a solid running figure, mid-stride */
-        btn_circle_fill(cx + 2 * u, cy - 30 * u, 6.5f * u);                     /* head */
-        btn_line(cx + 2 * u, cy - 22 * u, cx, cy + 4 * u, 8 * u);               /* torso, upright */
-        btn_line(cx + 2 * u, cy - 16 * u, cx + 20 * u, cy, 7 * u);              /* arm front, swinging forward */
-        btn_line(cx + 2 * u, cy - 16 * u, cx - 16 * u, cy - 2 * u, 7 * u);      /* arm back, swinging back */
-        btn_line(cx, cy + 4 * u, cx + 22 * u, cy + 28 * u, 8 * u);              /* leg front, stride forward */
-        btn_line(cx, cy + 4 * u, cx - 20 * u, cy + 28 * u, 8 * u);              /* leg back, stride back */
+    case AND_ICON_OLD_RELOAD:
+        btn_arc_outline(cx,cy,r*0.66f,t*1.15f,0.45f,5.35f);
+        btn_arrowhead(cx+cosf(5.35f)*r*0.66f,cy+sinf(5.35f)*r*0.66f,
+                      -sinf(5.35f),cosf(5.35f),13*u,11*u);
+        btn_quad(cx-7*u,cy-3*u,cx+7*u,cy+17*u);
+        btn_tri(cx-7*u,cy-5*u,cx+7*u,cy-5*u,cx,cy-20*u);
         break;
-    case AND_ICON_JUMP:          /* jump: a solid leaping figure, mid-stride */
-        btn_circle_fill(cx + 10 * u, cy - 32 * u, 6.5f * u);                    /* head */
-        btn_line(cx + 8 * u, cy - 24 * u, cx - 2 * u, cy + 4 * u, 8 * u);        /* torso, leaning forward */
-        btn_line(cx + 6 * u, cy - 16 * u, cx + 24 * u, cy - 6 * u, 7 * u);       /* arm front */
-        btn_line(cx + 6 * u, cy - 16 * u, cx - 14 * u, cy, 7 * u);               /* arm back */
-        btn_line(cx - 2 * u, cy + 4 * u, cx + 18 * u, cy + 28 * u, 8 * u);       /* leg front, extended */
-        btn_line(cx - 2 * u, cy + 4 * u, cx - 20 * u, cy + 30 * u, 8 * u);       /* leg back */
+    case AND_ICON_OLD_JUMP:
+        btn_line(cx-24*u,cy+8*u,cx,cy-16*u,t*1.25f);
+        btn_line(cx,cy-16*u,cx+24*u,cy+8*u,t*1.25f);
+        btn_line(cx-24*u,cy+28*u,cx,cy+4*u,t*1.25f);
+        btn_line(cx,cy+4*u,cx+24*u,cy+28*u,t*1.25f);
         break;
-    case AND_ICON_HAMBURGER:     /* menu: three lines */
-        btn_line(cx - 20 * u, cy - 16 * u, cx + 20 * u, cy - 16 * u, t);
-        btn_line(cx - 20 * u, cy, cx + 20 * u, cy, t);
-        btn_line(cx - 20 * u, cy + 16 * u, cx + 20 * u, cy + 16 * u, t);
+    case AND_ICON_OLD_CROUCH:  /* no figure: down chevron over a base line */
+        btn_line(cx-24*u,cy-18*u,cx,cy+6*u,t*1.25f);
+        btn_line(cx,cy+6*u,cx+24*u,cy-18*u,t*1.25f);
+        btn_line(cx-26*u,cy+24*u,cx+26*u,cy+24*u,t*1.1f);
         break;
-    case AND_ICON_GOGGLES:       /* goggles/binoculars: two lens rings + bridge */
-        btn_circle_outline(cx - 15 * u, cy - 4 * u, 13 * u, t);               /* lens L */
-        btn_circle_outline(cx + 15 * u, cy - 4 * u, 13 * u, t);               /* lens R */
-        btn_line(cx - 2 * u, cy - 10 * u, cx + 2 * u, cy - 10 * u, t);        /* bridge */
-        btn_line(cx - 15 * u, cy + 9 * u, cx - 22 * u, cy + 22 * u, t);       /* barrel L */
-        btn_line(cx + 15 * u, cy + 9 * u, cx + 22 * u, cy + 22 * u, t);       /* barrel R */
+    case AND_ICON_OLD_PEEK:    /* wall edge + chevron, no figure */
+        btn_line(cx+20*u,cy-32*u,cx+20*u,cy+32*u,t*1.15f);
+        btn_line(cx+4*u,cy-22*u,cx-22*u,cy,t*1.25f);
+        btn_line(cx-22*u,cy,cx+4*u,cy+22*u,t*1.25f);
         break;
-    case AND_ICON_RELOAD:        /* reload: circular arc + arrow + small upright bullet (PlayIGI) */
-        btn_arc_outline(cx, cy, r * 0.62f, t * 2.4f, 0.35f, 5.45f);
-        btn_arrowhead(cx + cosf(5.45f) * r * 0.62f, cy + sinf(5.45f) * r * 0.62f,
-                      -sinf(5.45f), cosf(5.45f), 11 * u, 10 * u);
-        btn_quad(cx - 7 * u, cy - 2 * u, cx + 7 * u, cy + 16 * u);
-        btn_tri(cx - 7 * u, cy - 4 * u, cx + 7 * u, cy - 4 * u, cx, cy - 19 * u);
+    case AND_ICON_OLD_PLUS:
+        btn_line(cx-24*u,cy,cx+24*u,cy,t*1.35f);
+        btn_line(cx,cy-24*u,cx,cy+24*u,t*1.35f);
         break;
-    case AND_ICON_USE:           /* use: a solid hand (palm + four fingers + thumb) */
-        btn_line(cx - 13 * u, cy - 4 * u, cx - 13 * u, cy - 20 * u, 6 * u);     /* fingers */
-        btn_line(cx - 5 * u, cy - 6 * u, cx - 5 * u, cy - 24 * u, 6 * u);
-        btn_line(cx + 3 * u, cy - 6 * u, cx + 3 * u, cy - 24 * u, 6 * u);
-        btn_line(cx + 11 * u, cy - 4 * u, cx + 11 * u, cy - 18 * u, 6 * u);
-        btn_quad4(cx - 16 * u, cy - 2 * u, cx + 16 * u, cy - 2 * u,
-                  cx + 14 * u, cy + 22 * u, cx - 14 * u, cy + 22 * u);          /* palm */
-        btn_line(cx + 14 * u, cy + 6 * u, cx + 26 * u, cy - 8 * u, 7 * u);      /* thumb */
+    case AND_ICON_OLD_MINUS:
+        btn_line(cx-24*u,cy,cx+24*u,cy,t*1.35f);
         break;
-    case AND_ICON_WEAPON:        /* next weapon: two solid opposing arrows */
-        btn_line(cx - 20 * u, cy - 10 * u, cx + 14 * u, cy - 10 * u, t * 2.5f);
-        btn_line(cx + 20 * u, cy - 10 * u, cx + 8 * u, cy - 18 * u, t * 2.5f);
-        btn_line(cx + 20 * u, cy - 10 * u, cx + 8 * u, cy - 2 * u, t * 2.5f);
-        btn_line(cx + 20 * u, cy + 10 * u, cx - 14 * u, cy + 10 * u, t * 2.5f);
-        btn_line(cx - 20 * u, cy + 10 * u, cx - 8 * u, cy + 2 * u, t * 2.5f);
-        btn_line(cx - 20 * u, cy + 10 * u, cx - 8 * u, cy + 18 * u, t * 2.5f);
+    case AND_ICON_OLD_WEAPON:
+        btn_line(cx-22*u,cy-13*u,cx+15*u,cy-13*u,t*1.15f);
+        btn_arrowhead(cx+22*u,cy-13*u,1,0,13*u,12*u);
+        btn_line(cx+22*u,cy+13*u,cx-15*u,cy+13*u,t*1.15f);
+        btn_arrowhead(cx-22*u,cy+13*u,-1,0,13*u,12*u);
         break;
-    case AND_ICON_CROUCH:        /* crouch: a solid crouching person, facing right */
-        btn_circle_fill(cx - 8 * u, cy - 28 * u, 7 * u);                        /* head */
-        btn_line(cx - 6 * u, cy - 20 * u, cx + 4 * u, cy + 2 * u, 8 * u);        /* torso, leaning forward */
-        btn_line(cx - 4 * u, cy - 14 * u, cx + 16 * u, cy + 6 * u, 7 * u);       /* arm, reaching to the knee */
-        btn_line(cx + 4 * u, cy + 2 * u, cx + 24 * u, cy + 12 * u, 8 * u);       /* front thigh */
-        btn_line(cx + 24 * u, cy + 12 * u, cx + 20 * u, cy + 30 * u, 7 * u);     /* front shin */
-        btn_line(cx + 4 * u, cy + 2 * u, cx - 14 * u, cy + 14 * u, 8 * u);       /* back thigh */
-        btn_line(cx - 14 * u, cy + 14 * u, cx - 20 * u, cy + 30 * u, 7 * u);     /* back shin */
+    case AND_ICON_OLD_USE:
+        btn_circle_outline(cx,cy,r*0.52f,t*1.15f);
+        btn_circle_fill(cx,cy,r*0.14f);
         break;
-    case AND_ICON_GRENADE:       /* alt: grenade silhouette (PlayIGI) */
-        btn_quad(cx - 10 * u, cy - 24 * u, cx + 10 * u, cy - 14 * u);           /* fuse cap */
-        btn_line(cx + 10 * u, cy - 20 * u, cx + 22 * u, cy - 26 * u, 4 * u);    /* spoon/pin */
-        btn_circle_fill(cx, cy + 6 * u, 20 * u);                                /* body */
+    case AND_ICON_OLD_BINOCULARS:
+        btn_circle_outline(cx-17*u,cy-3*u,15*u,t);
+        btn_circle_outline(cx+17*u,cy-3*u,15*u,t);
+        btn_circle_fill(cx-17*u,cy-3*u,4*u);
+        btn_circle_fill(cx+17*u,cy-3*u,4*u);
+        btn_line(cx-4*u,cy-12*u,cx+4*u,cy-12*u,t);
+        btn_line(cx-17*u,cy+12*u,cx-24*u,cy+25*u,t);
+        btn_line(cx+17*u,cy+12*u,cx+24*u,cy+25*u,t);
         break;
-    case AND_ICON_PREV:          /* '<' chevron */
-        btn_line(cx + 10 * u, cy - 22 * u, cx - 12 * u, cy, 7 * u);
-        btn_line(cx - 12 * u, cy, cx + 10 * u, cy + 22 * u, 7 * u);
-        break;
-    case AND_ICON_NEXT:          /* '>' chevron */
-        btn_line(cx - 10 * u, cy - 22 * u, cx + 12 * u, cy, 7 * u);
-        btn_line(cx + 12 * u, cy, cx - 10 * u, cy + 22 * u, 7 * u);
-        break;
-    case AND_ICON_MAP:           /* map computer folded map icon (PlayIGI) */
-        btn_line(cx - 26 * u, cy - 18 * u, cx - 9 * u, cy - 26 * u, 5 * u);
-        btn_line(cx - 9 * u, cy - 26 * u, cx + 9 * u, cy - 18 * u, 5 * u);
-        btn_line(cx + 9 * u, cy - 18 * u, cx + 26 * u, cy - 26 * u, 5 * u);
-        btn_line(cx - 26 * u, cy + 22 * u, cx - 9 * u, cy + 14 * u, 5 * u);
-        btn_line(cx - 9 * u, cy + 14 * u, cx + 9 * u, cy + 22 * u, 5 * u);
-        btn_line(cx + 9 * u, cy + 22 * u, cx + 26 * u, cy + 14 * u, 5 * u);
-        btn_line(cx - 26 * u, cy - 18 * u, cx - 26 * u, cy + 22 * u, 5 * u);
-        btn_line(cx - 9 * u, cy - 26 * u, cx - 9 * u, cy + 14 * u, 5 * u);
-        btn_line(cx + 9 * u, cy - 18 * u, cx + 9 * u, cy + 22 * u, 5 * u);
-        btn_line(cx + 26 * u, cy - 26 * u, cx + 26 * u, cy + 14 * u, 5 * u);
-        break;
-    case AND_ICON_PAUSE:         /* '||' pause bars (PlayIGI) */
-        btn_quad(cx - 18 * u, cy - 22 * u, cx - 5 * u, cy + 22 * u);
-        btn_quad(cx + 5 * u, cy - 22 * u, cx + 18 * u, cy + 22 * u);
-        break;
-    case AND_ICON_PEEK:          /* peek/lean: a head + shoulder leaning out past a wall edge */
-        btn_line(cx + 18 * u, cy - 30 * u, cx + 18 * u, cy + 30 * u, 6 * u);   /* wall edge */
-        btn_circle_fill(cx - 2 * u, cy - 18 * u, 10 * u);                      /* head */
-        btn_line(cx - 4 * u, cy - 8 * u, cx - 14 * u, cy + 22 * u, 9 * u);     /* torso, leaning */
-        btn_line(cx - 8 * u, cy + 2 * u, cx + 10 * u, cy + 14 * u, 7 * u);     /* arm to the wall */
-        break;
-    case AND_ICON_ZOOM_IN:       /* optic zoom in: magnifier + plus */
-        btn_circle_outline(cx - 6 * u, cy - 6 * u, 20 * u, t * 2.0f);
-        btn_line(cx + 8 * u, cy + 8 * u, cx + 26 * u, cy + 26 * u, 8 * u);     /* handle */
-        btn_line(cx - 16 * u, cy - 6 * u, cx + 4 * u, cy - 6 * u, 6 * u);
-        btn_line(cx - 6 * u, cy - 16 * u, cx - 6 * u, cy + 4 * u, 6 * u);
-        break;
-    case AND_ICON_ZOOM_OUT:      /* optic zoom out: magnifier + minus */
-        btn_circle_outline(cx - 6 * u, cy - 6 * u, 20 * u, t * 2.0f);
-        btn_line(cx + 8 * u, cy + 8 * u, cx + 26 * u, cy + 26 * u, 8 * u);     /* handle */
-        btn_line(cx - 16 * u, cy - 6 * u, cx + 4 * u, cy - 6 * u, 6 * u);
-        break;
-    case AND_ICON_STICK:         /* joystick: drawn by bk_buttons in its own green groups */
-        (void)kx; (void)ky; (void)r;
+    case AND_ICON_OLD_CLOSE:
+        btn_line(cx-20*u,cy-20*u,cx+20*u,cy+20*u,t*1.25f);
+        btn_line(cx+20*u,cy-20*u,cx-20*u,cy+20*u,t*1.25f);
         break;
     default:
         break;
     }
 }
 
+static void draw_button_text(const OnscreenButton *b,float alpha)
+{
+    if (!b->text[0]) return;
+    float size=b->text_size>0.0f?b->text_size:(float)B.fb_h/36.0f;
+    float x=b->text_align==1?b->x:(b->text_align==2?b->x+b->w:b->x+b->w*0.5f);
+    float baseline=b->y+b->h*0.5f+size*0.36f;
+    float r=(float)b->text_r/255.0f;
+    float g=(float)b->text_g/255.0f;
+    float bl=(float)b->text_b/255.0f;
+    if (r==0.0f&&g==0.0f&&bl==0.0f) r=g=bl=1.0f;
+    /* Subtle shadow keeps plain Menu/Map legible over bright scenes. */
+    if (b->icon==AND_ICON_OLD_TEXT)
+        draw_standard_text(b->text,x+1.5f,baseline+1.5f,size,b->text_align,
+                           0,0,0,alpha*0.65f);
+    draw_standard_text(b->text,x,baseline,size,b->text_align,r,g,bl,alpha);
+}
+
+static void selected_brackets(const OnscreenButton *b,float alpha)
+{
+    float pad=b->w*0.08f+4.0f;
+    float x0=b->x-pad,y0=b->y-pad,x1=b->x+b->w+pad,y1=b->y+b->h+pad;
+    float len=(x1-x0)*0.22f;
+    float t=3.0f;
+    int v0=btn_count;
+    btn_line(x0,y0,x0+len,y0,t); btn_line(x0,y0,x0,y0+len,t);
+    btn_line(x1-len,y0,x1,y0,t); btn_line(x1,y0,x1,y0+len,t);
+    btn_line(x0,y1-len,x0,y1,t); btn_line(x0,y1,x0+len,y1,t);
+    btn_line(x1,y1-len,x1,y1,t); btn_line(x1-len,y1,x1,y1,t);
+    btn_flush(v0,125.0f/255.0f,1.0f,155.0f/255.0f,alpha);
+}
+
 void bk_buttons(const void *p)
 {
-    const ButtonsCmd *c = p;
-    if (c->n <= 0)
-        return;
-    glDisable(GL_SCISSOR_TEST);
-    glDisable(GL_DEPTH_TEST);
-    glDisable(GL_ALPHA_TEST);
-    glDisable(GL_CULL_FACE);
-    glDisable(GL_LIGHTING);
-    glDisable(GL_FOG);
-    glEnable(GL_BLEND);
-    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-    glActiveTexture(GL_TEXTURE1);
-    glDisable(GL_TEXTURE_2D);
-    glActiveTexture(GL_TEXTURE0);
-    glDisable(GL_TEXTURE_2D);
-    glDisableClientState(GL_COLOR_ARRAY);
-    glDisableClientState(GL_NORMAL_ARRAY);
-    glDisableClientState(GL_TEXTURE_COORD_ARRAY);
-    c_viewport(0, 0, B.fb_w, B.fb_h);
-    float m[16];
-    ortho_matrix(0, B.fb_w, B.fb_h, 0, -1, 1, m);
-    c_load_matrix(GL_PROJECTION, m);
-    c_load_matrix(GL_MODELVIEW, identity_matrix);
-    float px = (float)B.fb_h / 181.0f;   /* same glyph scale as the overlay */
-    float bw = px;                        /* border thickness */
-    float abw = (float)B.fb_h * 0.0045f;  /* PlayIGI ~2px green ring thickness */
-    if (abw < 1.5f) abw = 1.5f;
+    const ButtonsCmd *c=p;
+    if (!c||c->n<=0||B.fb_w<=0||B.fb_h<=0) return;
+    overlay_state();
+    btn_count=0;
 
-    /* State bucket per Android button: 0 idle, 1 lit (USE nearby), 2 pressed. */
-    btn_count = 0;
-    /* Group 1: filled bodies (Vita only). */
-    int g1_first = btn_count;
-    for (int i = 0; i < c->n; i++) {
-        const OnscreenButton *b = &c->b[i];
-        if (b->style)
-            continue;
-        btn_quad(b->x, b->y, b->x + b->w, b->y + b->h);
-    }
-    int g1_n = btn_count - g1_first;
-    /* Groups 2a/2b: Vita frames. */
-    int g2_first[2], g2_n[2];
-    for (int pass = 0; pass < 2; pass++) {
-        g2_first[pass] = btn_count;
-        for (int i = 0; i < c->n; i++) {
-            const OnscreenButton *b = &c->b[i];
-            if (b->style || (int)b->pressed != pass)
-                continue;
-            float x0 = b->x, y0 = b->y, x1 = b->x + b->w, y1 = b->y + b->h;
-            btn_quad(x0, y0, x1, y0 + bw);
-            btn_quad(x0, y1 - bw, x1, y1);
-            btn_quad(x0, y0, x0 + bw, y1);
-            btn_quad(x1 - bw, y0, x1, y1);
+    /* Vita style 0: rects/frames, with standard text for its letters. */
+    for (int i=0;i<c->n;i++) {
+        const OnscreenButton *b=&c->b[i];
+        if (b->style) continue;
+        int v0=btn_count;
+        btn_quad(b->x,b->y,b->x+b->w,b->y+b->h);
+        btn_flush(v0,0.05f,0.08f,0.04f,0.55f);
+        float bw=2.0f;
+        v0=btn_count;
+        btn_quad(b->x,b->y,b->x+b->w,b->y+bw);
+        btn_quad(b->x,b->y+b->h-bw,b->x+b->w,b->y+b->h);
+        btn_quad(b->x,b->y,b->x+bw,b->y+b->h);
+        btn_quad(b->x+b->w-bw,b->y,b->x+b->w,b->y+b->h);
+        if (b->pressed)
+            btn_flush(v0,190.0f/255.0f,205.0f/255.0f,140.0f/255.0f,0.95f);
+        else
+            btn_flush(v0,158.0f/255.0f,176.0f/255.0f,118.0f/255.0f,0.80f);
+        if (b->label) {
+            char s[2]={(char)b->label,0};
+            float size=b->h*0.52f;
+            draw_standard_text(s,b->x+b->w*0.5f,
+                               b->y+b->h*0.5f+size*0.36f,size,0,
+                               238.0f/255.0f,242.0f/255.0f,224.0f/255.0f,1.0f);
         }
-        g2_n[pass] = btn_count - g2_first[pass];
     }
-    /* Group 3: Vita labels. */
-    int g3_first = btn_count;
-    for (int i = 0; i < c->n; i++) {
-        const OnscreenButton *b = &c->b[i];
-        if (!b->style && b->label)
-            btn_label(b->label, b->x + b->w * 0.5f, b->y + b->h * 0.5f, px);
-    }
-    int g3_n = btn_count - g3_first;
 
-    /* Android buttons (style 1) */
-    for (int i = 0; i < c->n; i++) {
-        const OnscreenButton *b = &c->b[i];
-        if (!b->style)
-            continue;
-        float cx = b->x + b->w * 0.5f, cy = b->y + b->h * 0.5f;
-        if (b->icon == AND_ICON_SKIP_RING) {
-            /* Old-port prompt: off-white HOLD TO SKIP left of a bottom-right
-             * ring. The rect is the ring plus its dark backing disc; alpha is
-             * the prompt fade and progress fills clockwise from the top. */
-            float opacity = b->alpha < 0.0f ? 0.0f : (b->alpha > 1.0f ? 1.0f : b->alpha);
-            float progress = b->progress < 0.0f ? 0.0f : (b->progress > 1.0f ? 1.0f : b->progress);
-            float thickness = b->w * 0.075f;       /* 6 of the 80-unit outer diameter */
-            float radius = b->w * 0.5f - thickness;
-            int v0 = btn_count;
-            btn_circle_fill(cx, cy, radius + thickness);
-            int vn = btn_count - v0;
-            if (vn > 0) {
-                glVertexPointer(2, GL_FLOAT, 0, &btn_verts[v0 * 2]);
-                ptr_cache_reset();
-                glColor4f(0.0f, 0.0f, 0.0f, (160.0f / 255.0f) * opacity);
-                glDrawArrays(GL_TRIANGLES, 0, vn);
-            }
-            v0 = btn_count;
-            btn_circle_outline(cx, cy, radius, thickness);
-            vn = btn_count - v0;
-            if (vn > 0) {
-                glVertexPointer(2, GL_FLOAT, 0, &btn_verts[v0 * 2]);
-                ptr_cache_reset();
-                glColor4f(236.0f / 255.0f, 235.0f / 255.0f, 230.0f / 255.0f,
-                          (70.0f / 255.0f) * opacity);
-                glDrawArrays(GL_TRIANGLES, 0, vn);
-            }
-            if (progress > 0.0f) {
-                v0 = btn_count;
-                btn_arc_outline(cx, cy, radius, thickness, -1.5707963f,
-                                -1.5707963f + 6.2831853f * progress);
-                vn = btn_count - v0;
-                if (vn > 0) {
-                    glVertexPointer(2, GL_FLOAT, 0, &btn_verts[v0 * 2]);
-                    ptr_cache_reset();
-                    glColor4f(236.0f / 255.0f, 235.0f / 255.0f, 230.0f / 255.0f, opacity);
-                    glDrawArrays(GL_TRIANGLES, 0, vn);
-                }
+    /* Android style 2: old completed port controls. */
+    for (int i=0;i<c->n;i++) {
+        const OnscreenButton *b=&c->b[i];
+        if (b->style!=2) continue;
+        float alpha=b->alpha;
+        if (alpha<0.0f) alpha=0.0f;
+        if (alpha>1.0f) alpha=1.0f;
+        float cx=b->x+b->w*0.5f, cy=b->y+b->h*0.5f;
+
+        if (b->icon==AND_ICON_SKIP_RING) {
+            float thickness=b->w*0.075f;
+            float radius=b->w*0.5f-thickness;
+            float progress=b->progress<0.0f?0.0f:(b->progress>1.0f?1.0f:b->progress);
+            int v0=btn_count;
+            btn_circle_fill(cx,cy,radius+thickness);
+            btn_flush(v0,0,0,0,(160.0f/255.0f)*alpha);
+            v0=btn_count;
+            btn_circle_outline(cx,cy,radius,thickness);
+            btn_flush(v0,236.0f/255.0f,235.0f/255.0f,230.0f/255.0f,
+                      (70.0f/255.0f)*alpha);
+            if (progress>0.0f) {
+                v0=btn_count;
+                btn_arc_outline(cx,cy,radius,thickness,-1.5707963f,
+                                -1.5707963f+6.2831853f*progress);
+                btn_flush(v0,236.0f/255.0f,235.0f/255.0f,230.0f/255.0f,alpha);
             }
             if (b->text[0]) {
-                float tw = btn_text_w(b->text, px);
-                float tx = cx - radius - px * 4.0f - tw;
-                float ty = cy - 2.5f * px;
-                v0 = btn_count;
-                btn_text(b->text, tx, ty + px * 0.34f, px);
-                vn = btn_count - v0;
-                if (vn > 0) {
-                    glVertexPointer(2, GL_FLOAT, 0, &btn_verts[v0 * 2]);
-                    ptr_cache_reset();
-                    glColor4f(0.0f, 0.0f, 0.0f, (160.0f / 255.0f) * opacity);
-                    glDrawArrays(GL_TRIANGLES, 0, vn);
-                }
-                v0 = btn_count;
-                btn_text(b->text, tx, ty, px);
-                vn = btn_count - v0;
-                if (vn > 0) {
-                    glVertexPointer(2, GL_FLOAT, 0, &btn_verts[v0 * 2]);
-                    ptr_cache_reset();
-                    glColor4f(236.0f / 255.0f, 235.0f / 255.0f, 230.0f / 255.0f, opacity);
-                    glDrawArrays(GL_TRIANGLES, 0, vn);
-                }
+                float size=b->text_size>0.0f?b->text_size:30.0f;
+                float tx=cx-radius-size*0.55f;
+                float baseline=cy+size*0.36f;
+                draw_standard_text(b->text,tx+1.5f,baseline+1.5f,size,2,
+                                   0,0,0,alpha*0.65f);
+                draw_standard_text(b->text,tx,baseline,size,2,
+                                   236.0f/255.0f,235.0f/255.0f,230.0f/255.0f,alpha);
             }
             continue;
         }
-        float ba = (b->alpha > 0.05f) ? b->alpha : 1.0f;
-        int st = b->pressed ? 2 : (b->lit ? 1 : 0);
 
-        /* Disc */
-        if (b->ring && b->icon != AND_ICON_NONE && b->icon != AND_ICON_STICK) {
-            int v0 = btn_count;
-            btn_circle_fill(cx, cy, b->w * 0.5f);
-            int vn = btn_count - v0;
-            if (vn > 0) {
-                glVertexPointer(2, GL_FLOAT, 0, &btn_verts[v0 * 2]);
-                ptr_cache_reset();
-                float disc_a = (st == 2 ? 0.45f : (st == 1 ? 0.40f : 0.22f)) * ba;
-                glColor4f(0.0f, st == 1 ? 0.667f : 0.235f, 0.0f, disc_a);
-                glDrawArrays(GL_TRIANGLES, 0, vn);
-            }
-        }
-        /* Ring / Outline */
-        if (b->icon != AND_ICON_NONE && b->icon != AND_ICON_STICK && b->ring) {
-            int v0 = btn_count;
-            float rw = (b->icon == AND_ICON_BULLET) ? abw * 1.45f : abw;
-            btn_circle_outline(cx, cy, b->w * 0.5f, rw);
-            if (st == 1)
-                btn_circle_outline(cx, cy, b->w * 0.5f + rw * 1.5f, rw * 0.8f);
-            int vn = btn_count - v0;
-            if (vn > 0) {
-                glVertexPointer(2, GL_FLOAT, 0, &btn_verts[v0 * 2]);
-                ptr_cache_reset();
-                float ring_a = (st == 2 ? 0.90f : (st == 1 ? 0.95f : 0.55f)) * ba;
-                glColor4f(st == 1 ? 0.549f : 0.0f, st == 1 ? 1.0f : 0.784f, st == 1 ? 0.549f : 0.0f, ring_a);
-                glDrawArrays(GL_TRIANGLES, 0, vn);
-            }
-        } else if (b->icon == AND_ICON_NONE && b->pill) {
-            int v0 = btn_count;
-            float x0 = b->x, y0 = b->y, x1 = b->x + b->w, y1 = b->y + b->h;
-            btn_quad(x0, y0, x1, y0 + abw);
-            btn_quad(x0, y1 - abw, x1, y1);
-            btn_quad(x0, y0, x0 + abw, y1);
-            btn_quad(x1 - abw, y0, x1, y1);
-            int vn = btn_count - v0;
-            if (vn > 0) {
-                glVertexPointer(2, GL_FLOAT, 0, &btn_verts[v0 * 2]);
-                ptr_cache_reset();
-                glColor4f(0.0f, 0.784f, 0.0f, 0.55f * ba);
-                glDrawArrays(GL_TRIANGLES, 0, vn);
-            }
-        }
-        /* Icon */
-        if (b->icon != AND_ICON_NONE && b->icon != AND_ICON_STICK) {
-            int v0 = btn_count;
-            float icy = b->text[0] ? cy - b->h * 0.16f : cy;
-            float isz = b->text[0] ? b->w * 0.72f : b->w;
-            btn_icon(b->icon, cx, icy, isz, px, b->kx, b->ky);
-            int vn = btn_count - v0;
-            if (vn > 0) {
-                glVertexPointer(2, GL_FLOAT, 0, &btn_verts[v0 * 2]);
-                ptr_cache_reset();
-                float icon_a = (st == 2 ? 1.0f : (st == 1 ? 1.0f : 0.85f)) * ba;
-                glColor4f(0.431f, 1.0f, 0.431f, icon_a);
-                glDrawArrays(GL_TRIANGLES, 0, vn);
-            }
-        }
-        /* Text */
-        if (b->text[0]) {
-            int v0 = btn_count;
-            float tpx = b->icon != AND_ICON_NONE ? px * 0.78f : px;
-            float tw = btn_text_w(b->text, tpx);
-            float tx = b->x + (b->w - tw) * 0.5f;
-            float ty = (b->icon != AND_ICON_NONE)
-                     ? (b->y + b->h * 0.72f - 2.5f * tpx)
-                     : (b->y + (b->h - 5.0f * tpx) * 0.5f);
-            btn_text(b->text, tx, ty, tpx);
-            int vn = btn_count - v0;
-            if (vn > 0) {
-                glVertexPointer(2, GL_FLOAT, 0, &btn_verts[v0 * 2]);
-                ptr_cache_reset();
-                if (b->icon == AND_ICON_NONE)
-                    glColor4f(1.0f, 1.0f, 1.0f, 0.95f * ba);  /* plain white text */
+        if (b->icon==AND_ICON_OLD_PANEL) {
+            int v0=btn_count;
+            btn_quad(b->x,b->y,b->x+b->w,b->y+b->h);
+            if (b->pill) {
+                if (b->pressed)
+                    btn_flush(v0,78.0f/255.0f,255.0f/255.0f,120.0f/255.0f,alpha);
                 else
-                    glColor4f(0.431f, 1.0f, 0.431f, 0.95f * ba);
-                glDrawArrays(GL_TRIANGLES, 0, vn);
+                    btn_flush(v0,22.0f/255.0f,28.0f/255.0f,16.0f/255.0f,alpha*0.88f);
+                float t=2.0f;
+                v0=btn_count;
+                btn_quad(b->x,b->y,b->x+b->w,b->y+t);
+                btn_quad(b->x,b->y+b->h-t,b->x+b->w,b->y+b->h);
+                btn_quad(b->x,b->y,b->x+t,b->y+b->h);
+                btn_quad(b->x+b->w-t,b->y,b->x+b->w,b->y+b->h);
+                btn_flush(v0,158.0f/255.0f,176.0f/255.0f,118.0f/255.0f,alpha*0.85f);
+            } else if (b->pressed) {
+                /* Customiser top strip. */
+                btn_flush(v0,6.0f/255.0f,14.0f/255.0f,8.0f/255.0f,alpha);
+                v0=btn_count;
+                btn_quad(b->x,b->y+b->h-2.0f,b->x+b->w,b->y+b->h);
+                btn_flush(v0,78.0f/255.0f,255.0f/255.0f,120.0f/255.0f,
+                          alpha*(90.0f/255.0f));
+            } else {
+                btn_flush(v0,0,0,0,alpha);  /* customiser dim */
             }
+            draw_button_text(b,alpha);
+            continue;
         }
-        /* Joystick */
-        if (b->icon == AND_ICON_STICK) {
-            int v0 = btn_count;
-            btn_circle_fill(cx, cy, b->w * 0.5f);
-            int vn = btn_count - v0;
-            if (vn > 0) {
-                glVertexPointer(2, GL_FLOAT, 0, &btn_verts[v0 * 2]);
-                ptr_cache_reset();
-                glColor4f(0.0f, 0.235f, 0.0f, 0.12f * ba);
-                glDrawArrays(GL_TRIANGLES, 0, vn);
-            }
 
-            v0 = btn_count;
-            btn_circle_outline(cx, cy, b->w * 0.5f, abw);
-            vn = btn_count - v0;
-            if (vn > 0) {
-                glVertexPointer(2, GL_FLOAT, 0, &btn_verts[v0 * 2]);
-                ptr_cache_reset();
-                glColor4f(0.0f, 0.784f, 0.0f, 0.45f * ba);
-                glDrawArrays(GL_TRIANGLES, 0, vn);
-            }
-
-            v0 = btn_count;
-            btn_circle_fill(cx + b->kx, cy + b->ky, b->w * 0.5f * (12.0f / 26.0f));
-            vn = btn_count - v0;
-            if (vn > 0) {
-                glVertexPointer(2, GL_FLOAT, 0, &btn_verts[v0 * 2]);
-                ptr_cache_reset();
-                glColor4f(0.55f, 0.55f, 0.55f, 0.55f * ba);   /* grey knob */
-                glDrawArrays(GL_TRIANGLES, 0, vn);
-            }
-
-            v0 = btn_count;
-            btn_circle_outline(cx + b->kx, cy + b->ky, b->w * 0.5f * (12.0f / 26.0f), abw);
-            vn = btn_count - v0;
-            if (vn > 0) {
-                glVertexPointer(2, GL_FLOAT, 0, &btn_verts[v0 * 2]);
-                ptr_cache_reset();
-                glColor4f(0.431f, 1.0f, 0.431f, 0.80f * ba);
-                glDrawArrays(GL_TRIANGLES, 0, vn);
-            }
+        if (b->icon==AND_ICON_STICK) {
+            float reach=b->w*0.5f;
+            float ring_t=reach*0.045f; if (ring_t<2.5f) ring_t=2.5f;
+            int v0=btn_count;
+            btn_circle_fill(cx,cy,reach);
+            btn_flush(v0,0.0f,0.20f,0.0f,alpha*0.14f);
+            v0=btn_count;
+            btn_circle_outline(cx,cy,reach,ring_t);
+            btn_flush(v0,0.10f,0.85f,0.25f,alpha*0.75f);  /* green ring */
+            float knob=reach*0.40f;
+            v0=btn_count;
+            btn_circle_fill(cx+b->kx,cy+b->ky,knob);
+            btn_flush(v0,0.55f,0.55f,0.55f,alpha*0.78f);  /* grey knob */
+            v0=btn_count;
+            btn_circle_outline(cx+b->kx,cy+b->ky,knob,ring_t*0.8f);
+            btn_flush(v0,0.75f,0.75f,0.75f,alpha*0.85f);
+            if (b->selected) selected_brackets(b,alpha);
+            continue;
         }
+
+        if (b->ring) {
+            float radius=b->w*0.5f;
+            int active=b->pressed||b->lit;
+            int v0=btn_count;
+            btn_circle_outline(cx,cy,radius+2.0f,2.0f);
+            btn_flush(v0,0,0,0,alpha*0.35f);  /* shadow ring */
+            v0=btn_count;
+            btn_circle_fill(cx,cy,radius);
+            if (active)
+                btn_flush(v0,38.0f/255.0f,48.0f/255.0f,26.0f/255.0f,
+                          alpha*(215.0f/255.0f));
+            else
+                btn_flush(v0,22.0f/255.0f,28.0f/255.0f,16.0f/255.0f,
+                          alpha*(135.0f/255.0f));
+            float rim=radius*0.045f; if (rim<2.0f) rim=2.0f;
+            if (active) rim*=1.6f;
+            v0=btn_count;
+            btn_circle_outline(cx,cy,radius,rim);
+            if (active)
+                btn_flush(v0,190.0f/255.0f,205.0f/255.0f,140.0f/255.0f,alpha);
+            else
+                btn_flush(v0,158.0f/255.0f,176.0f/255.0f,118.0f/255.0f,
+                          alpha*(200.0f/255.0f));
+            v0=btn_count;
+            old_icon(b->icon,cx,cy,b->w*0.92f);
+            btn_flush(v0,238.0f/255.0f,242.0f/255.0f,224.0f/255.0f,alpha);
+        }
+        if (b->selected) selected_brackets(b,alpha);
+        draw_button_text(b,alpha);
     }
-    glDisable(GL_BLEND);   /* leave blend off, as every 2D path here expects on entry */
-    glColor4f(1, 1, 1, 1);
+    glDisable(GL_BLEND);
+    glColor4f(1,1,1,1);
 }
