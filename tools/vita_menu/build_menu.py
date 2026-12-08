@@ -350,10 +350,6 @@ def add_titles(blob, lang):
         raise Error("no PATH resource in menusystem.res")
 
     wanted = {}
-    for _kind, key, _fn, en in ROWS:
-        wanted["Vita_" + key] = TITLES[key].get(lang, TITLES[key]["english"])
-    wanted["Vita"] = {"portuguese": "Vita"}.get(lang, "Vita")
-    wanted["Vita Settings"] = SCREEN_TITLE.get(lang, SCREEN_TITLE["english"])
     for _kind, key, _fn, en in CHEAT_ROWS:
         wanted["Cheat_" + key] = CHEAT_TITLES[key].get(lang, CHEAT_TITLES[key]["english"])
     wanted["Cheats"] = CHEAT_SCREEN_TITLE.get(lang, CHEAT_SCREEN_TITLE["english"])

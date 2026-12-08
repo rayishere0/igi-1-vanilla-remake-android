@@ -102,8 +102,6 @@ static const struct {
     const char *key;
     const char *text[N_MENU_LANGS];   /* [0] English (and the fallback), [1] Portuguese */
 } fixed_titles[] = {
-    { "Vita",          { "Vita",          "Vita" } },
-    { "Vita Settings", { "Vita Settings", "Ajustes do Vita" } },
     { "Cheats",        { "Cheats",        "Cheats" } },   /* Cheats entry + screen title */
     /* Customise Controls (the menu rows' text, served by the hook like the
      * Vita texts above; tools/vita_menu/build_menu.py adds the rows). */
