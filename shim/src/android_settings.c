@@ -23,6 +23,22 @@ const char *android_storage_path(void)
     if (s_storage_ok)
         return s_storage;
 
+    /* The folder picked on launch is copied to pc/ in the app's external
+     * files directory; that copy wins over the legacy fixed locations. */
+    const char *ext = SDL_AndroidGetExternalStoragePath();
+    if (ext && *ext) {
+        char test_path[1100];
+        snprintf(test_path, sizeof(test_path), "%s/pc/IGI.exe", ext);
+        FILE *f = fopen(test_path, "rb");
+        if (f) {
+            fclose(f);
+            snprintf(s_storage, sizeof(s_storage), "%s", ext);
+            s_storage_ok = 1;
+            rt_log("android: game data at %s/pc", s_storage);
+            return s_storage;
+        }
+    }
+
     static const char *candidates[] = {
         "/sdcard/ProjectIGI",
         "/sdcard/igi",
@@ -48,7 +64,6 @@ const char *android_storage_path(void)
         }
     }
 
-    const char *ext = SDL_AndroidGetExternalStoragePath();
     if (!ext || !*ext)
         return NULL;
     snprintf(s_storage, sizeof(s_storage), "%s", ext);

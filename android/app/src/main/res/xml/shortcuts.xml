@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="change_game_folder"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="@string/change_game_folder"
+        android:shortcutLongLabel="@string/change_game_folder">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="com.ray.igi"
+            android:targetClass="com.ray.igi.GameFolderActivity">
+            <extra
+                android:name="change_game_folder"
+                android:value="true" />
+        </intent>
+    </shortcut>
+</shortcuts>
