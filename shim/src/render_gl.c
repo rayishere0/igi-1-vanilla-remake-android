@@ -247,10 +247,10 @@ static void load_aspect_setting(void)
      * mode matching the screen (ddraw.c wide_mode_width), so filling the
      * viewport is correct proportions, not a stretch; aspect=keep in
      * igi.cfg is the explicit opt-out and pillarboxes the 4:3 mode.
-     * The menu background fills the display -- a full-target 2D draw or a
-     * blit goes full-viewport, bk_menu_fill extends the art over any
-     * side it missed -- while only the menu UI itself is laid out in
-     * the fitted rect (menu_fit in send_params). */
+     * Standalone menus are the deliberate exception Ray picked: their
+     * 640-authored art stretches over the whole game viewport (inside
+     * the pillarbox when aspect=keep), with touch on the identical
+     * transform. Pause menus keep the fitted rect over the scene. */
     aspect_fill = 1;
 #if defined(__ANDROID__)
     aspect_fill = !android_settings_aspect_keep();
@@ -331,9 +331,9 @@ static int params_sent_valid;
 static void send_params(void)
 {
     /* menu_fit: a menu is up -- over gameplay (pause menu, its options, its
-     * dialogs) OR on its own (main menu, options, player select): the backend
-     * draws that menu's 2D art in the fitted near-4:3 rect while the 3D scene
-     * behind it -- and any full-screen backdrop -- still fills the screen.
+     * dialogs) OR on its own (main menu, options, player select): standalone
+     * menu art stretches over the whole game viewport, pause art uses the
+     * fitted rect while the 3D scene behind it still fills the screen.
      * igi_menu_cursor() is the "a menu window rendered recently" probe (the
      * remembered menu window in igi_fixes.c): true on the main menu as well as
      * in pause, false in gameplay and in cutscenes, and the pause case stays
@@ -626,11 +626,7 @@ void render_present(void)
     platform_scripted_input();   /* cutscenes present frames without pumping messages */
     igi_end_frame();
     draw_bars();
-    /* Menu side fill: after the scene, before overlays. The backend
-     * extends the menu art over any side no backdrop covered (and does
-     * nothing in gameplay, pause-over-scene, or the map computer). */
     send_params();
-    rq_exec(bk_menu_fill, NULL, 0);
 #if !defined(__vita__)
     onscreen_buttons_debug();   /* IGI_ONSCREEN_BUTTONS=1: preview the layout (before the screenshot) */
 #endif
@@ -1821,14 +1817,14 @@ static int batch_active;
 
 /* Menu backdrop classification, before batching: a pre-transformed draw
  * whose referenced vertices cover (approximately) the whole render
- * target is the menu backdrop/dim and must draw full-viewport while the
- * menu UI stays in the fitted rect. Classifying here, and splitting
+ * target is the menu backdrop/dim and must draw full-viewport in
+ * render-target coordinates while standalone menu art stretches its
+ * 640 window over the same viewport. Classifying here, and splitting
  * batches on the class, stops an untextured backdrop merging with
  * untextured panel quads into one batch the backend then has to fit
- * whole -- the black menu sides. Interior vertices are fine (subdivided
+ * whole under the wrong transform. Interior vertices are fine (subdivided
  * backdrops); only the bounds matter. Gated on the menu hint so gameplay
- * batching is untouched; a one-frame-stale hint at menu entry is covered
- * by the backend side fill. */
+ * batching is untouched. */
 static int bounds_full_target(float min_x, float max_x, float min_y, float max_y)
 {
     return rt_w > 0 && rt_h > 0 && min_x <= 2.0f && max_x >= (float)rt_w - 2.0f &&
