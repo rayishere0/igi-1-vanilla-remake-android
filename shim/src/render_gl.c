@@ -7,6 +7,9 @@
 #include "igi_fixes.h"
 #include "render.h"
 #include "vita_settings.h"
+#if defined(__ANDROID__)
+#include "android_settings.h"
+#endif
 
 #include <stdatomic.h>
 #include <stddef.h>
@@ -240,12 +243,18 @@ static int z_remap = 1;
 
 static void load_aspect_setting(void)
 {
-    /* Always fill the display: no black bars, native-resolution
-     * gameplay, and no 16:9/4:3 setting to fiddle with. The menu
-     * background still fills the display -- a full-target 2D draw or a
-     * blit goes full-viewport -- while only the menu UI itself is laid
-     * out in the fitted rect (menu_fit in send_params). */
+    /* Fill the display: no black bars. On Android the guest runs a wide
+     * mode matching the screen (ddraw.c wide_mode_width), so filling the
+     * viewport is correct proportions, not a stretch; aspect=keep in
+     * igi.cfg is the explicit opt-out and pillarboxes the 4:3 mode.
+     * The menu background fills the display -- a full-target 2D draw or a
+     * blit goes full-viewport, bk_menu_fill extends the art over any
+     * side it missed -- while only the menu UI itself is laid out in
+     * the fitted rect (menu_fit in send_params). */
     aspect_fill = 1;
+#if defined(__ANDROID__)
+    aspect_fill = !android_settings_aspect_keep();
+#endif
     const char *v = getenv("IGI_ASPECT");
     const char *cv = getenv("IGI_CULL");
 #if defined(__vita__)
@@ -290,6 +299,20 @@ static void update_letterbox(void)
     }
     vp_x = (fb_w - vp_w) / 2;
     vp_y = (fb_h - vp_h) / 2;
+    /* Effective display mode, once per change: the line that proves what
+     * the phone is actually presenting (guest mode, drawable, viewport). */
+    static int logged_rt_w, logged_rt_h, logged_fb_w, logged_fb_h, logged_fill = -1;
+    if (rt_w != logged_rt_w || rt_h != logged_rt_h || fb_w != logged_fb_w ||
+        fb_h != logged_fb_h || aspect_fill != logged_fill) {
+        logged_rt_w = rt_w;
+        logged_rt_h = rt_h;
+        logged_fb_w = fb_w;
+        logged_fb_h = fb_h;
+        logged_fill = aspect_fill;
+        rt_log("display: drawable %dx%d game %dx%d viewport %d,%d %dx%d aspect=%s",
+               fb_w, fb_h, rt_w, rt_h, vp_x, vp_y, vp_w, vp_h,
+               aspect_fill ? "widescreen" : "keep");
+    }
 }
 
 /* menu_fit is frozen for the frame at the first send_params() of the
