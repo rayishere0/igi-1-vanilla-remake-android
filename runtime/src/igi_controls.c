@@ -453,7 +453,10 @@ uint8_t igi_controls_key_for(uint32_t action)
     uint32_t table = PLAYER_BINDINGS + p * PLAYER_STRIDE, count = RD32(PLAYER_COUNT + p * PLAYER_STRIDE);
     for (uint32_t i = 0; i < count && i < MAX_BINDINGS; i++) {
         uint32_t e = table + i * 12u;
-        if (RD32(e) == action && RD32(e + 4u) == DEVICE_KEYBOARD && RD32(e + 8u) > 0u && RD32(e + 8u) < 256u)
+        /* IGI_VK_NONE is "Not set", not a key: returning it would shadow
+         * a real second binding and the default fallback alike. */
+        if (RD32(e) == action && RD32(e + 4u) == DEVICE_KEYBOARD && RD32(e + 8u) > 0u &&
+            RD32(e + 8u) < 256u && RD32(e + 8u) != IGI_VK_NONE)
             return (uint8_t)RD32(e + 8u);
     }
     return 0;
@@ -913,9 +916,26 @@ uint8_t igi_action_key(uint32_t action)
         return k;
     if (!valid || !action)
         return 0;
-    /* The game itself falls back to the retail defaults for an action
-     * missing from the player's config; mirror that, keyboard entries
-     * only (a mouse-bound action has no keyboard key -- see the header). */
+    /* The game falls back to the retail defaults only for an action
+     * MISSING from the player's config. If the player has an entry for
+     * it but bound to a non-keyboard device (mouse/wheel), pressing the
+     * default's keyboard key presses a key the game's play bindings do
+     * not contain -- a dead button with a nonzero key in the log. Report
+     * no keyboard key instead, so the caller's mouse/wheel fallback
+     * (Fire/Aim/Weapon) is what drives it. */
+    {
+        uint32_t count_at = 0, table = player_table(&count_at);
+        if (table) {
+            uint32_t count = RD32(count_at);
+            if (count > MAX_BINDINGS)
+                count = MAX_BINDINGS;
+            for (uint32_t i = 0; i < count; i++)
+                if (RD32(table + i * 12u) == action)
+                    return 0;
+        }
+    }
+    /* Action missing from the config: the retail default's keyboard key,
+     * keyboard entries only (a mouse-bound action has no keyboard key). */
     for (uint32_t i = 0; i < DEFAULT_COUNT; i++) {
         uint32_t e = DEFAULT_BINDINGS + i * 12u;
         if (RD32(e) == action && RD32(e + 4u) == DEVICE_KEYBOARD) {
@@ -948,6 +968,173 @@ void igi_action_press(uint32_t action, int down)
     pad_key(k, down);
 }
 
+/* ---- live action-table dump + mouse/wheel fallback -----------------------
+ * Name resolution for the buttons was guessed at for two rounds
+ * (fallback spellings for NextWeapon) without ever seeing the table.
+ * The dump below settles it permanently from logcat on the first button
+ * press: every action's exact name and bit, the key igi_action_key
+ * resolves, and every player/default binding entry with its device/code
+ * decoded against KEY_TABLE -- so a mouse- or wheel-only binding is
+ * visible as itself instead of looking like a dead button. Structures
+ * are the established ones at the top of this file; no device value is
+ * assumed. It retries on later presses until a player table with
+ * bindings exists (profile loaded), then never runs again. */
+
+static void dump_name(uint32_t guest, char out[33])
+{
+    int i = 0;
+    for (; i < 32; i++) {
+        char ch = (char)g_mem[guest + (uint32_t)i];
+        if (!ch)
+            break;
+        out[i] = (ch >= 0x20 && ch < 0x7F) ? ch : '?';
+    }
+    out[i] = '\0';
+}
+
+static const char *dump_key_name(uint32_t device, uint32_t code, char out[33])
+{
+    if (device == DEVICE_KEYBOARD)
+        for (unsigned i = 0; i < N_VKEYS; i++)
+            if (vkeys[i].code == code) {
+                snprintf(out, 33, "%s", vkeys[i].id);
+                return out;
+            }
+    if (device < 4u && code < 0x40000000u)
+        for (uint32_t i = 0; i < KEY_COUNT; i++)
+            if (RD32(KEY_TABLE + i * KEY_ENTRY_SIZE + 32u) == ((device << 30) | code)) {
+                dump_name(KEY_TABLE + i * KEY_ENTRY_SIZE, out);
+                return out;
+            }
+    snprintf(out, 33, "?");
+    return out;
+}
+
+void igi_controls_dump_once(void)
+{
+    static int dumped;
+    if (dumped)
+        return;
+    if (!valid) {
+        dumped = 1;
+        rt_log("controls: dump valid=0 scheme=%d (binding tables not found)", scheme);
+        return;
+    }
+    uint32_t count_at = 0, table = player_table(&count_at);
+    if (!table || RD32(count_at) == 0u)
+        return;   /* profile not loaded yet: retry on the next press */
+    dumped = 1;
+    uint32_t count = RD32(count_at);
+    if (count > MAX_BINDINGS)
+        count = MAX_BINDINGS;
+    rt_log("controls: dump valid=1 scheme=%d player=%u binds=%u actions=%u (raw %u)",
+           scheme, RD32(CURRENT_PLAYER), count, row_count(),
+           RD32(ACTION_COUNT_FUNC + 1u));
+    for (uint32_t r = 0; r < row_count(); r++) {
+        uint32_t bit = row_action(r);
+        char name[33], key[33];
+        dump_name(ACTION_TABLE + r * KEY_ENTRY_SIZE, name);
+        rt_log("controls: dump action[%u] \"%s\" bit=0x%08X player_key=0x%02X resolved_key=0x%02X",
+               r, name, bit, igi_controls_key_for(bit), igi_action_key(bit));
+        for (uint32_t i = 0; i < count; i++) {
+            uint32_t e = table + i * 12u;
+            if (RD32(e) == bit)
+                rt_log("controls: dump   player[%u] device=%u code=0x%08X key=%s",
+                       i, RD32(e + 4u), RD32(e + 8u),
+                       dump_key_name(RD32(e + 4u), RD32(e + 8u), key));
+        }
+        for (uint32_t i = 0; i < DEFAULT_COUNT; i++) {
+            uint32_t e = DEFAULT_BINDINGS + i * 12u;
+            if (RD32(e) == bit)
+                rt_log("controls: dump   default[%u] device=%u code=0x%08X key=%s",
+                       i, RD32(e + 4u), RD32(e + 8u),
+                       dump_key_name(RD32(e + 4u), RD32(e + 8u), key));
+        }
+    }
+    rt_log("controls: dump end");
+}
+
+/* Case-insensitive substring test for binding key names. */
+static int name_contains(const char *name, const char *needle)
+{
+    size_t nl = strlen(needle);
+    for (const char *p = name; *p; p++) {
+        size_t i = 0;
+        while (i < nl && p[i] &&
+               (p[i] >= 'a' && p[i] <= 'z' ? p[i] - 'a' + 'A' : p[i]) == needle[i])
+            i++;
+        if (i == nl)
+            return 1;
+    }
+    return 0;
+}
+
+/* Mouse/wheel fallback for an action with no keyboard key (the Weapon
+ * button: NextWeapon is the one TAP action a retail profile plausibly
+ * binds to the wheel, and it was the only such button with no fallback
+ * -- Fire/Aim drive mouse buttons for exactly this case). The binding
+ * is read live and decoded by its KEY_TABLE name, never assumed: a name
+ * containing WHEEL+DOWN/UP gives a wheel delta of -/+120 (dz > 0 is
+ * wheel-up, platform_android.c SDL_MOUSEWHEEL), MOUSE+LEFT/RIGHT/MIDDLE
+ * gives that button. Player entries win; defaults are consulted only
+ * when the player has no entry for the action (the game's own rule).
+ * Returns 1 and sets exactly one of *wheel_delta / *mouse_button, or 0
+ * when nothing decodable is bound -- the dump then shows the name that
+ * needs handling, instead of a guessed sign shipping blind. */
+int igi_action_mouse_fallback(uint32_t action, int *wheel_delta, int *mouse_button)
+{
+    *wheel_delta = 0;
+    *mouse_button = -1;
+    if (!valid || !action)
+        return 0;
+    uint32_t count_at = 0, table = player_table(&count_at);
+    uint32_t count = table ? RD32(count_at) : 0u;
+    if (count > MAX_BINDINGS)
+        count = MAX_BINDINGS;
+    int player_has_entry = 0;
+    for (int pass = 0; pass < 2; pass++) {
+        uint32_t base = pass == 0 ? table : DEFAULT_BINDINGS;
+        uint32_t n = pass == 0 ? count : DEFAULT_COUNT;
+        if (pass == 1 && player_has_entry)
+            break;
+        if (!base)
+            continue;
+        for (uint32_t i = 0; i < n; i++) {
+            uint32_t e = base + i * 12u;
+            if (RD32(e) != action)
+                continue;
+            if (pass == 0)
+                player_has_entry = 1;
+            uint32_t device = RD32(e + 4u), code = RD32(e + 8u);
+            if (device == DEVICE_KEYBOARD)
+                continue;
+            char name[33];
+            dump_key_name(device, code, name);
+            if (name_contains(name, "WHEEL") && name_contains(name, "DOWN")) {
+                *wheel_delta = -120;
+                return 1;
+            }
+            if (name_contains(name, "WHEEL") && name_contains(name, "UP")) {
+                *wheel_delta = 120;
+                return 1;
+            }
+            if (name_contains(name, "MOUSE") && name_contains(name, "LEFT")) {
+                *mouse_button = 0;
+                return 1;
+            }
+            if (name_contains(name, "MOUSE") && name_contains(name, "RIGHT")) {
+                *mouse_button = 1;
+                return 1;
+            }
+            if (name_contains(name, "MOUSE") && name_contains(name, "MIDDLE")) {
+                *mouse_button = 2;
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
 /* The button -> game-action table (OpenIGI TouchAction names, see the
  * header). Bits are resolved by name at first use; an action the table
  * does not have stays 0 and its button logs once and does nothing. */
@@ -965,22 +1152,27 @@ static const char *button_action_name[IGI_BUTTON_COUNT] = {
 };
 
 /* Fallback action names, tried in order when the primary name is not in
- * the game's action table (bit 0). The retail table's exact spellings for
- * these three were never confirmed against the live table: on Ray's build
- * "Activate" / "Reload" / "NextWeapon" resolve to nothing, so USE, RELOAD
- * and WEAPON do nothing. Only tried when the primary fails, so the
- * working buttons are untouched; the first name that resolves wins and
- * is cached. NULL-terminated rows. */
+ * the game's action table (bit 0). Only tried when the primary fails, so
+ * the working buttons are untouched; the first name that resolves wins
+ * and is cached. NULL-terminated rows.
+ *
+ * WEAPON deliberately has NO fallback row (2026-12-08): NextWeapon's bit
+ * is established (0x00002000, pad_defaults above) and Ray's old port
+ * drives "NextWeapon" successfully, so the name is not the failure --
+ * and a fallback resolving to a different bit would drive the wrong
+ * action. The action-table dump above shows the exact name on bit
+ * 0x2000 if the primary ever does miss. */
 static const char *button_action_fallbacks[IGI_BUTTON_COUNT][5] = {
     [IGI_BUTTON_RELOAD] = { "ReloadWeapon", "Reload Weapon", NULL },
     [IGI_BUTTON_USE] = { "Use", "Action", "Interact", NULL },
-    [IGI_BUTTON_WEAPON] = { "Next Weapon", "SelectNextWeapon", "WeaponNext", "CycleWeapon", NULL },
 };
 
 void igi_button_action(IgiButtonAction button, int down)
 {
     if ((unsigned)button >= (unsigned)IGI_BUTTON_COUNT)
         return;
+    if (down)
+        igi_controls_dump_once();
     static uint32_t button_bit[IGI_BUTTON_COUNT];
     uint32_t bit = button_bit[button];
     if (!bit) {
@@ -1009,6 +1201,9 @@ void igi_button_action(IgiButtonAction button, int down)
                    (int)button, bit, igi_action_key(bit));
         }
     }
+    if (button == IGI_BUTTON_WEAPON)
+        rt_log("controls: weapon button down=%d bit=0x%08X key=0x%02X",
+               down, bit, bit ? igi_action_key(bit) : 0);
     if (!bit) {
         static uint32_t logged_missing;
         if (valid && !(logged_missing & (1u << (unsigned)button))) {

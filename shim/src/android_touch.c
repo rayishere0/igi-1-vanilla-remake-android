@@ -472,7 +472,13 @@ static void gameplay_poll(const AtFrame *in, AtOut *out)
     memset(want, 0, sizeof(want));
 
     for (int i = 0; i < AT_MAX_FINGERS; i++) {
-        if (!fingers[i].active || fingers[i].released)
+        /* A finger that went down AND up between two pumps (frames == 0:
+         * never polled while down) still counts for this one poll, so a
+         * quick tap on a button is not lost at low pump rates;
+         * at_poll_end retires it and the next poll emits the release.
+         * A finger polled while down (frames > 0) is done when released,
+         * as before -- a look drag ending over a button never fires it. */
+        if (!fingers[i].active || (fingers[i].released && fingers[i].frames > 0))
             continue;
         int64_t id = fingers[i].id;
         int px = (int)fingers[i].x, py = (int)fingers[i].y;

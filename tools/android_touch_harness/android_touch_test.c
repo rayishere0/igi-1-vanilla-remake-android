@@ -612,6 +612,16 @@ static void test_fast_tap(void)
     at_finger_up(1);
     poll_only(&f, &o); /* single poll sees the whole tap */
     CHECK(has_activate(&o, 0x1234), "between-polls tap must still activate");
+    /* Same in gameplay: a WEAPON tap down+up between pumps must emit
+     * the button down on the next poll and the up on the one after. */
+    frame_gameplay(&f, 1, 0);
+    at_reset();
+    at_finger_down(1, 0.798f, 0.947f, DW, DH);
+    at_finger_up(1);
+    poll_only(&f, &o);
+    CHECK(has_button(&o, AB_WEAPON, 1), "between-polls WEAPON tap must emit down");
+    poll_only(&f, &o);
+    CHECK(has_button(&o, AB_WEAPON, 0), "between-polls WEAPON tap must then emit up");
 }
 
 int main(void)

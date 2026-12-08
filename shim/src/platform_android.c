@@ -714,6 +714,57 @@ static void android_button_drive(int id, int down)
     const AndroidButtonDef *d = &android_buttons[id];
     switch (d->kind) {
     case ABK_ACTION: {
+        if (id == AB_WEAPON) {
+            /* Weapon: NextWeapon is the one TAP action a retail profile
+             * plausibly binds to the mouse wheel, and it was the only
+             * such button with no fallback when no keyboard key resolves
+             * (Fire/Aim drive mouse buttons for exactly this case). The
+             * fallback is decoded from the live binding by name
+             * (igi_action_mouse_fallback), never a guessed sign. If the
+             * name itself ever misses, drive the established bit
+             * 0x00002000 (pad_defaults in igi_controls.c) directly
+             * instead of a guessed fallback name. The chosen path is
+             * remembered until release, like Fire/Aim. */
+            static int weapon_mouse_button = -1;
+            uint32_t bit = igi_action_bit("NextWeapon");
+            int established = 0;
+            if (!bit) {
+                bit = 0x00002000u;
+                established = 1;
+            }
+            if (down) {
+                igi_controls_dump_once();
+                int wheel = 0, mb = -1;
+                android_btn_via_mouse[id] = 0;
+                weapon_mouse_button = -1;
+                if (!igi_action_key(bit) &&
+                    igi_action_mouse_fallback(bit, &wheel, &mb)) {
+                    android_btn_via_mouse[id] = 1;
+                    weapon_mouse_button = mb;
+                    if (wheel) {
+                        g_mouse.dz += wheel;
+                        rt_log("touch: WEAPON via wheel delta=%d (no keyboard binding)", wheel);
+                    } else if (mb >= 0) {
+                        pad_mouse_button(mb, 1);
+                        rt_log("touch: WEAPON via mouse button=%d (no keyboard binding)", mb);
+                    }
+                    break;
+                }
+                if (established)
+                    rt_log("touch: WEAPON via established bit 0x00002000 (name not in table)");
+            } else if (android_btn_via_mouse[id]) {
+                if (weapon_mouse_button >= 0)
+                    pad_mouse_button(weapon_mouse_button, 0);
+                weapon_mouse_button = -1;
+                android_btn_via_mouse[id] = 0;
+                break;   /* a wheel notch has no release */
+            }
+            if (established)
+                igi_action_press(bit, down);
+            else
+                igi_button_action(d->action, down);
+            break;
+        }
         if (d->mouse_button >= 0) {
             if (down) {
                 /* Fire / Aim: keyboard key first; no key (fresh retail
@@ -1012,6 +1063,9 @@ static void at_build_frame(AtFrame *in, AtMode mode)
  * the interpreting layer's seek/trackpad never runs for it. Gameplay
  * (joystick/buttons/aim) keeps the interpreting layer. */
 static int raw_menu_button_down;   /* a raw press is currently held */
+static int64_t raw_finger_id = -1; /* finger owning the raw pointer, -1 none */
+static int raw_target_valid;       /* menu: finger target stored for the servo */
+static int32_t raw_target_gx, raw_target_gy;
 
 /* Deferred computer click (Ray, 2026-12-07): the map computer's click
  * handler reads the game's own cursor, which only moves once the game
@@ -1026,8 +1080,100 @@ static int raw_click_pumps;           /* pumps since the tap was placed */
 static int raw_click_finger_down;     /* the tap's finger is still down */
 static int raw_click_release_pending; /* pumps left holding a fired click whose finger already lifted */
 #define RAW_CLICK_MIN_PUMPS 2
-#define RAW_CLICK_MAX_PUMPS 6
+#define RAW_CLICK_MAX_PUMPS 180   /* homing+placement is multi-tick now */
 #define RAW_CLICK_HOLD_PUMPS 3
+
+/* Computer homing (Ray, 2026-12-08: "wherever i click, the cursor SHOULD
+ * go to that clicked coordinates, no matter what"). The crosshair's
+ * current position is NOT readable from guest memory with anything this
+ * repo establishes: WINDOW_MOUSE is a menu window's cursor, and the
+ * computer keeps its own cursor (igi_fixes.h), driven only by relative
+ * DirectInput counts. The old bridge anchored its delta on g_mouse.x/y
+ * -- the PREVIOUS tap target, set by the bridge itself -- so any initial
+ * offset or accumulated error persisted forever, and every motion event
+ * re-added nearly the full delta (non-idempotent: a tap with jitter
+ * overshot by an amount that depended on the event count). That is why
+ * the crosshair never landed on the tap.
+ *
+ * Without a position read there can be no servo, so establish a known
+ * origin instead: on finger-down, post large negative counts in stages
+ * (each gated on the game consuming the last, so a per-read delta clamp
+ * in retail 0x46AC30 cannot eat the excess) to saturate the crosshair
+ * into the top-left corner, then post ONE placement delta of
+ * target*counts-per-pixel from that origin. The deferred click fires
+ * only after the placement is consumed. Motion before placement just
+ * retargets (never re-posts a full delta); motion after settling posts
+ * incremental drag deltas. The one remaining error source is the
+ * assumed sensitivity in at_computer_counts_per_pixel() (retail default
+ * 0.4; the profile value is not readable here) -- placement error is
+ * target*(0.4/sens_actual - 1) game pixels. Exactness needs the
+ * crosshair field or the sensitivity field from RE of 0x46AC30; the
+ * probe diagnostic in igi_fixes.c logs what that function is handed. */
+enum { RAW_COMP_IDLE, RAW_COMP_HOMING, RAW_COMP_PLACING, RAW_COMP_SETTLED };
+static int raw_comp_phase;
+static int raw_comp_slams_left;
+static int raw_comp_phase_pumps;
+static int32_t raw_comp_tx, raw_comp_ty;         /* latest finger target, game px */
+static int32_t raw_comp_placed_x, raw_comp_placed_y;
+static float raw_comp_acc_x, raw_comp_acc_y;     /* drag remainder, counts */
+#define RAW_COMP_SLAMS 6
+#define RAW_COMP_SLAM_COUNTS 512   /* 6x512 = 3072 counts/axis total */
+#define RAW_COMP_PHASE_MAX_PUMPS 45
+
+static void raw_comp_post_slam(void)
+{
+    g_mouse.dx -= RAW_COMP_SLAM_COUNTS;
+    g_mouse.dy -= RAW_COMP_SLAM_COUNTS;
+    raw_comp_phase_pumps = 0;
+}
+
+static void raw_comp_post_place(void)
+{
+    float cpp = at_computer_counts_per_pixel();
+    g_mouse.dx += (int32_t)lroundf((float)raw_comp_tx * cpp);
+    g_mouse.dy += (int32_t)lroundf((float)raw_comp_ty * cpp);
+    raw_comp_placed_x = raw_comp_tx;
+    raw_comp_placed_y = raw_comp_ty;
+    raw_comp_phase = RAW_COMP_PLACING;
+    raw_comp_phase_pumps = 0;
+}
+
+/* Advance homing/placement once per pump. A stage advances only when
+ * the game has consumed its delta (g_mouse.dx/dy cleared), except that
+ * extra slams may stack on a timeout -- stacking negative counts is
+ * harmless (the corner clamp absorbs them), while placing on top of an
+ * unconsumed slam would net out and land in the corner, so the
+ * slam->place transition always waits for consumption. */
+static void raw_comp_tick(void)
+{
+    if (raw_comp_phase == RAW_COMP_HOMING) {
+        int consumed = (g_mouse.dx == 0 && g_mouse.dy == 0);
+        if (consumed) {
+            if (--raw_comp_slams_left > 0)
+                raw_comp_post_slam();
+            else
+                raw_comp_post_place();
+        } else if (++raw_comp_phase_pumps >= RAW_COMP_PHASE_MAX_PUMPS &&
+                   raw_comp_slams_left > 1) {
+            raw_comp_slams_left--;
+            raw_comp_post_slam();
+        }
+    } else if (raw_comp_phase == RAW_COMP_PLACING) {
+        if (g_mouse.dx != 0 || g_mouse.dy != 0)
+            return;   /* placement not consumed yet */
+        if (raw_comp_tx != raw_comp_placed_x || raw_comp_ty != raw_comp_placed_y) {
+            /* Finger moved while placing: correct from the placed point. */
+            float cpp = at_computer_counts_per_pixel();
+            g_mouse.dx += (int32_t)lroundf((float)(raw_comp_tx - raw_comp_placed_x) * cpp);
+            g_mouse.dy += (int32_t)lroundf((float)(raw_comp_ty - raw_comp_placed_y) * cpp);
+            raw_comp_placed_x = raw_comp_tx;
+            raw_comp_placed_y = raw_comp_ty;
+            raw_comp_phase_pumps = 0;
+        } else {
+            raw_comp_phase = RAW_COMP_SETTLED;
+        }
+    }
+}
 
 static int raw_menu_active(void)
 {
@@ -1056,48 +1202,118 @@ static int raw_menu_active(void)
     return !pad_in_gameplay();
 }
 
-static void raw_menu_place(float nx, float ny)
+static void raw_menu_place(float nx, float ny, int is_down)
 {
     int dw, dh;
     platform_get_drawable_size(&dw, &dh);
     int32_t gx, gy;
     to_game((int)(nx * (float)dw), (int)(ny * (float)dh), &gx, &gy);
-    /* Relative delta only, like the Vita front touch: the game's menu
-     * cursor moves by relative DirectInput motion, so feed it the
+    if (igi_computer_active()) {
+        /* Homing placement (see the raw_comp_* note above): never anchor
+         * on g_mouse or the menu cursor -- neither is the crosshair. */
+        g_mouse.x = gx;
+        g_mouse.y = gy;
+        if (is_down) {
+            if (raw_menu_button_down) {       /* supersede a held click */
+                pad_mouse_button(0, 0);
+                raw_menu_button_down = 0;
+                raw_click_release_pending = 0;
+            }
+            raw_comp_tx = gx;
+            raw_comp_ty = gy;
+            raw_comp_acc_x = raw_comp_acc_y = 0.0f;
+            raw_comp_slams_left = RAW_COMP_SLAMS;
+            raw_comp_phase = RAW_COMP_HOMING;
+            raw_comp_post_slam();
+        } else if (raw_comp_phase == RAW_COMP_SETTLED) {
+            /* Drag-follow: incremental and anchor-free, remainder kept
+             * so slow drags do not lose sub-count motion. */
+            float cpp = at_computer_counts_per_pixel();
+            raw_comp_acc_x += (float)(gx - raw_comp_tx) * cpp;
+            raw_comp_acc_y += (float)(gy - raw_comp_ty) * cpp;
+            int32_t mx = (int32_t)raw_comp_acc_x, my = (int32_t)raw_comp_acc_y;
+            raw_comp_acc_x -= (float)mx;
+            raw_comp_acc_y -= (float)my;
+            g_mouse.dx += mx;
+            g_mouse.dy += my;
+            raw_comp_tx = gx;
+            raw_comp_ty = gy;
+        } else {
+            raw_comp_tx = gx;   /* retarget; placement uses the latest */
+            raw_comp_ty = gy;
+        }
+        return;
+    }
+    /* Menu: relative delta only, like the Vita front touch: the game's
+     * menu cursor moves by relative DirectInput motion, so feed it the
      * delta from where the cursor is (game cursor + motion not yet
      * read) to the tap point. Do NOT post WM_MOUSEMOVE as well --
-     * posting it double-applies the move and overshoots (that was
-     * the stutter), and do NOT write the cursor directly (the game
-     * overwrites it from its own cursor each tick, so a direct
-     * write is undone and flickers). The Win32 mouse position
-     * (g_mouse) is still set, so a button press lands at the tap
-     * point. */
+     * posting it double-applies the move and overshoots (that was the
+     * stutter), and do NOT write the cursor directly (the game
+     * overwrites it from its own cursor each tick, so a direct write
+     * is undone and flickers). The Win32 mouse position (g_mouse) is
+     * still set, so a button press lands at the tap point. */
+    raw_target_gx = gx;
+    raw_target_gy = gy;
+    raw_target_valid = 1;
+    /* While a previous delta is still unread, do not re-place on
+     * motion: the cursor read is then stale (the game has not moved
+     * the cursor by the pending delta yet, and it scales the motion
+     * it reads), so correcting against it stacks deltas and the
+     * cursor oscillates around the finger -- the hold stutter. The
+     * next motion after the game consumes the delta places from the
+     * cursor's real position, so the cursor tracks the finger in
+     * game-tick steps with no jitter. Finger-down always places. */
+    if (!is_down && (g_mouse.dx != 0 || g_mouse.dy != 0)) {
+        g_mouse.x = gx;
+        g_mouse.y = gy;
+        return;
+    }
     int32_t cx, cy;
-    if (igi_menu_cursor(&cx, &cy)) {
+    int cursor_ok = igi_menu_cursor(&cx, &cy);
+    if (cursor_ok) {
         cx += g_mouse.dx;
         cy += g_mouse.dy;
     } else {
         cx = g_mouse.x;
         cy = g_mouse.y;
     }
-    /* The map computer's crosshair moves by relative COUNTS, not 1:1 game
-     * pixels (retail 0x46AC30: ~1.992 counts per game pixel at the retail
-     * default sensitivity 0.4). The raw bridge posted game-pixel deltas as
-     * counts, so the crosshair only moved ~half the distance to the tap
-     * and never followed it. Scale the computer's delta by the
-     * counts-per-pixel; the menu cursor stays 1:1 (Ray confirmed menus
-     * work). The absolute position (g_mouse.x/y) is still the tap point,
-     * so the click lands there once the cursor arrives. */
-    if (igi_computer_active()) {
-        float cpp = at_computer_counts_per_pixel();
-        g_mouse.dx += (int32_t)((float)(gx - cx) * cpp);
-        g_mouse.dy += (int32_t)((float)(gy - cy) * cpp);
-    } else {
-        g_mouse.dx += gx - cx;
-        g_mouse.dy += gy - cy;
+    if (is_down) {
+        float sx, sy, ox, oy;
+        render_backend_menu_transform(&sx, &sy, &ox, &oy);
+        rt_log("touch: RAW menu place gx=%d gy=%d cursor_ok=%d cursor=%d,%d pending=%d,%d scale=%.3f,%.3f off=%.1f,%.1f",
+               gx, gy, cursor_ok, cx, cy, g_mouse.dx, g_mouse.dy, sx, sy, ox, oy);
     }
+    g_mouse.dx += gx - cx;
+    g_mouse.dy += gy - cy;
     g_mouse.x = gx;
     g_mouse.y = gy;
+}
+
+/* Menu cursor servo, once per pump while the raw finger is held: after
+ * the game consumes a placed delta, re-feed the residual to the finger
+ * target. The menu scales the motion it reads by an unproven gain k;
+ * a single full-gap delta lands at k*gap, and without re-feeding a
+ * held-still finger never corrects (no motion events arrive). Residual
+ * re-feed on consumption converges for any 0<k<2, relative-delta only,
+ * no WM_MOUSEMOVE, no direct cursor write. Gated to the owning finger
+ * being down so it can never steer after release or against a mouse. */
+static void raw_menu_service(void)
+{
+    if (raw_finger_id < 0 || !raw_target_valid || igi_computer_active())
+        return;
+    if (g_mouse.dx != 0 || g_mouse.dy != 0)
+        return;   /* previous delta not consumed yet */
+    int32_t cx, cy;
+    if (!igi_menu_cursor(&cx, &cy))
+        return;
+    int32_t ex = raw_target_gx - cx, ey = raw_target_gy - cy;
+    if (ex >= -1 && ex <= 1 && ey >= -1 && ey <= 1)
+        return;   /* on target (1 game px deadband) */
+    g_mouse.dx += ex;
+    g_mouse.dy += ey;
+    g_mouse.x = raw_target_gx;
+    g_mouse.y = raw_target_gy;
 }
 
 /* 1 when a normalised touch point (nx, ny) lands on the Map button's
@@ -1183,6 +1399,9 @@ static void front_touch(void)
      * its touch, so nothing sticks and the new mode starts fresh. */
     static int last_mode = -1;
     if (mode != last_mode) {
+        rt_log("touch: mode %d->%d menu_open=%d computer=%d pad_gp=%d raw_down=%d",
+               last_mode, mode, menu_open, computer, pad_in_gameplay(),
+               raw_menu_button_down);
         if (at_mouse_button_held())
             pad_mouse_button(0, 0);
         if (raw_menu_button_down) {
@@ -1193,6 +1412,9 @@ static void front_touch(void)
          * closed under it): it must never fire into the new mode. */
         raw_click_pending = 0;
         raw_click_release_pending = 0;
+        raw_comp_phase = RAW_COMP_IDLE;
+        raw_finger_id = -1;
+        raw_target_valid = 0;
         /* A held stick direction dies too: vstick_want keeps its last
          * gameplay value otherwise (at_poll stops running in mode 0),
          * and the direction would stay pressed into the menu. */
@@ -1214,16 +1436,31 @@ static void front_touch(void)
             raw_menu_button_down = 0;
         }
     }
+    raw_comp_tick();
+    if (mode == 0)
+        raw_menu_service();
     if (raw_click_pending) {
         raw_click_pumps++;
         int delta_read = (g_mouse.dx == 0 && g_mouse.dy == 0);
-        if ((delta_read && raw_click_pumps >= RAW_CLICK_MIN_PUMPS) ||
+        if ((raw_comp_phase == RAW_COMP_SETTLED && delta_read &&
+             raw_click_pumps >= RAW_CLICK_MIN_PUMPS) ||
             raw_click_pumps >= RAW_CLICK_MAX_PUMPS) {
             pad_mouse_button(0, 1);
             raw_menu_button_down = 1;
             raw_click_pending = 0;
             rt_log("touch: RAW computer click fired pumps=%d delta_read=%d",
                    raw_click_pumps, delta_read);
+            /* Servo diagnostic: does WINDOW_MOUSE secretly track the
+             * crosshair? Values settling near tx,ty after placement
+             * would mean a position read exists; ok=0 or stale values
+             * confirm it does not (see the raw_comp_* note). */
+            {
+                int32_t mcx = -1, mcy = -1;
+                int mc_ok = igi_menu_cursor(&mcx, &mcy);
+                rt_log("touch: RAW computer diag tx=%d ty=%d phase=%d menu_cursor ok=%d %d,%d g_mouse=%d,%d",
+                       raw_comp_tx, raw_comp_ty, raw_comp_phase, mc_ok, mcx, mcy,
+                       g_mouse.x, g_mouse.y);
+            }
             if (!raw_click_finger_down)
                 raw_click_release_pending = RAW_CLICK_HOLD_PUMPS;
         }
@@ -1430,8 +1667,13 @@ static void handle_event(const SDL_Event *e)
             rt_log("touch: RAW computer Map button down");
             break;
         }
-        if (raw_menu_active()) {
-            raw_menu_place(e->tfinger.x, e->tfinger.y);
+        if (raw_menu_active() &&
+            (raw_finger_id < 0 || raw_finger_id == e->tfinger.fingerId)) {
+            /* One finger owns the raw pointer: a second finger/palm
+             * must not teleport the cursor or re-press the button
+             * while the first holds it. */
+            raw_finger_id = e->tfinger.fingerId;
+            raw_menu_place(e->tfinger.x, e->tfinger.y, 1);
             if (igi_computer_active()) {
                 /* Defer the click until the cursor has moved to the tap
                  * point (see the raw_click_* state above): clicking now
@@ -1454,18 +1696,22 @@ static void handle_event(const SDL_Event *e)
         platform_get_drawable_size(&dw, &dh);
         at_finger_move(e->tfinger.fingerId, e->tfinger.x, e->tfinger.y, dw, dh);
         rt_log("touch: FINGERMOTION id=%lld x=%.3f y=%.3f", (long long)e->tfinger.fingerId, e->tfinger.x, e->tfinger.y);
-        if (raw_menu_active())
-            raw_menu_place(e->tfinger.x, e->tfinger.y);
+        if (raw_menu_active() && raw_finger_id == e->tfinger.fingerId)
+            raw_menu_place(e->tfinger.x, e->tfinger.y, 0);
         break;
     }
     case SDL_FINGERUP:
         at_finger_up(e->tfinger.fingerId);
         rt_log("touch: FINGERUP id=%lld", (long long)e->tfinger.fingerId);
-        if (raw_click_pending)
-            raw_click_finger_down = 0;   /* the deferred click still fires on schedule */
-        if (raw_menu_button_down) {
-            pad_mouse_button(0, 0);
-            raw_menu_button_down = 0;
+        if (raw_finger_id == e->tfinger.fingerId) {
+            if (raw_click_pending)
+                raw_click_finger_down = 0;   /* the deferred click still fires on schedule */
+            if (raw_menu_button_down) {
+                pad_mouse_button(0, 0);
+                raw_menu_button_down = 0;
+            }
+            raw_finger_id = -1;
+            raw_target_valid = 0;
         }
         break;
     case SDL_WINDOWEVENT:

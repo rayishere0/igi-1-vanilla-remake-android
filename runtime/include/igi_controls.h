@@ -129,6 +129,12 @@ uint8_t igi_action_key(uint32_t action);
 /* Press (down = 1) or release (down = 0) the key igi_action_key resolves for
  * `action`. No-op (logged once) when the action has no keyboard binding. */
 void igi_action_press(uint32_t action, int down);
+/* Mouse/wheel fallback for an action with no keyboard key: reads the
+ * live binding and decodes it by its key-table name. Returns 1 and sets
+ * exactly one of *wheel_delta (+/-120) / *mouse_button (0/1/2), else 0. */
+int igi_action_mouse_fallback(uint32_t action, int *wheel_delta, int *mouse_button);
+/* One-time live action-table/binding dump to logcat (diagnostic). */
+void igi_controls_dump_once(void);
 /* Press/release one on-screen button's action (the table above). */
 void igi_button_action(IgiButtonAction button, int down);
 
