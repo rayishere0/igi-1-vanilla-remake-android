@@ -170,6 +170,7 @@ typedef struct OnscreenButton {
     uint8_t ring;       /* Android: draw the circle outline/disc (0 = bare icon/text) */
     char text[32];      /* Android text label ("17 / 49", "SKIP"), "" = none */
     float kx, ky;       /* Android joystick knob offset from the button centre, px */
+    float alpha;        /* Opacity multiplier 0.1 .. 1.0 */
 } OnscreenButton;
 typedef struct ButtonsCmd {
     int n;

@@ -39,7 +39,7 @@
 
 /* ---- saved overrides (fractions; d = diameter fraction, 0 = text-sized) ---- */
 
-static float ov_cx[CUST_MAX_BUTTONS], ov_cy[CUST_MAX_BUTTONS], ov_d[CUST_MAX_BUTTONS];
+static float ov_cx[CUST_MAX_BUTTONS], ov_cy[CUST_MAX_BUTTONS], ov_d[CUST_MAX_BUTTONS], ov_alpha[CUST_MAX_BUTTONS];
 static uint8_t ov_has[CUST_MAX_BUTTONS];
 static int ov_loaded;
 
@@ -65,6 +65,8 @@ void android_customize_load(void)
     if (ov_loaded)
         return;
     ov_loaded = 1;
+    for (int i = 0; i < CUST_MAX_BUTTONS; i++)
+        ov_alpha[i] = 1.0f;
     const char *path = android_controls_path();
     if (!path)
         return;
@@ -78,8 +80,9 @@ void android_customize_load(void)
     while (fgets(line, sizeof(line), f)) {
         /* Comment and blank lines fail the sscanf and are skipped. */
         char name[32];
-        float cx, cy, d;
-        if (sscanf(line, "%31s %f %f %f", name, &cx, &cy, &d) != 4)
+        float cx, cy, d, alpha = 1.0f;
+        int m = sscanf(line, "%31s %f %f %f %f", name, &cx, &cy, &d, &alpha);
+        if (m < 4)
             continue;
         int id = android_button_id_by_name(name);
         if (id < 0 || id >= CUST_MAX_BUTTONS) {
@@ -92,9 +95,12 @@ void android_customize_load(void)
             bad++;
             continue;
         }
+        if (alpha < 0.10f) alpha = 0.10f;
+        if (alpha > 1.00f) alpha = 1.00f;
         ov_cx[id] = cx;
         ov_cy[id] = cy;
         ov_d[id] = d;
+        ov_alpha[id] = alpha;
         ov_has[id] = 1;
         n++;
     }
@@ -116,7 +122,7 @@ static void save(void)
         rt_log("customise: cannot write %s", path);
         return;
     }
-    fputs("# Custom touch-button layout: NAME cx cy d\n"
+    fputs("# Custom touch-button layout: NAME cx cy d alpha\n"
           "# cx/cy are centre fractions of drawable width/height; d is the diameter\n"
           "# as a fraction of drawable height (0 = text-sized, e.g. Map).\n", f);
     int n = android_button_count();
@@ -124,15 +130,16 @@ static void save(void)
         const char *name = android_button_name(i);
         if (!name)
             continue;   /* unnamed (AB_SKIP until its name lands): not persisted */
-        float cx, cy, d;
+        float cx, cy, d, alpha = 1.0f;
         if (ov_has[i]) {
             cx = ov_cx[i];
             cy = ov_cy[i];
             d = ov_d[i];
+            alpha = ov_alpha[i];
         } else {
             android_button_default(i, &cx, &cy, &d);
         }
-        fprintf(f, "%s %.4f %.4f %.4f\n", name, cx, cy, d);
+        fprintf(f, "%s %.4f %.4f %.4f %.2f\n", name, cx, cy, d, alpha);
     }
     fclose(f);
     rt_log("customise: layout saved to %s", path);
@@ -176,6 +183,8 @@ void android_customize_close(int save_now)
 void android_customize_reset(void)
 {
     memset(ov_has, 0, sizeof(ov_has));
+    for (int i = 0; i < CUST_MAX_BUTTONS; i++)
+        ov_alpha[i] = 1.0f;
     grabbed = -1;
     grab_finger = -1;
     pinching = 0;
@@ -186,17 +195,39 @@ void android_customize_reset(void)
     rt_log("customise: layout reset to defaults");
 }
 
-int android_customize_override(int id, float *cx, float *cy, float *d)
+int android_customize_override(int id, float *cx, float *cy, float *d, float *alpha)
 {
-    if (id < 0 || id >= CUST_MAX_BUTTONS || !ov_has[id])
+    if (id < 0 || id >= CUST_MAX_BUTTONS || !ov_has[id]) {
+        if (alpha)
+            *alpha = 1.0f;
         return 0;
+    }
     if (cx)
         *cx = ov_cx[id];
     if (cy)
         *cy = ov_cy[id];
     if (d)
         *d = ov_d[id];
+    if (alpha)
+        *alpha = ov_alpha[id] > 0.0f ? ov_alpha[id] : 1.0f;
     return 1;
+}
+
+void android_customize_set_alpha(int id, float alpha)
+{
+    if (id < 0 || id >= CUST_MAX_BUTTONS)
+        return;
+    if (!ov_has[id]) {
+        float dcx, dcy, dd;
+        android_button_default(id, &dcx, &dcy, &dd);
+        ov_cx[id] = dcx;
+        ov_cy[id] = dcy;
+        ov_d[id] = dd;
+    }
+    if (alpha < 0.10f) alpha = 0.10f;
+    if (alpha > 1.00f) alpha = 1.00f;
+    ov_alpha[id] = alpha;
+    ov_has[id] = 1;
 }
 
 int android_customize_is_grabbed(int id)
@@ -274,6 +305,96 @@ void android_customize_poll(int dw, int dh)
     for (int i = 0; i < t.n; i++)
         if (t.r[i].released)
             forget_ignored(t.r[i].id);
+
+    /* --- check top bar overlay buttons --- */
+    float bar_y = (float)dh * 0.03f;
+    float btn_w = (float)dh * 0.14f;
+    float btn_h = (float)dh * 0.07f;
+    float start_x = (float)dw * 0.5f - btn_w * 3.3f;
+    float spacing = (float)dh * 0.02f;
+
+    for (int i = 0; i < t.n; i++) {
+        if (!t.r[i].released || is_ignored(t.r[i].id))
+            continue;
+        float fx = (float)t.r[i].x, fy = (float)t.r[i].y;
+        if (fy >= bar_y && fy <= bar_y + btn_h) {
+            for (int k = 0; k < 6; k++) {
+                float bx0 = start_x + (float)k * (btn_w + spacing);
+                float bx1 = bx0 + btn_w;
+                if (fx >= bx0 && fx <= bx1) {
+                    if (k == 0) { /* DONE */
+                        android_customize_close(1);
+                        return;
+                    }
+                    if (k == 1) { /* RESET */
+                        android_customize_reset();
+                        return;
+                    }
+                    if (k == 2) { /* SIZE- */
+                        if (grabbed >= 0) {
+                            float dcx, dcy, dd;
+                            android_button_default(grabbed, &dcx, &dcy, &dd);
+                            float cd = ov_has[grabbed] ? ov_d[grabbed] : dd;
+                            ov_d[grabbed] = fmaxf(CUST_D_MIN, cd - 0.02f);
+                            if (!ov_has[grabbed]) store_centre(grabbed, dcx, dcy);
+                        } else {
+                            for (int id = 0; id < CUST_MAX_BUTTONS; id++) {
+                                float dcx, dcy, dd;
+                                android_button_default(id, &dcx, &dcy, &dd);
+                                float cd = ov_has[id] ? ov_d[id] : dd;
+                                if (dd > 0.0f) {
+                                    ov_d[id] = fmaxf(CUST_D_MIN, cd - 0.02f);
+                                    if (!ov_has[id]) store_centre(id, dcx, dcy);
+                                }
+                            }
+                        }
+                    }
+                    if (k == 3) { /* SIZE+ */
+                        if (grabbed >= 0) {
+                            float dcx, dcy, dd;
+                            android_button_default(grabbed, &dcx, &dcy, &dd);
+                            float cd = ov_has[grabbed] ? ov_d[grabbed] : dd;
+                            ov_d[grabbed] = fminf(CUST_D_MAX, cd + 0.02f);
+                            if (!ov_has[grabbed]) store_centre(grabbed, dcx, dcy);
+                        } else {
+                            for (int id = 0; id < CUST_MAX_BUTTONS; id++) {
+                                float dcx, dcy, dd;
+                                android_button_default(id, &dcx, &dcy, &dd);
+                                float cd = ov_has[id] ? ov_d[id] : dd;
+                                if (dd > 0.0f) {
+                                    ov_d[id] = fminf(CUST_D_MAX, cd + 0.02f);
+                                    if (!ov_has[id]) store_centre(id, dcx, dcy);
+                                }
+                            }
+                        }
+                    }
+                    if (k == 4) { /* ALPHA- */
+                        if (grabbed >= 0) {
+                            float ca = ov_has[grabbed] ? ov_alpha[grabbed] : 1.0f;
+                            android_customize_set_alpha(grabbed, ca - 0.15f);
+                        } else {
+                            for (int id = 0; id < CUST_MAX_BUTTONS; id++) {
+                                float ca = ov_has[id] ? ov_alpha[id] : 1.0f;
+                                android_customize_set_alpha(id, ca - 0.15f);
+                            }
+                        }
+                    }
+                    if (k == 5) { /* ALPHA+ */
+                        if (grabbed >= 0) {
+                            float ca = ov_has[grabbed] ? ov_alpha[grabbed] : 1.0f;
+                            android_customize_set_alpha(grabbed, ca + 0.15f);
+                        } else {
+                            for (int id = 0; id < CUST_MAX_BUTTONS; id++) {
+                                float ca = ov_has[id] ? ov_alpha[id] : 1.0f;
+                                android_customize_set_alpha(id, ca - 0.15f);
+                            }
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+    }
 
     /* --- pinch resize: the grabbed button's diameter follows the spacing --- */
     if (pinching) {

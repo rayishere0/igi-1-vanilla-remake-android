@@ -604,7 +604,7 @@ static void android_buttons_layout(void)
          * diameter only applies to buttons that have one (a text button
          * such as "Map" stays text-sized). */
         float ocx, ocy, od;
-        if (android_customize_override(i, &ocx, &ocy, &od)) {
+        if (android_customize_override(i, &ocx, &ocy, &od, NULL)) {
             cx = ocx * (float)dw;
             cy = ocy * (float)dh;
             if (d->d > 0.0f && od > 0.0f)
@@ -861,6 +861,9 @@ static void android_button_to_cmd(int id, OnscreenButton *b)
     b->ring = d->ring;
     if (d->text)
         strncpy(b->text, d->text, sizeof(b->text) - 1);
+    float alpha = 1.0f;
+    android_customize_override(id, NULL, NULL, NULL, &alpha);
+    b->alpha = alpha;
     if (id == AB_STICK) {
         b->kx = android_stick_kx;
         b->ky = android_stick_ky;
@@ -894,6 +897,28 @@ void platform_android_draw_overlays(void)
             continue;
         android_button_to_cmd(i, &c.b[c.n]);
         c.n++;
+    }
+    if (android_customize_active() && c.n + 6 <= BUTTONS_MAX) {
+        int dw, dh;
+        platform_get_drawable_size(&dw, &dh);
+        float bar_y = (float)dh * 0.03f;
+        float btn_w = (float)dh * 0.14f;
+        float btn_h = (float)dh * 0.07f;
+        float start_x = (float)dw * 0.5f - btn_w * 3.3f;
+        float spacing = (float)dh * 0.02f;
+        const char *labels[6] = { "DONE", "RESET", "SIZE-", "SIZE+", "ALPHA-", "ALPHA+" };
+        for (int k = 0; k < 6; k++) {
+            OnscreenButton *b = &c.b[c.n++];
+            memset(b, 0, sizeof(*b));
+            b->x = start_x + (float)k * (btn_w + spacing);
+            b->y = bar_y;
+            b->w = btn_w;
+            b->h = btn_h;
+            b->style = 1;
+            b->pill = 1;
+            b->alpha = 1.0f;
+            strncpy(b->text, labels[k], sizeof(b->text) - 1);
+        }
     }
     if (c.n > 0)
         render_onscreen_buttons(&c);

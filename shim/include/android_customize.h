@@ -63,9 +63,10 @@ void android_customize_close(int save);
 /* Restore the built-in defaults now (snaps the layout back at once) and
  * delete controls_layout.cfg. Safe to call while customising or not. */
 void android_customize_reset(void);
-/* The saved override for a button (centre fractions, diameter fraction), or
+/* The saved override for a button (centre fractions, diameter fraction, alpha), or
  * 0 when there is none and the caller should use the defaults. */
-int android_customize_override(int id, float *cx, float *cy, float *d);
+int android_customize_override(int id, float *cx, float *cy, float *d, float *alpha);
+void android_customize_set_alpha(int id, float alpha);
 /* 1 while this button is the one being dragged (its pressed highlight). */
 int android_customize_is_grabbed(int id);
 /* One pump while customise mode is active: grab / drag / pinch-resize from

@@ -668,7 +668,7 @@ static void d3d_depth_range(float minz, float maxz)
  * Vita it stays in the fitted rect). */
 static int draw_is_full_target(const DrawCmd *d)
 {
-    if (!d->L.pretransformed || d->A.vbo != 0 || d->L.pos_size != 4 || d->nv == 0 || !d->A.pos)
+    if (!d->L.pretransformed || d->L.pos_size != 4 || d->nv == 0 || !d->A.pos)
         return 0;
     if (B.rt_w <= 0 || B.rt_h <= 0)
         return 0;
@@ -2050,230 +2050,133 @@ void bk_buttons(const void *p)
     }
     int g3_n = btn_count - g3_first;
 
-    /* Groups 4d: Android translucent green circular discs (0 idle, 1 lit, 2 pressed). */
-    int g4d_first[3], g4d_n[3];
-    for (int pass = 0; pass < 3; pass++) {
-        g4d_first[pass] = btn_count;
-        for (int i = 0; i < c->n; i++) {
-            const OnscreenButton *b = &c->b[i];
-            int st = b->pressed ? 2 : (b->lit ? 1 : 0);
-            if (!b->style || st != pass)
-                continue;
-            if (!b->ring || b->icon == AND_ICON_NONE || b->icon == AND_ICON_STICK)
-                continue;
-            btn_circle_fill(b->x + b->w * 0.5f, b->y + b->h * 0.5f, b->w * 0.5f);
-        }
-        g4d_n[pass] = btn_count - g4d_first[pass];
-    }
-    /* Groups 4r: Android circle borders / pill outlines (0 idle, 1 lit, 2 pressed). */
-    int g4r_first[3], g4r_n[3];
-    for (int pass = 0; pass < 3; pass++) {
-        g4r_first[pass] = btn_count;
-        for (int i = 0; i < c->n; i++) {
-            const OnscreenButton *b = &c->b[i];
-            int st = b->pressed ? 2 : (b->lit ? 1 : 0);
-            if (!b->style || st != pass)
-                continue;
-            float cx = b->x + b->w * 0.5f, cy = b->y + b->h * 0.5f;
-            if (b->icon != AND_ICON_NONE && b->icon != AND_ICON_STICK && b->ring) {
-                float rw = (b->icon == AND_ICON_BULLET) ? abw * 1.45f : abw;
-                btn_circle_outline(cx, cy, b->w * 0.5f, rw);
-                if (pass == 1)
-                    btn_circle_outline(cx, cy, b->w * 0.5f + rw * 1.5f, rw * 0.8f);
-            } else if (b->icon == AND_ICON_NONE && b->pill) {
-                float x0 = b->x, y0 = b->y, x1 = b->x + b->w, y1 = b->y + b->h;
-                btn_quad(x0, y0, x1, y0 + abw);
-                btn_quad(x0, y1 - abw, x1, y1);
-                btn_quad(x0, y0, x0 + abw, y1);
-                btn_quad(x1 - abw, y0, x1, y1);
-            }
-        }
-        g4r_n[pass] = btn_count - g4r_first[pass];
-    }
-    /* Groups 4i: Android icons (0 idle, 1 lit, 2 pressed). */
-    int g4i_first[3], g4i_n[3];
-    for (int pass = 0; pass < 3; pass++) {
-        g4i_first[pass] = btn_count;
-        for (int i = 0; i < c->n; i++) {
-            const OnscreenButton *b = &c->b[i];
-            int st = b->pressed ? 2 : (b->lit ? 1 : 0);
-            if (!b->style || st != pass)
-                continue;
-            if (b->icon != AND_ICON_NONE && b->icon != AND_ICON_STICK) {
-                float cx = b->x + b->w * 0.5f, cy = b->y + b->h * 0.5f;
-                /* If both an icon and label text sit in the same slot (e.g.
-                 * weapon switcher), shift the icon slightly above center. */
-                float icy = b->text[0] ? cy - b->h * 0.16f : cy;
-                float isz = b->text[0] ? b->w * 0.72f : b->w;
-                btn_icon(b->icon, cx, icy, isz, px, b->kx, b->ky);
-            }
-        }
-        g4i_n[pass] = btn_count - g4i_first[pass];
-    }
-    /* Group 5: Android text labels (ammo "17 / 49", "SKIP"), bright IGI green. */
-    int g5_first = btn_count;
+    /* Android buttons (style 1) */
     for (int i = 0; i < c->n; i++) {
         const OnscreenButton *b = &c->b[i];
-        if (!b->style || !b->text[0])
+        if (!b->style)
             continue;
-        float tpx = b->icon != AND_ICON_NONE ? px * 0.78f : px;
-        float tw = btn_text_w(b->text, tpx);
-        float tx = b->x + (b->w - tw) * 0.5f;
-        float ty = (b->icon != AND_ICON_NONE)
-                 ? (b->y + b->h * 0.72f - 2.5f * tpx)
-                 : (b->y + (b->h - 5.0f * tpx) * 0.5f);
-        btn_text(b->text, tx, ty, tpx);
-    }
-    int g5_n = btn_count - g5_first;
-    /* Groups 6d/6/8/8r: PlayIGI translucent green stick disc, ring, knob fill, knob border. */
-    int g6d_first = btn_count;
-    for (int i = 0; i < c->n; i++) {
-        const OnscreenButton *b = &c->b[i];
-        if (!b->style || b->icon != AND_ICON_STICK)
-            continue;
-        btn_circle_fill(b->x + b->w * 0.5f, b->y + b->h * 0.5f, b->w * 0.5f);
-    }
-    int g6d_n = btn_count - g6d_first;
-    int g6_first = btn_count;
-    for (int i = 0; i < c->n; i++) {
-        const OnscreenButton *b = &c->b[i];
-        if (!b->style || b->icon != AND_ICON_STICK)
-            continue;
-        btn_circle_outline(b->x + b->w * 0.5f, b->y + b->h * 0.5f, b->w * 0.5f, abw);
-    }
-    int g6_n = btn_count - g6_first;
-    int g8_first = btn_count;
-    for (int i = 0; i < c->n; i++) {
-        const OnscreenButton *b = &c->b[i];
-        if (!b->style || b->icon != AND_ICON_STICK)
-            continue;
-        btn_circle_fill(b->x + b->w * 0.5f + b->kx, b->y + b->h * 0.5f + b->ky,
-                        b->w * 0.5f * (12.0f / 26.0f));
-    }
-    int g8_n = btn_count - g8_first;
-    int g8r_first = btn_count;
-    for (int i = 0; i < c->n; i++) {
-        const OnscreenButton *b = &c->b[i];
-        if (!b->style || b->icon != AND_ICON_STICK)
-            continue;
-        btn_circle_outline(b->x + b->w * 0.5f + b->kx, b->y + b->h * 0.5f + b->ky,
-                           b->w * 0.5f * (12.0f / 26.0f), abw);
-    }
-    int g8r_n = btn_count - g8r_first;
+        float ba = (b->alpha > 0.05f) ? b->alpha : 1.0f;
+        int st = b->pressed ? 2 : (b->lit ? 1 : 0);
+        float cx = b->x + b->w * 0.5f, cy = b->y + b->h * 0.5f;
 
-    glEnableClientState(GL_VERTEX_ARRAY);
-    if (g1_n) {
-        glVertexPointer(2, GL_FLOAT, 0, &btn_verts[g1_first * 2]);
-        ptr_cache_reset();
-        glColor4f(0.08f, 0.08f, 0.10f, 0.42f);
-        glDrawArrays(GL_TRIANGLES, 0, g1_n);
-    }
-    if (g2_n[0]) {
-        glVertexPointer(2, GL_FLOAT, 0, &btn_verts[g2_first[0] * 2]);
-        ptr_cache_reset();
-        glColor4f(0.9f, 0.9f, 0.9f, 0.6f);
-        glDrawArrays(GL_TRIANGLES, 0, g2_n[0]);
-    }
-    if (g2_n[1]) {
-        glVertexPointer(2, GL_FLOAT, 0, &btn_verts[g2_first[1] * 2]);
-        ptr_cache_reset();
-        glColor4f(1.0f, 0.9f, 0.2f, 0.95f);
-        glDrawArrays(GL_TRIANGLES, 0, g2_n[1]);
-    }
-    if (g3_n) {
-        glVertexPointer(2, GL_FLOAT, 0, &btn_verts[g3_first * 2]);
-        ptr_cache_reset();
-        glColor4f(1.0f, 1.0f, 1.0f, 0.95f);
-        glDrawArrays(GL_TRIANGLES, 0, g3_n);
-    }
-    /* PlayIGI button discs (#003c0038 idle, #00aa0066 lit, #00a00073 pressed) */
-    if (g4d_n[0]) {
-        glVertexPointer(2, GL_FLOAT, 0, &btn_verts[g4d_first[0] * 2]);
-        ptr_cache_reset();
-        glColor4f(0.0f, 0.235f, 0.0f, 0.22f);
-        glDrawArrays(GL_TRIANGLES, 0, g4d_n[0]);
-    }
-    if (g4d_n[1]) {
-        glVertexPointer(2, GL_FLOAT, 0, &btn_verts[g4d_first[1] * 2]);
-        ptr_cache_reset();
-        glColor4f(0.0f, 0.667f, 0.0f, 0.40f);
-        glDrawArrays(GL_TRIANGLES, 0, g4d_n[1]);
-    }
-    if (g4d_n[2]) {
-        glVertexPointer(2, GL_FLOAT, 0, &btn_verts[g4d_first[2] * 2]);
-        ptr_cache_reset();
-        glColor4f(0.0f, 0.627f, 0.0f, 0.45f);
-        glDrawArrays(GL_TRIANGLES, 0, g4d_n[2]);
-    }
-    /* PlayIGI circle outlines (#00c8008c idle, #8cff8c lit, #78ff78e6 pressed) */
-    if (g4r_n[0]) {
-        glVertexPointer(2, GL_FLOAT, 0, &btn_verts[g4r_first[0] * 2]);
-        ptr_cache_reset();
-        glColor4f(0.0f, 0.784f, 0.0f, 0.55f);
-        glDrawArrays(GL_TRIANGLES, 0, g4r_n[0]);
-    }
-    if (g4r_n[1]) {
-        glVertexPointer(2, GL_FLOAT, 0, &btn_verts[g4r_first[1] * 2]);
-        ptr_cache_reset();
-        glColor4f(0.549f, 1.0f, 0.549f, 0.95f);
-        glDrawArrays(GL_TRIANGLES, 0, g4r_n[1]);
-    }
-    if (g4r_n[2]) {
-        glVertexPointer(2, GL_FLOAT, 0, &btn_verts[g4r_first[2] * 2]);
-        ptr_cache_reset();
-        glColor4f(0.471f, 1.0f, 0.471f, 0.90f);
-        glDrawArrays(GL_TRIANGLES, 0, g4r_n[2]);
-    }
-    /* PlayIGI icons (#6eff6ed9 idle, #ffffff lit, #dfffdf pressed) */
-    if (g4i_n[0]) {
-        glVertexPointer(2, GL_FLOAT, 0, &btn_verts[g4i_first[0] * 2]);
-        ptr_cache_reset();
-        glColor4f(0.431f, 1.0f, 0.431f, 0.85f);
-        glDrawArrays(GL_TRIANGLES, 0, g4i_n[0]);
-    }
-    if (g4i_n[1]) {
-        glVertexPointer(2, GL_FLOAT, 0, &btn_verts[g4i_first[1] * 2]);
-        ptr_cache_reset();
-        glColor4f(1.0f, 1.0f, 1.0f, 1.0f);
-        glDrawArrays(GL_TRIANGLES, 0, g4i_n[1]);
-    }
-    if (g4i_n[2]) {
-        glVertexPointer(2, GL_FLOAT, 0, &btn_verts[g4i_first[2] * 2]);
-        ptr_cache_reset();
-        glColor4f(0.875f, 1.0f, 0.875f, 1.0f);
-        glDrawArrays(GL_TRIANGLES, 0, g4i_n[2]);
-    }
-    /* PlayIGI text labels (#6eff6ef2) */
-    if (g5_n) {
-        glVertexPointer(2, GL_FLOAT, 0, &btn_verts[g5_first * 2]);
-        ptr_cache_reset();
-        glColor4f(0.431f, 1.0f, 0.431f, 0.95f);
-        glDrawArrays(GL_TRIANGLES, 0, g5_n);
-    }
-    /* PlayIGI stick (#003c001f disc, #00c80059 ring, #008c0059 knob + #6eff6ecc ring) */
-    if (g6d_n) {
-        glVertexPointer(2, GL_FLOAT, 0, &btn_verts[g6d_first * 2]);
-        ptr_cache_reset();
-        glColor4f(0.0f, 0.235f, 0.0f, 0.12f);
-        glDrawArrays(GL_TRIANGLES, 0, g6d_n);
-    }
-    if (g6_n) {
-        glVertexPointer(2, GL_FLOAT, 0, &btn_verts[g6_first * 2]);
-        ptr_cache_reset();
-        glColor4f(0.0f, 0.784f, 0.0f, 0.45f);
-        glDrawArrays(GL_TRIANGLES, 0, g6_n);
-    }
-    if (g8_n) {
-        glVertexPointer(2, GL_FLOAT, 0, &btn_verts[g8_first * 2]);
-        ptr_cache_reset();
-        glColor4f(0.0f, 0.549f, 0.0f, 0.35f);
-        glDrawArrays(GL_TRIANGLES, 0, g8_n);
-    }
-    if (g8r_n) {
-        glVertexPointer(2, GL_FLOAT, 0, &btn_verts[g8r_first * 2]);
-        ptr_cache_reset();
-        glColor4f(0.431f, 1.0f, 0.431f, 0.80f);
-        glDrawArrays(GL_TRIANGLES, 0, g8r_n);
+        /* Disc */
+        if (b->ring && b->icon != AND_ICON_NONE && b->icon != AND_ICON_STICK) {
+            int v0 = btn_count;
+            btn_circle_fill(cx, cy, b->w * 0.5f);
+            int vn = btn_count - v0;
+            if (vn > 0) {
+                glVertexPointer(2, GL_FLOAT, 0, &btn_verts[v0 * 2]);
+                ptr_cache_reset();
+                float disc_a = (st == 2 ? 0.45f : (st == 1 ? 0.40f : 0.22f)) * ba;
+                glColor4f(0.0f, st == 1 ? 0.667f : 0.235f, 0.0f, disc_a);
+                glDrawArrays(GL_TRIANGLES, 0, vn);
+            }
+        }
+        /* Ring / Outline */
+        if (b->icon != AND_ICON_NONE && b->icon != AND_ICON_STICK && b->ring) {
+            int v0 = btn_count;
+            float rw = (b->icon == AND_ICON_BULLET) ? abw * 1.45f : abw;
+            btn_circle_outline(cx, cy, b->w * 0.5f, rw);
+            if (st == 1)
+                btn_circle_outline(cx, cy, b->w * 0.5f + rw * 1.5f, rw * 0.8f);
+            int vn = btn_count - v0;
+            if (vn > 0) {
+                glVertexPointer(2, GL_FLOAT, 0, &btn_verts[v0 * 2]);
+                ptr_cache_reset();
+                float ring_a = (st == 2 ? 0.90f : (st == 1 ? 0.95f : 0.55f)) * ba;
+                glColor4f(st == 1 ? 0.549f : 0.0f, st == 1 ? 1.0f : 0.784f, st == 1 ? 0.549f : 0.0f, ring_a);
+                glDrawArrays(GL_TRIANGLES, 0, vn);
+            }
+        } else if (b->icon == AND_ICON_NONE && b->pill) {
+            int v0 = btn_count;
+            float x0 = b->x, y0 = b->y, x1 = b->x + b->w, y1 = b->y + b->h;
+            btn_quad(x0, y0, x1, y0 + abw);
+            btn_quad(x0, y1 - abw, x1, y1);
+            btn_quad(x0, y0, x0 + abw, y1);
+            btn_quad(x1 - abw, y0, x1, y1);
+            int vn = btn_count - v0;
+            if (vn > 0) {
+                glVertexPointer(2, GL_FLOAT, 0, &btn_verts[v0 * 2]);
+                ptr_cache_reset();
+                glColor4f(0.0f, 0.784f, 0.0f, 0.55f * ba);
+                glDrawArrays(GL_TRIANGLES, 0, vn);
+            }
+        }
+        /* Icon */
+        if (b->icon != AND_ICON_NONE && b->icon != AND_ICON_STICK) {
+            int v0 = btn_count;
+            float icy = b->text[0] ? cy - b->h * 0.16f : cy;
+            float isz = b->text[0] ? b->w * 0.72f : b->w;
+            btn_icon(b->icon, cx, icy, isz, px, b->kx, b->ky);
+            int vn = btn_count - v0;
+            if (vn > 0) {
+                glVertexPointer(2, GL_FLOAT, 0, &btn_verts[v0 * 2]);
+                ptr_cache_reset();
+                float icon_a = (st == 2 ? 1.0f : (st == 1 ? 1.0f : 0.85f)) * ba;
+                glColor4f(0.431f, 1.0f, 0.431f, icon_a);
+                glDrawArrays(GL_TRIANGLES, 0, vn);
+            }
+        }
+        /* Text */
+        if (b->text[0]) {
+            int v0 = btn_count;
+            float tpx = b->icon != AND_ICON_NONE ? px * 0.78f : px;
+            float tw = btn_text_w(b->text, tpx);
+            float tx = b->x + (b->w - tw) * 0.5f;
+            float ty = (b->icon != AND_ICON_NONE)
+                     ? (b->y + b->h * 0.72f - 2.5f * tpx)
+                     : (b->y + (b->h - 5.0f * tpx) * 0.5f);
+            btn_text(b->text, tx, ty, tpx);
+            int vn = btn_count - v0;
+            if (vn > 0) {
+                glVertexPointer(2, GL_FLOAT, 0, &btn_verts[v0 * 2]);
+                ptr_cache_reset();
+                glColor4f(0.431f, 1.0f, 0.431f, 0.95f * ba);
+                glDrawArrays(GL_TRIANGLES, 0, vn);
+            }
+        }
+        /* Joystick */
+        if (b->icon == AND_ICON_STICK) {
+            int v0 = btn_count;
+            btn_circle_fill(cx, cy, b->w * 0.5f);
+            int vn = btn_count - v0;
+            if (vn > 0) {
+                glVertexPointer(2, GL_FLOAT, 0, &btn_verts[v0 * 2]);
+                ptr_cache_reset();
+                glColor4f(0.0f, 0.235f, 0.0f, 0.12f * ba);
+                glDrawArrays(GL_TRIANGLES, 0, vn);
+            }
+
+            v0 = btn_count;
+            btn_circle_outline(cx, cy, b->w * 0.5f, abw);
+            vn = btn_count - v0;
+            if (vn > 0) {
+                glVertexPointer(2, GL_FLOAT, 0, &btn_verts[v0 * 2]);
+                ptr_cache_reset();
+                glColor4f(0.0f, 0.784f, 0.0f, 0.45f * ba);
+                glDrawArrays(GL_TRIANGLES, 0, vn);
+            }
+
+            v0 = btn_count;
+            btn_circle_fill(cx + b->kx, cy + b->ky, b->w * 0.5f * (12.0f / 26.0f));
+            vn = btn_count - v0;
+            if (vn > 0) {
+                glVertexPointer(2, GL_FLOAT, 0, &btn_verts[v0 * 2]);
+                ptr_cache_reset();
+                glColor4f(0.0f, 0.549f, 0.0f, 0.35f * ba);
+                glDrawArrays(GL_TRIANGLES, 0, vn);
+            }
+
+            v0 = btn_count;
+            btn_circle_outline(cx + b->kx, cy + b->ky, b->w * 0.5f * (12.0f / 26.0f), abw);
+            vn = btn_count - v0;
+            if (vn > 0) {
+                glVertexPointer(2, GL_FLOAT, 0, &btn_verts[v0 * 2]);
+                ptr_cache_reset();
+                glColor4f(0.431f, 1.0f, 0.431f, 0.80f * ba);
+                glDrawArrays(GL_TRIANGLES, 0, vn);
+            }
+        }
     }
     glDisable(GL_BLEND);   /* leave blend off, as every 2D path here expects on entry */
     glColor4f(1, 1, 1, 1);

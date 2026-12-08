@@ -228,23 +228,8 @@ def vita_screen(commit_action):
                                  sacrifice, title, rows_frame, okcancel])
 
 
-def cheats_screen(commit_action, vita_click):
-    """The Cheats MenuScreen (id 979): the four cheat toggles, then a
-    "Vita Settings" row at the bottom that opens the Vita screen (980).
-
-    `commit_action` leaves the screen committing the widgets (the TRUE variant
-    of the game's screen transitions), so the screen's Set Data Script runs;
-    it is used both for the OK button and for On Press Escape (Circle), so a
-    change is kept whichever way the player leaves, like a console settings
-    screen. A ToggleBox has no per-change slot -- its Set runs ONLY at commit
-    -- so flipping a cheat and leaving without committing (FALSE transition)
-    would silently drop it; every way out of this screen commits.
-
-    `vita_click` opens the Vita screen. On the main menu it is
-    RequestScreen(980, TRUE), which commits the cheat toggles before leaving;
-    in-game it is PushScreen(980), and the toggles commit when the Cheats
-    screen is finally popped with TRUE. The Vita screen is therefore still
-    reachable one tap deeper, and no Vita setting is lost."""
+def cheats_screen(commit_action):
+    """The Cheats MenuScreen (id 979): the four cheat toggles."""
     sacrifice = sacrifice_frame(CHEAT_SACRIFICE_WIDGET)
     title = menuframe("", 95, 161, 455, 26, 0, 4, 4, False,
                       menutext("Cheats", "", "font3.fnt", 1))
@@ -255,9 +240,6 @@ def cheats_screen(commit_action, vita_click):
         rows.append(row(kind, "Cheat_" + title_key, fn, wid, y, prefix="Cheat"))
         y += 27
         wid += 1
-    # The Vita settings live one tap deeper: a plain entry row below the
-    # toggles, styled like the "Vita" entry on the Options screens.
-    rows.append(menutext("Vita Settings", vita_click, "font3.fnt", 2))
     rows_frame = menuframe("", 95, 185, 455, 26, 1, 4, 2, False, *rows)
     okcancel = menuframe("OK/Cancel", 555, 400, 80, 80, 1, 4, 4, False,
                          menutext("OK", commit_action, "font3.fnt", 2, "menu_ok"))
@@ -317,33 +299,25 @@ def rows_frame_of(screen):
 
 def patch_main_menu(script):
     """mainmenu.qvm: screen 900 Main Menu & screen 904 Configuration -> add Cheats, Customise Controls
-    and Reset Controls; append screens 979 + 980."""
+    and Reset Controls; append screen 979."""
     main = screen_of(script, 900)
     if main is not None:
         add_entry(rows_frame_of(main), "MenuManager_PushScreen(%d)\n" % CHEATS_SCREEN, "Cheats")
     conf = screen_of(script, 904)
     if conf is None:
         raise Error("Configuration screen 904 not found in mainmenu.qvm")
-    # The "Vita" entry is replaced by "Cheats"; the Vita screen stays, reached
-    # from the Cheats screen's "Vita Settings" row.
     add_entry(rows_frame_of(conf), "MenuManager_RequestScreen(%d, FALSE)" % CHEATS_SCREEN, "Cheats")
-    # Customise Controls opens the touch-layer drag mode over the menu behind
-    # it (no screen change); Reset Controls restores the default layout.
     add_entry(rows_frame_of(conf), "Customise_Open()", "Customise Controls")
     add_entry(rows_frame_of(conf), "Customise_Reset()", "Reset Controls")
     mgr = manager_of(script)
     if not screen_of(script, CHEATS_SCREEN):
         # TRUE: commit the widgets on leaving, so a ToggleBox's Set runs.
-        mgr.args.append(cheats_screen("MenuManager_RequestScreen(904, TRUE)",
-                                      "MenuManager_RequestScreen(%d, TRUE)" % VITA_SCREEN))
-    if not screen_of(script, VITA_SCREEN):
-        # TRUE: commit the widgets on leaving, so a ToggleBox's Set runs.
-        mgr.args.append(vita_screen("MenuManager_RequestScreen(904, TRUE)"))
+        mgr.args.append(cheats_screen("MenuManager_RequestScreen(904, TRUE)"))
 
 
 def patch_ingame_menu(script):
     """ingamemenu.qvm: the pause screen 900 -> add Cheats, Customise Controls
-    and Reset Controls; append screens 979 + 980."""
+    and Reset Controls; append screen 979."""
     pause = screen_of(script, 900)
     if pause is None:
         raise Error("pause screen 900 not found in ingamemenu.qvm")
@@ -360,11 +334,7 @@ def patch_ingame_menu(script):
     mgr = manager_of(script)
     if not screen_of(script, CHEATS_SCREEN):
         # TRUE: commit the widgets on leaving, so a ToggleBox's Set runs.
-        mgr.args.append(cheats_screen("MenuManager_PopScreen(TRUE)",
-                                      "MenuManager_PushScreen(%d)\n" % VITA_SCREEN))
-    if not screen_of(script, VITA_SCREEN):
-        # TRUE: commit the widgets on leaving, so a ToggleBox's Set runs.
-        mgr.args.append(vita_screen("MenuManager_PopScreen(TRUE)"))
+        mgr.args.append(cheats_screen("MenuManager_PopScreen(TRUE)"))
 
 
 # ---- .res helpers (row titles) ---------------------------------------------
