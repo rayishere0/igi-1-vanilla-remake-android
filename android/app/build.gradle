@@ -1,5 +1,16 @@
 apply plugin: 'com.android.application'
 
+// Release signing is supplied by the builder, never committed: create
+// android/keystore.properties (git-ignored) with storeFile, storePassword,
+// keyAlias and keyPassword to sign release builds with your own keystore.
+// Without it the release APK is built unsigned and cannot be installed
+// until it is signed.
+def keystorePropsFile = rootProject.file('keystore.properties')
+def keystoreProps = new Properties()
+if (keystorePropsFile.exists()) {
+    keystoreProps.load(new FileInputStream(keystorePropsFile))
+}
+
 android {
     namespace "com.ray.igi"
     compileSdkVersion 34
@@ -9,7 +20,11 @@ android {
         minSdkVersion 24
         targetSdkVersion 34
         versionCode 1
-        versionName "1.0"
+        versionName "0.5.0"
+
+        ndk {
+            abiFilters 'arm64-v8a'
+        }
 
         externalNativeBuild {
             cmake {
@@ -21,10 +36,29 @@ android {
         }
     }
 
+    signingConfigs {
+        if (keystorePropsFile.exists()) {
+            release {
+                storeFile file(keystoreProps['storeFile'])
+                storePassword keystoreProps['storePassword']
+                keyAlias keystoreProps['keyAlias']
+                keyPassword keystoreProps['keyPassword']
+            }
+        }
+    }
+
     buildTypes {
         release {
+            // Minification stays off: SDL reaches Java through JNI by name
+            // and the community build is not size-critical. The keep rules
+            // in proguard-rules.pro cover turning it on later; shrinkResources
+            // must stay off while minify is off.
             minifyEnabled false
+            shrinkResources false
             proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'
+            if (keystorePropsFile.exists()) {
+                signingConfig signingConfigs.release
+            }
         }
         debug {
             debuggable true
@@ -42,12 +76,65 @@ android {
         java.srcDirs = [
             'src/main/java'
         ]
+        // Only the app's own assets (splash, licences). Game data is never
+        // packaged: it comes from the folder the user picks on launch.
+        assets.srcDirs = [
+            'src/main/assets'
+        ]
+    }
+
+    aaptOptions {
+        // Belt and braces: even if a developer drops game files into the
+        // assets folder, they are not packaged into the APK. The
+        // verifyNoGameData task below also fails the build loudly.
+        ignoreAssetsPattern '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*.swp:!pc:!pc/**:!*.qvm:!*.res:!IGI.exe'
+    }
+
+    packaging {
+        resources {
+            excludes += ['META-INF/DEPENDENCIES', 'META-INF/LICENSE',
+                         'META-INF/LICENSE.txt', 'META-INF/NOTICE',
+                         'META-INF/NOTICE.txt']
+        }
+        jniLibs {
+            useLegacyPackaging false
+        }
     }
 
     lint {
         abortOnError false
     }
 }
+
+// The APK must contain no game data. Fail any build whose assets tree
+// holds retail files (pc/, qvm, language, res, IGI.exe), so a coupled
+// build cannot be produced by accident.
+tasks.register('verifyNoGameData') {
+    doLast {
+        def assetsDir = file('src/main/assets')
+        def offenders = []
+        if (assetsDir.exists()) {
+            assetsDir.eachFileRecurse { f ->
+                def rel = assetsDir.toPath().relativize(f.toPath()).toString()
+                        .replace(File.separator, '/')
+                def lower = rel.toLowerCase()
+                if (lower == 'pc' || lower.startsWith('pc/')
+                        || lower.startsWith('language/')
+                        || lower.endsWith('.qvm') || lower.endsWith('.res')
+                        || lower.endsWith('igi.exe')) {
+                    offenders << rel
+                }
+            }
+        }
+        if (!offenders.isEmpty()) {
+            throw new GradleException(
+                'Game data must not be packaged in the APK; remove from ' +
+                'src/main/assets: ' + offenders.join(', ') +
+                '. The game folder is picked by the user on launch.')
+        }
+    }
+}
+preBuild.dependsOn verifyNoGameData
 
 dependencies {
     implementation 'androidx.appcompat:appcompat:1.6.1'

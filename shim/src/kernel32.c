@@ -112,6 +112,9 @@ void win_path_to_host(const char *win, char *out, size_t out_size)
     if (rest[0] == '.' && rest[1] == '/')
         rest += 2;
     snprintf(out, out_size, "%s/%s", root, rest);
+    /* Retail data case varies by install; Android storage is
+     * case-sensitive and Windows lookup was not. */
+    host_path_resolve_case(out, out_size);
 }
 
 /* ---- process / module --------------------------------------------------- */
