@@ -29,7 +29,7 @@
  * (shim/src/d3d7.c) calls it for every pre-transformed 2D draw. */
 
 /* WINDOW_STATE_CUTSCENE (16u) lives in runtime/include/igi_fixes.h now --
- * the platform layer needs it too (Skip button). */
+ * the platform layer needs it too (hold-anywhere skip). */
 #define WINDOW_STATE_GAMEPLAY 9u     /* the gameplay HUD window */
 #define WINDOW_NODE_OFFSET 0x266Cu   /* 2D queue node embedded in the window */
 #define NODE_STATE_OFFSET 0xCu       /* argument passed to the per-node setup */

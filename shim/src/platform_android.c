@@ -35,8 +35,10 @@
  * (drag aims) + left Fire (fire only), Aim/Scope, Reload, Jump, Crouch
  * (toggle), Peek, ZoomIn/Out, Weapon + PrevWeapon, Use, Binoculars,
  * Sprint, floating stick (green ring + grey knob, no figure), and Ray's
- * plain-text "Menu" / "Map" / "Skip" (no disc, no icon, no door
- * button). Round buttons are dark translucent discs with a thin outline
+ * plain-text "Menu" / "Map" (no disc, no icon, no door button).
+ * Cutscenes use the old port's hold-anywhere skip: any finger held for
+ * 0.9 s fills the bottom-right "HOLD TO SKIP" ring, then Escape is sent;
+ * releasing early drains the ring, and a tap never skips. Round buttons are dark translucent discs with a thin outline
  * and a solid icon (bk_buttons style 1), at the old port's radii
  * (Fire 80 / left Fire 68 / button 62 / small 50 / corner 36 design
  * units on a 1920x1080 reference), hit-tested at 1.15x radius.
@@ -440,12 +442,13 @@ static void mouse_motion(int32_t mx, int32_t my)
 
 enum AndroidButtonId {
     AB_MENU, AB_MAP, AB_STICK, AB_FIRE, AB_AIM, AB_SPRINT, AB_JUMP, AB_RELOAD, AB_USE, AB_WEAPON, AB_CROUCH,
-    AB_SKIP, AB_PREV, AB_BINO,
+    AB_PREV, AB_BINO,
     AB_FIRE_LEFT, AB_PEEK, AB_ZOOM_IN, AB_ZOOM_OUT,
     AB_COUNT
 };
-/* Keep AB_MENU..AB_BINO order/names intact for saved controls_layout.cfg
- * files; new buttons append. AB_COUNT (18) is bounded by BUTTONS_MAX /
+/* Saved controls_layout.cfg entries are matched by name, so removing the
+ * old tap-Skip button does not disturb the rest of a saved layout (a stale
+ * SKIP line is ignored). AB_COUNT (17) is bounded by BUTTONS_MAX /
  * AT_MAX_BUTTONS / CUST_MAX_BUTTONS. */
 enum AndroidButtonKind { ABK_ACTION, ABK_KEY, ABK_STICK };
 /* Where a button anchors, in old-port design units (1920x1080 reference,
@@ -488,7 +491,7 @@ typedef struct AndroidButtonDef {
  *   top-right      corner row y=80: Binoculars r36 at right-offset 370,
  *     then Ray's plain-text "Map" (230) and "Menu" (90) -- text, no
  *     disc, no icon (his later choice, overriding the old corner icons).
- *     Skip (cutscene only) shares Menu's spot as plain text.
+ *     There is no Skip button: cutscene skipping is hold-anywhere.
  * A saved custom layout (controls_layout.cfg) overrides centre/diameter
  * per button in android_buttons_layout(); without one these defaults
  * stand. Layout, hit-testing (1.15x radius) and drawing all read the
@@ -506,7 +509,6 @@ static const AndroidButtonDef android_buttons[AB_COUNT] = {
     { AND_ICON_USE,      0, 1, NULL,    "USE",      ABA_BC,   0.0f, 250.0f, 100.0f, ABK_ACTION, IGI_BUTTON_USE,         -1,  0, 0, 0,          "USE" },
     { AND_ICON_NEXT,     0, 1, NULL,    "WEAPON",   ABA_BC,   0.0f,  90.0f, 124.0f, ABK_ACTION, IGI_BUTTON_WEAPON,      -1,  1, 0, 0,          "WEAPON" },
     { AND_ICON_CROUCH,   0, 1, NULL,    "CROUCH",   ABA_BR, 110.0f, 170.0f, 100.0f, ABK_ACTION, IGI_BUTTON_CROUCH,      -1,  0, 1, 0,          "CROUCH" },
-    { AND_ICON_NONE,     0, 0, "Skip",  "SKIP",     ABA_TR,  90.0f,  70.0f,   0.0f, ABK_KEY,    0,                      -1,   0, 0, DIK_ESCAPE, "SKIP" },
     { AND_ICON_PREV,     0, 1, NULL,    "PREV",     ABA_BC,-170.0f,  90.0f,  72.0f, ABK_ACTION, IGI_BUTTON_PREV_WEAPON, -1,  1, 0, 0,          "PREV" },
     { AND_ICON_GOGGLES,  0, 1, NULL,    "BINOCULARS", ABA_TR, 370.0f, 80.0f,  72.0f, ABK_ACTION, IGI_BUTTON_BINOCULARS,  -1,  1, 0, 0,          "BINO" },
     { AND_ICON_BULLET,   0, 1, NULL,    "FIRE L",   ABA_BL, 250.0f, 540.0f, 136.0f, ABK_ACTION, IGI_BUTTON_FIRE,         0,   0, 0, 0,          "FIRE_LEFT" },
@@ -663,21 +665,17 @@ int android_button_rect(int id, float *x, float *y, float *w, float *h)
 
 /* 1 when this button is in the currently visible set. The single source of
  * truth, used by both the drawing and the hit-testing, so a button can never
- * be drawn but untappable or tappable but invisible. Skip ONLY while an
+ * be drawn but untappable or tappable but invisible. No buttons while an
  * in-engine cutscene is playing (igi_ui_state() == WINDOW_STATE_CUTSCENE,
- * state 16); Map only while the map computer is up; the full set in
- * gameplay, except the contextual hides below (RELOAD without a magazine,
- * AIM without a sight -- a query that cannot determine the weapon leaves
- * the button visible; ZoomIn/Out stay always-visible small buttons, as no
- * reliable optic-zoomed query exists) and player-hidden elements; nothing
- * in the menus. Skip and Menu never co-exist, which is why they share one
- * top-right text spot in the table. The cutscene check
- * is first: a cutscene is not gameplay (pad_in_gameplay() is state 9),
- * so without it Skip would never be visible at all. */
+ * state 16 -- hold-anywhere skip owns the screen); Map only while the map
+ * computer is up; the full set in gameplay, except the contextual hides
+ * below (RELOAD without a magazine, AIM without a sight -- a query that
+ * cannot determine the weapon leaves the button visible; ZoomIn/Out stay
+ * always-visible small buttons, as no reliable optic-zoomed query exists)
+ * and player-hidden elements; nothing in the menus. */
 static int android_button_visible(int id)
 {
-    /* Customise mode shows every button (even Map/Skip),
-     * so each one can be grabbed. */
+    /* Customise mode shows every button, so each one can be grabbed. */
     if (android_customize_active())
         return 1;   /* every element, hidden ones dimmed, so all can be arranged */
     if (android_customize_hidden(id))
@@ -685,15 +683,13 @@ static int android_button_visible(int id)
     if (id == AB_STICK && stick_floating_on && !android_stick_floating_active)
         return 0;
     if (igi_ui_state() == WINDOW_STATE_CUTSCENE)
-        return id == AB_SKIP;
+        return 0;   /* hold-anywhere skip prompt only, no buttons */
     if (igi_computer_active())
         return id == AB_MAP;   /* map computer: Map only (tap to close) */
     int32_t mcx, mcy;
     if (igi_menu_cursor(&mcx, &mcy))
         return 0;
     if (pad_in_gameplay()) {
-        if (id == AB_SKIP)
-            return 0;
         if (id == AB_RELOAD && igi_current_weapon_has_magazine() == 0)
             return 0;
         if (id == AB_AIM && igi_current_weapon_has_sight() == 0)
@@ -813,7 +809,7 @@ static void android_button_drive(int id, int down)
         break;
     }
     case ABK_KEY:
-        /* Menu / Skip: Escape key. */
+        /* Menu: Escape key. */
         pad_key(d->dik, down);
         break;
     default:   /* ABK_STICK: no press action; the deflection drives movement */
@@ -946,24 +942,130 @@ static void android_button_to_cmd(int id, OnscreenButton *b)
     }
 }
 
+/* ---- cutscene hold-to-skip (old-port logic) ------------------------------
+ * Any finger held anywhere for 0.9 s fills the bottom-right ring; releasing
+ * early drains it at 3x the fill rate (it does not snap back to zero). The
+ * prompt shows for 3 s when a cutscene starts and while/just after holding,
+ * fading over 0.25 s. Completing the hold sends Escape (the retail break
+ * key the old tap-Skip button also sent -- still not device-proven) and
+ * keeps it held until the cutscene state ends, as the old port's title
+ * player expected. A finger still down after a completed skip cannot skip
+ * the next cutscene in the same unbroken cutscene state: it must lift first.
+ * There is deliberately no tap-Skip button. */
+#define SKIP_HOLD_SECONDS 0.9f
+#define SKIP_SHOWN_SECONDS 3.0f
+#define SKIP_FADE_SECONDS 0.25f
+#define SKIP_DRAIN_RATE 3.0f
+static int64_t skip_touch_ids[8];
+static int skip_touch_count;
+static int skip_was_playing;
+static int skip_must_release;
+static int skip_breaking;
+static int skip_escape_held;
+static float skip_progress;
+static float skip_opacity;
+static float skip_since_active;
+static uint32_t skip_last_ms;
+
+static void cutscene_skip_touch_down(int64_t id)
+{
+    for (int i = 0; i < skip_touch_count; i++)
+        if (skip_touch_ids[i] == id)
+            return;
+    if (skip_touch_count < 8)
+        skip_touch_ids[skip_touch_count++] = id;
+}
+
+static void cutscene_skip_touch_up(int64_t id)
+{
+    for (int i = 0; i < skip_touch_count; i++) {
+        if (skip_touch_ids[i] == id) {
+            skip_touch_ids[i] = skip_touch_ids[--skip_touch_count];
+            return;
+        }
+    }
+}
+
+static void cutscene_skip_update(int playing)
+{
+    uint32_t now = SDL_GetTicks();
+    float seconds = skip_last_ms ? (float)(int32_t)(now - skip_last_ms) / 1000.0f : 0.0f;
+    skip_last_ms = now;
+    if (seconds < 0.0f)
+        seconds = 0.0f;
+    if (seconds > 0.1f)
+        seconds = 0.1f;
+    int held = skip_touch_count > 0;
+    if (!playing) {
+        skip_was_playing = 0;
+        skip_breaking = 0;
+        skip_progress = 0.0f;
+        skip_opacity -= seconds / SKIP_FADE_SECONDS;
+        if (skip_opacity < 0.0f)
+            skip_opacity = 0.0f;
+        skip_must_release = skip_must_release && held;
+        if (skip_escape_held) {
+            skip_escape_held = 0;
+            pad_key(DIK_ESCAPE, 0);
+        }
+        return;
+    }
+    if (!skip_was_playing) {
+        skip_was_playing = 1;
+        skip_since_active = 0.0f;
+        skip_must_release = 0;
+    }
+    skip_must_release = skip_must_release && held;
+    int holding = held && !skip_must_release && !skip_breaking;
+    skip_since_active = (holding || skip_breaking) ? 0.0f : skip_since_active + seconds;
+    skip_opacity += ((skip_since_active < SKIP_SHOWN_SECONDS) ? 1.0f : -1.0f) *
+                    seconds / SKIP_FADE_SECONDS;
+    if (skip_opacity < 0.0f)
+        skip_opacity = 0.0f;
+    if (skip_opacity > 1.0f)
+        skip_opacity = 1.0f;
+    if (skip_breaking)
+        return;
+    if (holding) {
+        skip_progress += seconds / SKIP_HOLD_SECONDS;
+        if (skip_progress > 1.0f)
+            skip_progress = 1.0f;
+    } else {
+        skip_progress -= seconds * SKIP_DRAIN_RATE / SKIP_HOLD_SECONDS;
+        if (skip_progress < 0.0f)
+            skip_progress = 0.0f;
+    }
+    if (skip_progress >= 1.0f) {
+        skip_breaking = 1;
+        skip_must_release = 1;
+        skip_escape_held = 1;
+        pad_key(DIK_ESCAPE, 1);
+        rt_log("touch: cutscene hold-to-skip fired (Escape held until cutscene ends)");
+    }
+}
+
 /* Called once per presented frame (render_gl.c, next to the Vita's hook):
  * submit this frame's buttons to the renderer. Map only while the map
- * computer is up (so it can be tapped to close it), Skip only in a
- * cutscene, the full set in gameplay, nothing in the menus. */
+ * computer is up (so it can be tapped to close it), the hold-to-skip prompt
+ * in a cutscene, the full set in gameplay, nothing in the menus. */
 void platform_android_draw_overlays(void)
 {
     /* Customise mode draws the buttons even when they are turned off, so
-     * the layout can be arranged before it is switched back on. */
-    if (!onscreen_buttons_on && !android_customize_active())
+     * the layout can be arranged before it is switched back on. The skip
+     * prompt draws even with buttons off: hold-anywhere is the cutscene
+     * control, not an on-screen button. */
+    if (!onscreen_buttons_on && !android_customize_active() && skip_opacity <= 0.0f)
         return;
-    android_buttons_layout();
     ButtonsCmd c;
     memset(&c, 0, sizeof(c));
-    for (int i = 0; i < AB_COUNT && c.n < BUTTONS_MAX; i++) {
-        if (!android_button_visible(i))
-            continue;
-        android_button_to_cmd(i, &c.b[c.n]);
-        c.n++;
+    if (onscreen_buttons_on || android_customize_active()) {
+        android_buttons_layout();
+        for (int i = 0; i < AB_COUNT && c.n < BUTTONS_MAX; i++) {
+            if (!android_button_visible(i))
+                continue;
+            android_button_to_cmd(i, &c.b[c.n]);
+            c.n++;
+        }
     }
     if (android_customize_active()) {
         int dw, dh;
@@ -978,6 +1080,26 @@ void platform_android_draw_overlays(void)
             strncpy(b->text, android_customize_toolbar_label(k),
                     sizeof(b->text) - 1);
         }
+    }
+    if (skip_opacity > 0.0f && !android_customize_active() && c.n < BUTTONS_MAX) {
+        int dw, dh;
+        platform_get_drawable_size(&dw, &dh);
+        float scale = (float)dh / 1080.0f;
+        float radius = 34.0f * scale;      /* old port: 17 units at touch scale 2 */
+        float thickness = 6.0f * scale;    /* old port: 3 units at touch scale 2 */
+        float cx = (float)dw - 80.0f * scale - radius;
+        float cy = (float)dh - 80.0f * scale - radius;
+        OnscreenButton *b = &c.b[c.n++];
+        memset(b, 0, sizeof(*b));
+        b->x = cx - radius - thickness;
+        b->y = cy - radius - thickness;
+        b->w = (radius + thickness) * 2.0f;
+        b->h = b->w;
+        b->style = 1;
+        b->icon = AND_ICON_SKIP_RING;
+        b->alpha = skip_opacity;
+        b->progress = skip_progress;
+        strncpy(b->text, "HOLD TO SKIP", sizeof(b->text) - 1);
     }
     if (c.n > 0)
         render_onscreen_buttons(&c);
@@ -1193,8 +1315,7 @@ static int raw_menu_active(void)
      * not a mouse click -- so the raw bridge must not swallow a tap on it. */
     if (igi_computer_active())
         return 1;
-    /* Never during a cutscene: the cutscene is routed through the touch
-     * layer (front_touch, mode 1) so the Skip button can be hit-tested. */
+    /* Never during a cutscene: hold-anywhere skip owns touch there. */
     if (igi_ui_state() == WINDOW_STATE_CUTSCENE)
         return 0;
     int32_t cx, cy;
@@ -1311,8 +1432,10 @@ static void front_touch(void)
     /* Release TAP buttons whose ~100 ms hold has expired (see
      * android_button_set / android_tap_tick). Runs even with touch off. */
     android_tap_tick();
-    if (!front_touch_on)
+    if (!front_touch_on) {
+        cutscene_skip_update(0);
         return;
+    }
     /* Customise Controls: the touch layer is owned by the customise module
      * (drag a button to move it, pinch one to resize it, tap the menu button
      * or BACK to save and leave). The menu behind stays up but takes no
@@ -1321,6 +1444,7 @@ static void front_touch(void)
      * sticks. */
     static int customising = 0;
     if (android_customize_active()) {
+        cutscene_skip_update(0);   /* customiser owns touch; no skip hold */
         if (!customising) {
             customising = 1;
             at_reset();
@@ -1349,20 +1473,10 @@ static void front_touch(void)
     if (!computer && pad_in_gameplay() && !menu_open)
         mode = 1;
     else if (cutscene)
-        /* A cutscene is NOT gameplay (state 16, not 9) and NOT a menu
-         * (igi_menu_cursor() returns 0 there), but the touch layer must
-         * still run: android_button_visible() shows ONLY Skip in a
-         * cutscene, and at_poll hit-tests only visible buttons, so the
-         * Skip tap reaches android_button_set while every other button
-         * is untappable. Without this, front_touch returned early in
-         * mode 0 and Skip could never fire -- the button would draw but
-         * no tap would ever reach it. A finger landing anywhere else in
-         * a cutscene becomes an aim finger (mouse motion the game
-         * almost certainly ignores mid-cutscene); that is unproven, see
-         * GAPS.md. Entering a cutscene keeps mode 1, so no mode-change
-         * release fires; at_poll releases buttons that just went
-         * invisible, except a FIRE finger held across the cutscene start
-         * keeps its role (touch-layer behaviour, unchanged). */
+        /* A cutscene is NOT gameplay (state 16, not 9) and NOT a menu.
+         * Mode 1 is only a routing shell here: the hold-to-skip branch
+         * below returns before at_poll, so no finger becomes an aim or
+         * button finger and no gameplay control can fire. */
         mode = 1;
     else
         mode = 0;
@@ -1398,6 +1512,30 @@ static void front_touch(void)
         at_reset();
         android_buttons_release_all();
         last_mode = mode;
+    }
+    /* Cutscene hold-to-skip: active only in the cutscene state with no
+     * menu/computer/customiser over it. Entering it releases every gameplay
+     * control (a FIRE finger held across the cutscene start must not keep
+     * firing) and forgets touch roles; the physical finger count is tracked
+     * separately in handle_event, so that same held finger can still fill
+     * the ring, exactly as the old port's AnyDown read did. */
+    {
+        static int was_skip_playing = 0;
+        int skip_playing = cutscene && !computer && !menu_open;
+        if (skip_playing && !was_skip_playing) {
+            if (at_mouse_button_held())
+                pad_mouse_button(0, 0);
+            int dik = at_arrow_key_held();
+            if (dik)
+                pad_key((uint8_t)dik, 0);
+            at_reset();
+            android_buttons_release_all();
+            memset(vstick_want, 0, sizeof(vstick_want));
+        }
+        was_skip_playing = skip_playing;
+        cutscene_skip_update(skip_playing);
+        if (skip_playing)
+            return;
     }
     /* Deferred click: fire once the placed cursor has reached the tap point,
      * then hold for at least RAW_CLICK_HOLD_MS even if the finger already
@@ -1563,6 +1701,7 @@ static void handle_event(const SDL_Event *e)
         if (!atomic_exchange(&g_suspended, 1)) {
             rt_log("android: backgrounded -- pausing");
             dsound_audio_pause(1);
+            skip_touch_count = 0;   /* a finger-up may never arrive while suspended */
             /* Auto-pause (old-port design): backgrounding mid-mission
              * opens the pause menu, so the player returns to the pause
              * menu, not to live gameplay (or the main menu). Only from
@@ -1643,6 +1782,7 @@ static void handle_event(const SDL_Event *e)
     case SDL_FINGERDOWN: {
         int dw, dh;
         platform_get_drawable_size(&dw, &dh);
+        cutscene_skip_touch_down(e->tfinger.fingerId);
         at_finger_down(e->tfinger.fingerId, e->tfinger.x, e->tfinger.y, dw, dh);
         rt_log("touch: FINGERDOWN id=%lld x=%.3f y=%.3f dw=%d dh=%d", (long long)e->tfinger.fingerId, e->tfinger.x, e->tfinger.y, dw, dh);
         /* Map computer + raw: a tap on Map or Pause drives the overlay button
@@ -1695,6 +1835,7 @@ static void handle_event(const SDL_Event *e)
         break;
     }
     case SDL_FINGERUP:
+        cutscene_skip_touch_up(e->tfinger.fingerId);
         at_finger_up(e->tfinger.fingerId);
         rt_log("touch: FINGERUP id=%lld", (long long)e->tfinger.fingerId);
         if (raw_comp_btn >= 0 && raw_comp_btn_finger == e->tfinger.fingerId) {

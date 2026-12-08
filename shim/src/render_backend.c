@@ -1519,7 +1519,7 @@ static const uint16_t *glyph(char ch)
         return digits[ch - '0'];
     if (ch >= 'A' && ch <= 'Z')
         return letters[ch - 'A'];
-    if (ch >= 'a' && ch <= 'z')   /* plain-text buttons: "Menu", "Map", "Skip" */
+    if (ch >= 'a' && ch <= 'z')   /* plain-text buttons: "Menu", "Map" */
         return letters[ch - 'a'];
     if (ch == '.')
         return dot;
@@ -1816,7 +1816,7 @@ static void btn_arc_outline(float cx, float cy, float r, float t, float a0, floa
 {
     if (r <= 0.0f || t <= 0.0f)
         return;
-    const int N = 16;
+    const int N = 48;
     float ri = r - t;
     if (ri < 0.0f)
         ri = 0.0f;
@@ -2086,9 +2086,73 @@ void bk_buttons(const void *p)
         const OnscreenButton *b = &c->b[i];
         if (!b->style)
             continue;
+        float cx = b->x + b->w * 0.5f, cy = b->y + b->h * 0.5f;
+        if (b->icon == AND_ICON_SKIP_RING) {
+            /* Old-port prompt: off-white HOLD TO SKIP left of a bottom-right
+             * ring. The rect is the ring plus its dark backing disc; alpha is
+             * the prompt fade and progress fills clockwise from the top. */
+            float opacity = b->alpha < 0.0f ? 0.0f : (b->alpha > 1.0f ? 1.0f : b->alpha);
+            float progress = b->progress < 0.0f ? 0.0f : (b->progress > 1.0f ? 1.0f : b->progress);
+            float thickness = b->w * 0.075f;       /* 6 of the 80-unit outer diameter */
+            float radius = b->w * 0.5f - thickness;
+            int v0 = btn_count;
+            btn_circle_fill(cx, cy, radius + thickness);
+            int vn = btn_count - v0;
+            if (vn > 0) {
+                glVertexPointer(2, GL_FLOAT, 0, &btn_verts[v0 * 2]);
+                ptr_cache_reset();
+                glColor4f(0.0f, 0.0f, 0.0f, (160.0f / 255.0f) * opacity);
+                glDrawArrays(GL_TRIANGLES, 0, vn);
+            }
+            v0 = btn_count;
+            btn_circle_outline(cx, cy, radius, thickness);
+            vn = btn_count - v0;
+            if (vn > 0) {
+                glVertexPointer(2, GL_FLOAT, 0, &btn_verts[v0 * 2]);
+                ptr_cache_reset();
+                glColor4f(236.0f / 255.0f, 235.0f / 255.0f, 230.0f / 255.0f,
+                          (70.0f / 255.0f) * opacity);
+                glDrawArrays(GL_TRIANGLES, 0, vn);
+            }
+            if (progress > 0.0f) {
+                v0 = btn_count;
+                btn_arc_outline(cx, cy, radius, thickness, -1.5707963f,
+                                -1.5707963f + 6.2831853f * progress);
+                vn = btn_count - v0;
+                if (vn > 0) {
+                    glVertexPointer(2, GL_FLOAT, 0, &btn_verts[v0 * 2]);
+                    ptr_cache_reset();
+                    glColor4f(236.0f / 255.0f, 235.0f / 255.0f, 230.0f / 255.0f, opacity);
+                    glDrawArrays(GL_TRIANGLES, 0, vn);
+                }
+            }
+            if (b->text[0]) {
+                float tw = btn_text_w(b->text, px);
+                float tx = cx - radius - px * 4.0f - tw;
+                float ty = cy - 2.5f * px;
+                v0 = btn_count;
+                btn_text(b->text, tx, ty + px * 0.34f, px);
+                vn = btn_count - v0;
+                if (vn > 0) {
+                    glVertexPointer(2, GL_FLOAT, 0, &btn_verts[v0 * 2]);
+                    ptr_cache_reset();
+                    glColor4f(0.0f, 0.0f, 0.0f, (160.0f / 255.0f) * opacity);
+                    glDrawArrays(GL_TRIANGLES, 0, vn);
+                }
+                v0 = btn_count;
+                btn_text(b->text, tx, ty, px);
+                vn = btn_count - v0;
+                if (vn > 0) {
+                    glVertexPointer(2, GL_FLOAT, 0, &btn_verts[v0 * 2]);
+                    ptr_cache_reset();
+                    glColor4f(236.0f / 255.0f, 235.0f / 255.0f, 230.0f / 255.0f, opacity);
+                    glDrawArrays(GL_TRIANGLES, 0, vn);
+                }
+            }
+            continue;
+        }
         float ba = (b->alpha > 0.05f) ? b->alpha : 1.0f;
         int st = b->pressed ? 2 : (b->lit ? 1 : 0);
-        float cx = b->x + b->w * 0.5f, cy = b->y + b->h * 0.5f;
 
         /* Disc */
         if (b->ring && b->icon != AND_ICON_NONE && b->icon != AND_ICON_STICK) {

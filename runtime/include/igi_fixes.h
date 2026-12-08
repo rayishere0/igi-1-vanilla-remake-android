@@ -19,8 +19,8 @@ void igi_end_frame(void);
  * is never mistaken for gameplay. */
 #define IGI_UI_NONE 0xFFFFFFFFu
 /* In-engine cutscene window state (16). The define used to live only in
- * runtime/src/igi_fixes.c; it is exposed here so the platform layer can show
- * the cutscene Skip button only while a cutscene is playing. */
+ * runtime/src/igi_fixes.c; it is exposed here so the platform layer can run
+ * hold-anywhere cutscene skip only while a cutscene is playing. */
 #define WINDOW_STATE_CUTSCENE 16u
 uint32_t igi_ui_state(void);
 

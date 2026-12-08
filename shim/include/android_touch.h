@@ -36,7 +36,8 @@
  *     direction is either on or off.
  *   - Buttons: igi_button_action() by OpenIGI action name (Fire,
  *     AlternateFire, Reload, Jump, Crouch, Activate, NextWeapon,
- *     MapComputer, ToggleWalkRun); Menu/Skip are plain DIK_ESCAPE.
+ *     MapComputer, ToggleWalkRun); Menu is plain DIK_ESCAPE. Cutscene
+ * hold-to-skip is platform state (any finger down), not a button.
  *   - Menus: igi_menu_widgets() rects; a tap focuses then activates the
  *     widget under it (value rows take DIK_LEFT/RIGHT by tap third);
  *     dialog buttons ignore the -7 activate and need a real mouse click,
