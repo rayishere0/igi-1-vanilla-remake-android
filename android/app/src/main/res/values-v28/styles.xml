@@ -6,5 +6,6 @@
          bar down one side, drawable narrower than the panel). -->
     <style name="AppTheme" parent="android:Theme.NoTitleBar.Fullscreen">
         <item name="android:windowLayoutInDisplayCutoutMode">shortEdges</item>
+        <item name="android:windowBackground">@android:color/black</item>
     </style>
 </resources>

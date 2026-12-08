@@ -606,6 +606,8 @@ static void c_color(float r, float g, float b, float a)
 }
 #define glColor4f c_color
 
+static void ptr_cache_reset(void);   /* defined with bk_draw below */
+
 /* Paint the area outside the game image black (glClear alone is not reliable
  * outside the viewport on vitaGL). */
 void bk_bars(const void *unused)
@@ -641,6 +643,7 @@ void bk_bars(const void *unused)
         glVertex2f(quads[i][0], quads[i][3]);
     }
     glEnd();
+    ptr_cache_reset();
 }
 
 void bk_init(const void *unused)
@@ -920,6 +923,7 @@ void bk_quad(const void *p)
     glTexCoord2f(u0, v1);
     glVertex2f((float)dr->l, (float)dr->b);
     glEnd();
+    ptr_cache_reset();
 }
 
 /* ---- 3D state ----------------------------------------------------------- */
@@ -1055,6 +1059,7 @@ static int apply_stages(const DrawCmd *d)
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, st->minf);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, st->magf);
 #if !defined(__vita__)
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, st->max_level);
 #endif
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, st->wrap_s);
@@ -1096,6 +1101,7 @@ void bk_sampler(const void *draw_stage)
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, st->minf);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, st->magf);
 #if !defined(__vita__)
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, st->max_level);
 #endif
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, st->wrap_s);
@@ -1471,6 +1477,28 @@ void bk_draw(const void *cmd)
     apply_states(d);
     int stages = apply_stages(d);
     apply_transforms(d);
+#if !defined(__vita__)
+    if (B.menu_fit && stages > 0) {
+        static int menu_frame_logged;
+        if (!menu_frame_logged) {
+            menu_frame_logged = 1;
+            GLint vp[4] = { 0, 0, 0, 0 };
+            GLint bound = 0, minf = 0, magf = 0, base_level = -1, max_level = -1;
+            glGetIntegerv(GL_VIEWPORT, vp);
+            glGetIntegerv(GL_TEXTURE_BINDING_2D, &bound);
+            if (bound) {
+                glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, &minf);
+                glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, &magf);
+                glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, &base_level);
+                glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, &max_level);
+            }
+            rt_log("menu frame: drawable %dx%d guest %dx%d viewport %d,%d %dx%d "
+                   "gl_viewport %d,%d %dx%d tex %d minf 0x%x magf 0x%x base_level %d max_level %d",
+                   B.fb_w, B.fb_h, B.rt_w, B.rt_h, B.vp_x, B.vp_y, B.vp_w, B.vp_h,
+                   vp[0], vp[1], vp[2], vp[3], bound, minf, magf, base_level, max_level);
+        }
+    }
+#endif
 
     /* Pointers are offsets into A->vbo while it is bound (vitaGL and GL record
      * the binding with each pointer). */
@@ -2120,112 +2148,4 @@ void bk_buttons(const void *p)
     }
     glDisable(GL_BLEND);
     glColor4f(1,1,1,1);
-}
-
-/* ---- startup splash screen ------------------------------------------------ */
-
-#include "splash_data.h"
-
-static GLuint g_splash_tex = 0;
-static uint32_t g_splash_start_ms = 0;
-static int g_splash_done = 0;
-
-void bk_splash(const void *unused)
-{
-    (void)unused;
-    if (g_splash_done)
-        return;
-
-    uint32_t now = SDL_GetTicks();
-    if (g_splash_start_ms == 0)
-        g_splash_start_ms = now;
-
-    uint32_t elapsed = now - g_splash_start_ms;
-    const uint32_t fade_in_ms = 800;
-    const uint32_t hold_ms = 1400;
-    const uint32_t fade_out_ms = 800;
-    const uint32_t total_ms = fade_in_ms + hold_ms + fade_out_ms;
-
-    if (elapsed >= total_ms) {
-        g_splash_done = 1;
-        if (g_splash_tex) {
-            glDeleteTextures(1, &g_splash_tex);
-            g_splash_tex = 0;
-        }
-        return;
-    }
-
-    float alpha = 1.0f;
-    if (elapsed < fade_in_ms) {
-        alpha = (float)elapsed / (float)fade_in_ms;
-    } else if (elapsed > (fade_in_ms + hold_ms)) {
-        uint32_t rem = total_ms - elapsed;
-        alpha = (float)rem / (float)fade_out_ms;
-    }
-    if (alpha < 0.0f) alpha = 0.0f;
-    if (alpha > 1.0f) alpha = 1.0f;
-
-    if (!g_splash_tex) {
-        glGenTextures(1, &g_splash_tex);
-        glBindTexture(GL_TEXTURE_2D, g_splash_tex);
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, SPLASH_WIDTH, SPLASH_HEIGHT, 0, GL_RGBA, GL_UNSIGNED_BYTE, splash_rgba);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    }
-
-    glDisable(GL_SCISSOR_TEST);
-    glDisable(GL_DEPTH_TEST);
-    glDisable(GL_ALPHA_TEST);
-    glDisable(GL_CULL_FACE);
-    glDisable(GL_LIGHTING);
-    glDisable(GL_FOG);
-    glEnable(GL_BLEND);
-    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-
-    glActiveTexture(GL_TEXTURE1);
-    glDisable(GL_TEXTURE_2D);
-    glActiveTexture(GL_TEXTURE0);
-    glEnable(GL_TEXTURE_2D);
-    glBindTexture(GL_TEXTURE_2D, g_splash_tex);
-    glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
-
-    c_viewport(0, 0, B.fb_w, B.fb_h);
-    float m[16];
-    ortho_matrix(0, B.fb_w, B.fb_h, 0, -1, 1, m);
-    c_load_matrix(GL_PROJECTION, m);
-    c_load_matrix(GL_MODELVIEW, identity_matrix);
-
-    /* Full screen black quad background */
-    glDisable(GL_TEXTURE_2D);
-    glColor4f(0.0f, 0.0f, 0.0f, 1.0f);
-    float black_verts[8] = { 0, 0, (float)B.fb_w, 0, 0, (float)B.fb_h, (float)B.fb_w, (float)B.fb_h };
-    glEnableClientState(GL_VERTEX_ARRAY);
-    glVertexPointer(2, GL_FLOAT, 0, black_verts);
-    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-
-    /* Centered CD disc splash image with alpha fade */
-    glEnable(GL_TEXTURE_2D);
-    glBindTexture(GL_TEXTURE_2D, g_splash_tex);
-    glColor4f(1.0f, 1.0f, 1.0f, alpha);
-
-    float size = (float)B.fb_h * 0.82f;
-    float x0 = ((float)B.fb_w - size) * 0.5f;
-    float y0 = ((float)B.fb_h - size) * 0.5f;
-    float x1 = x0 + size;
-    float y1 = y0 + size;
-
-    float quad_verts[8] = { x0, y0, x1, y0, x0, y1, x1, y1 };
-    float quad_uvs[8] = { 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f };
-
-    glEnableClientState(GL_VERTEX_ARRAY);
-    glEnableClientState(GL_TEXTURE_COORD_ARRAY);
-    glVertexPointer(2, GL_FLOAT, 0, quad_verts);
-    glTexCoordPointer(2, GL_FLOAT, 0, quad_uvs);
-    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-
-    glDisableClientState(GL_TEXTURE_COORD_ARRAY);
-    glDisable(GL_BLEND);
-    glColor4f(1, 1, 1, 1);
 }

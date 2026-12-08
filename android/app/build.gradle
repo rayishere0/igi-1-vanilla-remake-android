@@ -76,7 +76,7 @@ android {
         java.srcDirs = [
             'src/main/java'
         ]
-        // Only the app's own assets (splash, licences). Game data is never
+        // Only the app's own assets (licences). Game data is never
         // packaged: it comes from the folder the user picks on launch.
         assets.srcDirs = [
             'src/main/assets'

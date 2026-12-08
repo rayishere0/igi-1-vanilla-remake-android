@@ -321,6 +321,7 @@ static void update_letterbox(void)
  * cross its expiry boundary mid-frame, which drew half the frame
  * fitted and half full-width. One value per presented frame. */
 static int frame_menu_fit;
+static uint32_t sampler_gen;   /* flipped once at the first menu frame (send_params) */
 static int frame_menu_over;   /* menu over gameplay (pause), frozen with menu_fit */
 static int frame_menu_fit_valid;
 
@@ -352,6 +353,13 @@ static void send_params(void)
         }
         frame_menu_fit_valid = 1;
         static int last_menu_fit = -1;
+        if (frame_menu_fit && !sampler_gen) {
+            /* First menu frame: re-send every texture's sampler state once,
+             * so nothing set (or clobbered) during startup can leave a menu
+             * texture sampling the wrong mip level. */
+            sampler_gen = 1;
+            rt_log("menu: first menu frame, re-sending sampler state");
+        }
         if (frame_menu_fit != last_menu_fit) {
             rt_log("menu_fit %d->%d rt=%dx%d fb=%dx%d vp=%d,%d %dx%d computer=%d",
                    last_menu_fit, frame_menu_fit, rt_w, rt_h, fb_w, fb_h,
@@ -642,7 +650,6 @@ void render_present(void)
     platform_vita_draw_overlays();   /* on-screen touch buttons, if enabled */
 #elif defined(__ANDROID__)
     platform_android_draw_overlays();   /* on-screen touch buttons, if enabled */
-    rq_exec(bk_splash, NULL, 0);
 #endif
     draw_rotate_prompt();   /* portrait: the prompt paints last, over the frame and the buttons */
     perf_frame_begin_swap();
@@ -981,6 +988,13 @@ static uint32_t texture_get(Surface *s)
         glTexImage2D(GL_TEXTURE_2D, n - 1, GL_RGBA, (GLsizei)lv[n - 1]->w, (GLsizei)lv[n - 1]->h, 0, GL_RGBA,
                      GL_UNSIGNED_BYTE, NULL);
 #endif
+    {
+        static int upload_logs;
+        if (upload_logs < 16) {
+            upload_logs++;
+            rt_log("tex upload: %ux%u levels %d", s->w, s->h, n);
+        }
+    }
     s->priv[0] = (uint32_t)(n - 1);   /* highest defined mip level */
     s->priv[TEXP_SAMPLER] = 0;        /* re-send the sampler state after an upload */
     pc_frame[PC_TEX_N]++;
@@ -1206,15 +1220,26 @@ static void stages_for_draw(DrawStage *out)
                        (uint32_t)(st->mipfilter == 3u) << 3 | (uint32_t)(magf == GL_LINEAR) << 4 |
                        (uint32_t)(ws == GL_REPEAT ? 0 : ws == GL_MIRRORED_REPEAT ? 1 : 2) << 5 |
                        (uint32_t)(wt == GL_REPEAT ? 0 : wt == GL_MIRRORED_REPEAT ? 1 : 2) << 7 |
-                       (t->priv[0] & 0xFFu) << 9;
+                       (t->priv[0] & 0xFFu) << 9 | sampler_gen << 20;
         ds->sampler = t->priv[TEXP_SAMPLER] != sig;
         ds->magf = magf;   /* also read by the screen projection (texel snap) */
+        ds->max_level = (GLint)t->priv[0];   /* highest defined mip level */
         if (ds->sampler) {
             t->priv[TEXP_SAMPLER] = sig;
             ds->minf = minf;
             ds->wrap_s = ws;
             ds->wrap_t = wt;
-            ds->max_level = (GLint)t->priv[0] - 1;
+        }
+        if (frame_menu_fit) {
+            static int sampler_logs;
+            if (sampler_logs < 12) {
+                sampler_logs++;
+                rt_log("menu tex: %ux%u levels %u min %u mag %u mip %u -> minf 0x%x magf 0x%x "
+                       "max_level %d sampler %s",
+                       t->w, t->h, t->priv[0] + 1u, st->minfilter, st->magfilter,
+                       st->mipfilter, minf, magf, ds->max_level,
+                       ds->sampler ? "sent" : "cached");
+            }
         }
     }
 }
