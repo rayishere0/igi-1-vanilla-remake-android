@@ -48,21 +48,17 @@ typedef struct FrameParams {
     int cull_override;          /* 0 normal, 1 off, 2 flipped */
     int z_remap;                /* remap D3D clip z to GL's (before the diagnostic flip) */
     int timing;                 /* measure state/draw time (single thread only) */
-    int menu_fit;               /* 1: a menu is up over gameplay (pause menu, its options,
-                                   its dialogs) -- draw pre-transformed (2D) art in the
-                                   fitted menu rect (near-4:3, centred) instead of
-                                   stretched across the whole viewport, so menu items sit
-                                   close together and are tappable. The 3D scene behind
-                                   a pause menu still fills the whole screen (its draws
-                                   use the full viewport); a full-target backdrop draw
-                                   fills it too. On a standalone menu in a wide guest
-                                   mode the 640-authored art is centred in the target
-                                   and bk_menu_fill extends its edges over the sides
-                                   (replacing the guest's tiled wall repeat), so no
-                                   black borders or tiling remain. 0 everywhere else (gameplay
-                                   HUD and the map computer included). */
+    int menu_fit;               /* 1: a menu is up. Standalone menus stretch their
+                                   640-authored art over the whole game viewport
+                                   (Ray's picked composition: wider logo/panel/text,
+                                   nothing cropped, no side fill). Pause menus draw
+                                   pre-transformed (2D) art in the fitted rect while
+                                   the 3D scene behind them fills the whole screen;
+                                   a full-target backdrop draw fills it too. 0
+                                   everywhere else (gameplay HUD and the map
+                                   computer included). */
     int menu_over_gameplay;     /* 1: the menu sits over the 3D scene (pause):
-                                   its sides show the scene, never the side fill */
+                                   fitted rect, scene at the sides, no stretch */
 } FrameParams;
 
 enum { DIAG_NONE, DIAG_NO_BATCH, DIAG_NO_CULL, DIAG_FLIP_ZREMAP, DIAG_NO_SCREEN, DIAG_NO_3D, DIAG_DEPTH_LEQUAL,
@@ -183,7 +179,6 @@ typedef struct ButtonsCmd {
 void bk_params(const void *frame_params);
 void bk_init(const void *unused);       /* viewport and clear after a mode set */
 void bk_bars(const void *unused);       /* black bars around the game image */
-void bk_menu_fill(const void *unused);  /* extend menu art over uncovered sides */
 void bk_clear(const void *clear_cmd);
 void bk_quad(const void *quad_cmd);
 void bk_lights(const void *light_snapshot);
@@ -204,18 +199,15 @@ void bk_take_timing(uint64_t *state_us, uint64_t *gl_us);
  *   screen_x = game_x * (*scale_x) + (*offset_x)
  *   screen_y = game_y * (*scale_y) + (*offset_y)
  *
- * Both spaces are y DOWN from the top-left; game space is 0..rt_w by
- * 0..rt_h (the render target, e.g. 640x480), screen space is drawable
- * pixels (0..fb_w by 0..fb_h). The scales are the menu rect's width /
- * rt_w and height / rt_h; they differ when the menu is stretched to
- * fill the display (aspect=fill/widescreen) instead of pillarboxed.
- * (*offset_x, *offset_y) is the menu rect's top-left corner in drawable
- * pixels. The inverse (touch to game) is game = (screen - offset) /
- * scale, clamped to the game rect. Before the first frame the transform
- * is the identity (scales 1, offsets 0). While a menu is up over gameplay
- * (FrameParams menu_fit) the menu rect is the fitted near-4:3 rect, and the
- * transform is that rect -- the SAME rect the backend draws the menu's 2D
- * art in, so drawing and hit-testing cannot drift apart. */
+ * Both spaces are y DOWN from the top-left; standalone-menu game space
+ * is the 640-authored art window (0..rt_h*640/480 by 0..rt_h), pause
+ * game space is 0..rt_w by 0..rt_h, and screen space is drawable pixels
+ * (0..fb_w by 0..fb_h). (*offset_x, *offset_y) is the drawn menu's
+ * top-left corner in drawable pixels. The inverse (touch to game) is
+ * game = (screen - offset) / scale, clamped by the caller to the guest
+ * mode. Before the first frame the transform is the identity (scales 1,
+ * offsets 0). It is always the SAME transform the backend draws the
+ * menu's 2D art with, so drawing and hit-testing cannot drift apart. */
 void render_backend_menu_transform(float *scale_x, float *scale_y, float *offset_x, float *offset_y);
 
 #endif

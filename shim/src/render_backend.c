@@ -30,32 +30,34 @@ static FrameParams B;
 static GLuint overlay_font_tex;
 
 /* The fitted menu rect (GL space, y up, like B.vp): the render target's
- * aspect fitted inside the game viewport, centred. Used for pre-transformed
- * (2D) art and for the menu touch transform while a menu is up (B.menu_fit:
- * over gameplay, or on its own on the main menu); recomputed whenever the
- * frame params change. */
+ * aspect fitted inside the game viewport, centred. Pause menus use it for
+ * pre-transformed (2D) art and touch; standalone menus instead stretch
+ * their 640-authored art over the whole game viewport (below). Recomputed
+ * whenever the frame params change. */
 static int menu_x, menu_y, menu_w, menu_h;
-/* Set when a full-target backdrop/dim draw (or full-target blit) actually
- * covered the viewport this frame; bk_menu_fill consumes and resets it
- * at present. */
-static int frame_backdrop_seen;
-static GLuint menu_fill_tex;
 
 /* Guest menu art is authored in a 640x480 window. In a wide guest mode
  * (1068x480 on Ray's phone) the guest still submits that art anchored at
- * x=0 and fills the exposed right side with a tiled wall texture, so the
- * logo/panel sit left-of-centre. For a standalone menu, shift the
- * non-full-target menu draws right by half the extra guest width: the
- * 640-wide art window is then centred in the render target. Pause menus
- * are excluded -- their HUD/scene draws share the pre-transformed path
- * and their sides must keep showing the scene. The published touch
- * transform adds the same shift, so taps stay on the drawn items. */
-static float menu_art_shift(void)
+ * x=0 and fills the exposed right side with a tiled wall texture. Ray
+ * picked the full-stretch composition: on a standalone menu, map the
+ * 640-authored art window itself over the whole game viewport, so the
+ * logo/panel/text fill the screen wider and nothing is cropped or left
+ * at the sides. The published touch transform uses the identical scale
+ * and offset, so taps stay on the drawn items out to both edges.
+ * Pause menus are excluded: their HUD/scene draws share the
+ * pre-transformed path in wide guest coordinates, and stretching only
+ * the 640 window would crop/shift them; pause keeps its fitted rect
+ * with the scene at the sides. With aspect=keep the game viewport is
+ * already pillarboxed, so the stretch fills that viewport and the
+ * black bars outside it remain, as the opt-out intends. */
+static int menu_stretch(void)
 {
-    if (!B.menu_fit || B.menu_over_gameplay || B.rt_w <= 0 || B.rt_h <= 0)
-        return 0.0f;
-    float art_w = (float)B.rt_h * 640.0f / 480.0f;
-    return (float)B.rt_w > art_w ? ((float)B.rt_w - art_w) * 0.5f : 0.0f;
+    return B.menu_fit && !B.menu_over_gameplay && B.rt_w > 0 && B.rt_h > 0 &&
+           B.vp_w > 0 && B.vp_h > 0;
+}
+static float menu_art_width(void)
+{
+    return B.rt_h > 0 ? (float)B.rt_h * 640.0f / 480.0f : (float)B.rt_w;
 }
 static void fit_2d_rect(int vx, int vy, int vw, int vh, int *ox, int *oy, int *ow, int *oh);
 
@@ -73,10 +75,15 @@ static void publish_menu_transform(void)
 {
     float sx = 1.0f, sy = 1.0f, ox = 0.0f, oy = 0.0f;
     if (B.rt_w > 0 && B.rt_h > 0 && B.vp_w > 0 && B.vp_h > 0) {
-        if (B.menu_fit && menu_w > 0 && menu_h > 0) {
+        if (menu_stretch()) {
+            sx = (float)B.vp_w / menu_art_width();
+            sy = (float)B.vp_h / (float)B.rt_h;
+            ox = (float)B.vp_x;
+            oy = (float)(B.fb_h - (B.vp_y + B.vp_h));
+        } else if (B.menu_fit && menu_w > 0 && menu_h > 0) {
             sx = (float)menu_w / (float)B.rt_w;
             sy = (float)menu_h / (float)B.rt_h;
-            ox = (float)menu_x + menu_art_shift() * sx;
+            ox = (float)menu_x;
             oy = (float)(B.fb_h - (menu_y + menu_h));
         } else {
             sx = (float)B.vp_w / (float)B.rt_w;
@@ -98,6 +105,19 @@ void bk_params(const void *p)
     B = *(const FrameParams *)p;
     fit_2d_rect(B.vp_x, B.vp_y, B.vp_w, B.vp_h, &menu_x, &menu_y, &menu_w, &menu_h);
     publish_menu_transform();
+    if (menu_stretch()) {
+        static int logged_rt_w, logged_rt_h, logged_vp_w, logged_vp_h;
+        if (B.rt_w != logged_rt_w || B.rt_h != logged_rt_h ||
+            B.vp_w != logged_vp_w || B.vp_h != logged_vp_h) {
+            logged_rt_w = B.rt_w;
+            logged_rt_h = B.rt_h;
+            logged_vp_w = B.vp_w;
+            logged_vp_h = B.vp_h;
+            rt_log("menu: stretch full-viewport art=%.0fx%d vp=%d,%d %dx%d",
+                   (double)menu_art_width(), B.rt_h,
+                   B.vp_x, B.vp_y, B.vp_w, B.vp_h);
+        }
+    }
 }
 
 /* State setup and draw-call time (single thread with timing on). */
@@ -141,15 +161,14 @@ static void fit_2d_rect(int vx, int vy, int vw, int vh, int *ox, int *oy, int *o
 }
 
 /* The menu transform (see render_backend.h): game coords (y down) to
- * drawable pixels (y down), uniform scale, via the same fitted rect.
- * While a menu is up (B.menu_fit) the menu rect is the fitted near-4:3
- * rect -- the same rect load_screen_ortho draws the menu's 2D art in --
- * so drawing and hit-testing cannot drift apart. Otherwise the menu
- * rect is the whole game viewport, as before. */
+ * drawable pixels (y down). Standalone menus stretch the 640-authored
+ * art window over the whole game viewport; pause menus use the fitted
+ * rect. Either way it is the same transform load_screen_ortho draws
+ * with, so drawing and hit-testing cannot drift apart. */
 void render_backend_menu_transform(float *scale_x, float *scale_y, float *offset_x, float *offset_y)
 {
     /* Read the snapshot bk_params published (see above): the same
-     * fitted-rect or full-viewport numbers the backend draws with,
+     * stretch, fitted-rect or full-viewport numbers it draws with,
      * derived from the actual drawable/viewport/render target on
      * every params change -- never a hardcoded size or a cached scale
      * from a previous resolution. Retry while a publish is in flight
@@ -623,526 +642,10 @@ void bk_bars(const void *unused)
     glEnd();
 }
 
-/* Menu side fill, the guarantee behind the two-layer menu: if no
- * full-target backdrop covered the viewport this frame, extend the
- * 640x480 menu art's edge strips over the sides as a blurred ambient
- * extension instead of leaving the clear showing. Covers both
- * shapes: a 4:3 guest mode fitted in a wide viewport, and a wide guest
- * mode with the 640x480 art centred in it. Pause menus keep the 3D
- * scene at their sides (menu_over_gameplay) and the map computer never
- * sets menu_fit, so neither is touched. Touch is untouched: the UI
- * still draws in its rect and the published transform is unchanged.
- * Queued once per present from render_present, which is also the reset
- * point for frame_backdrop_seen.
- *
- * In a wide guest mode the sides hold the guest's tiled wall texture
- * (non-uniform, so the uniform-side test alone would leave the grid):
- * left/right are therefore always covered on a standalone wide menu,
- * unless a lone opaque backdrop already filled the viewport. The
- * ambient extension replaces the tiling with a smooth continuation
- * of the centred art. Two failure modes from the first version are
- * handled here:
- *  - glCopyTexImage2D of an NPOT strip under gl4es/GLES2 silently left
- *    an incomplete texture, which sampled as pure white bands. The
- *    strip now goes through glReadPixels + glTexImage2D (the upload
- *    path blits and the overlay font already prove), downsampled to a
- *    power-of-two size.
- *  - A side the guest already drew into (wide-mode background/logo
- *    extending past the centred art window) must not be painted over:
- *    each side is sampled first and only a uniform (clear-colour) side
- *    is filled.
- *
- * The first fill stretched one 64px edge strip across the whole side
- * (~481px on Ray's phone): a 7.5x horizontal stretch, so both sides
- * read as smeared streaks with a visible seam where the texture
- * character changed, and any foreground inside the strip (the green
- * OK/Cancel text sits within 64px of the Select Mission art's right
- * edge) was mirrored to the far screen edge as a bright green glitch.
- * Stretching the guest's background draw instead is not clean either:
- * the background is a full-target tiled wall (already full-viewport;
- * un-repeating its UVs would blow the grain up ~10x), and the art
- * window's background is baked into the composed picture with the
- * logo/panel, so it cannot be stretched separately. Cover-fitting the
- * whole art blurred would drag panel/logo colours to the seam.
- *
- * The second fill continued the art at natural scale, mirroring a
- * cleaned 128px strip segment by segment. On device that still read
- * as a kaleidoscope: every 128px segment join is a visible vertical
- * seam, the wall motifs repeat symmetrically on both sides, and the
- * cursor's black outline/shadow -- neither bright nor saturated, so
- * the foreground cleaning missed it -- repeated as black cursor-shaped
- * blobs. Any repeated copy of the strip has all three failure modes,
- * so the fill no longer repeats anything.
- *
- * The fill is now an ambient extension: the 128px edge strip is
- * reduced on the CPU to a 32 (distance from the art edge) x 128
- * (along the edge) texture of per-cell medians with foreground pixels
- * excluded outright (bright, saturated, or near-black: cursor body,
- * outline and shadow, text, panel, logo), empty cells diffused in
- * from their neighbours, outliers clamped toward a blurred reference,
- * then blurred hard in both axes. One quad per side stretches that
- * texture across the side -- no segments, so no joins; no repeats,
- * so no symmetry or repeated motifs; foreground never enters the
- * average, so no cursor/text ghosts. Colour at the seam is the
- * blurred edge column (full brightness, per-row vertical profile
- * preserved), fading with distance toward the strip's per-row ambient
- * average, darkening to 70% and desaturating toward the screen edge,
- * so the sides read as a soft vignette continuation of the menu
- * background rather than a pattern. bk_menu_fill runs at present,
- * after the guest cursor sprite is already in the framebuffer, so
- * there is no pre-cursor sample to take; exclusion plus median plus
- * blur is what keeps the cursor out. */
-static void ptr_cache_reset(void);
-static unsigned char *fill_src, *fill_dst;
-static size_t fill_src_cap, fill_dst_cap;
-
-static int fill_reserve(unsigned char **buf, size_t *cap, size_t need)
-{
-    if (*cap >= need)
-        return 1;
-    unsigned char *p = realloc(*buf, need);
-    if (!p)
-        return 0;
-    *buf = p;
-    *cap = need;
-    return 1;
-}
-
-/* 1 when the rect already holds varied guest content (not a uniform
- * clear): samples three lines across it and looks at luminance range. */
-static int fill_side_has_content(int x0, int y0, int x1, int y1, int vertical)
-{
-    int w = x1 - x0, h = y1 - y0;
-    if (w <= 0 || h <= 0)
-        return 0;
-    int lines = vertical ? h : w;
-    if (!fill_reserve(&fill_src, &fill_src_cap, (size_t)lines * 4u))
-        return 0;
-    glPixelStorei(GL_PACK_ALIGNMENT, 1);
-    for (int i = 0; i < 3; i++) {
-        int lo = 255, hi = 0;
-        if (vertical) {
-            int x = x0 + (w - 1) * i / 2;
-            glReadPixels(x, y0, 1, h, GL_RGBA, GL_UNSIGNED_BYTE, fill_src);
-        } else {
-            int y = y0 + (h - 1) * i / 2;
-            glReadPixels(x0, y, w, 1, GL_RGBA, GL_UNSIGNED_BYTE, fill_src);
-        }
-        for (int j = 0; j < lines; j++) {
-            const unsigned char *p = fill_src + (size_t)j * 4u;
-            int lum = (p[0] * 3 + p[1] * 6 + p[2]) / 10;
-            if (lum < lo) lo = lum;
-            if (lum > hi) hi = lum;
-        }
-        if (hi - lo > 32)
-            return 1;
-    }
-    return 0;
-}
-
-/* 1 when a strip pixel is foreground, not menu background, and must
- * never enter the ambient average: bright (cursor body, logo, white
- * text), saturated (green panel/text, amber text), or near-black
- * (cursor outline/shadow -- the pixels the old cleaning missed, which
- * then repeated as black blobs). The wall background is dark,
- * desaturated and mid-luminance, so it passes all three tests. */
-static int fill_pixel_foreground(const unsigned char *p)
-{
-    int r = p[0], g = p[1], b = p[2];
-    int lum = (r * 3 + g * 6 + b) / 10;
-    int hi = r > g ? (r > b ? r : b) : (g > b ? g : b);
-    int lo = r < g ? (r < b ? r : b) : (g < b ? g : b);
-    return lum > 165 || lum < 16 || (hi - lo > 80 && lum > 50);
-}
-
-/* Ambient texture geometry: 32 texels of distance from the art edge,
- * 128 along it (both powers of two for gl4es/GLES2). Stretched over a
- * ~481x1080 side that is one texel per ~15x8 display pixels -- far
- * below the blur scale, so bilinear sampling stays smooth. */
-#define FILL_DIST 32
-#define FILL_ALONG 128
-static float fill_grid[FILL_ALONG][FILL_DIST][3];
-static float fill_tmp[FILL_ALONG][FILL_DIST][3];
-static unsigned char fill_valid[FILL_ALONG][FILL_DIST];
-
-static unsigned char fill_median(unsigned char *v, int n)
-{
-    for (int i = 1; i < n; i++) {
-        unsigned char x = v[i];
-        int j = i - 1;
-        while (j >= 0 && v[j] > x) {
-            v[j + 1] = v[j];
-            j--;
-        }
-        v[j + 1] = x;
-    }
-    return v[n / 2];
-}
-
-/* Separable box blur of fill_grid into fill_tmp (edge-clamped), radius
- * rd along the distance axis and ra along the edge. */
-static void fill_blur(int rd, int ra)
-{
-    static float row[FILL_ALONG][FILL_DIST][3];
-    for (int a = 0; a < FILL_ALONG; a++)
-        for (int d = 0; d < FILL_DIST; d++)
-            for (int c = 0; c < 3; c++) {
-                float sum = 0.0f;
-                for (int k = -rd; k <= rd; k++) {
-                    int dd = d + k;
-                    if (dd < 0) dd = 0;
-                    if (dd >= FILL_DIST) dd = FILL_DIST - 1;
-                    sum += fill_grid[a][dd][c];
-                }
-                row[a][d][c] = sum / (float)(2 * rd + 1);
-            }
-    for (int a = 0; a < FILL_ALONG; a++)
-        for (int d = 0; d < FILL_DIST; d++)
-            for (int c = 0; c < 3; c++) {
-                float sum = 0.0f;
-                for (int k = -ra; k <= ra; k++) {
-                    int aa = a + k;
-                    if (aa < 0) aa = 0;
-                    if (aa >= FILL_ALONG) aa = FILL_ALONG - 1;
-                    sum += row[aa][d][c];
-                }
-                fill_tmp[a][d][c] = sum / (float)(2 * ra + 1);
-            }
-}
-
-/* Read the edge strip back and upload it as the ambient texture (see
- * the bk_menu_fill comment). The strip rect is (sx, sy, sw, sh) in
- * framebuffer pixels; vertical says the distance axis runs along x
- * (left/right sides, distance into the art from its edge column) as
- * opposed to y (bottom/top sides); edge_high says the art edge is at
- * the high end of that axis (right/top). The uploaded texture always
- * has u = distance from the edge (0 at the seam) and v = position
- * along the edge (0 at the bottom for left/right, at the left for
- * bottom/top), so each side is one quad with permuted UVs.
- * Returns 0 on allocation failure. */
-static int fill_upload_ambient(int sx, int sy, int sw, int sh,
-                               int vertical, int edge_high)
-{
-    if (!fill_reserve(&fill_src, &fill_src_cap, (size_t)sw * (size_t)sh * 4u) ||
-        !fill_reserve(&fill_dst, &fill_dst_cap,
-                      (size_t)FILL_DIST * (size_t)FILL_ALONG * 4u))
-        return 0;
-    glPixelStorei(GL_PACK_ALIGNMENT, 1);
-    glReadPixels(sx, sy, sw, sh, GL_RGBA, GL_UNSIGNED_BYTE, fill_src);
-    int dist_len = vertical ? sw : sh;
-    int along_len = vertical ? sh : sw;
-    /* Safety: on a hypothetical bright/saturated backdrop almost
-     * every pixel would count as foreground and the ambient would
-     * collapse to black. If the strip is nearly all foreground, it
-     * IS the background: sample it unfiltered instead. */
-    int fg = 0, sampled = 0;
-    for (int y = 0; y < sh; y += 7)
-        for (int x = 0; x < sw; x += 7) {
-            fg += fill_pixel_foreground(
-                fill_src + ((size_t)y * (size_t)sw + (size_t)x) * 4u);
-            sampled++;
-        }
-    int exclude_fg = sampled == 0 || fg * 10 < sampled * 9;
-    /* Per-cell median of the background pixels only. A median (not a
-     * mean) so a cursor covering part of a cell cannot tint it, and
-     * foreground exclusion so its outline/shadow cannot either. */
-    for (int a = 0; a < FILL_ALONG; a++) {
-        int a0 = a * along_len / FILL_ALONG;
-        int a1 = (a + 1) * along_len / FILL_ALONG;
-        if (a1 <= a0) a1 = a0 + 1;
-        int astep = (a1 - a0 + 7) / 8;
-        for (int d = 0; d < FILL_DIST; d++) {
-            int d0 = d * dist_len / FILL_DIST;
-            int d1 = (d + 1) * dist_len / FILL_DIST;
-            if (d1 <= d0) d1 = d0 + 1;
-            int dstep = (d1 - d0 + 7) / 8;
-            unsigned char rs[64], gs[64], bs[64];
-            int n = 0;
-            for (int sa = a0; sa < a1 && n < 64; sa += astep)
-                for (int sd = d0; sd < d1 && n < 64; sd += dstep) {
-                    int ld = edge_high ? dist_len - 1 - sd : sd;
-                    int x = vertical ? ld : sa;
-                    int y = vertical ? sa : ld;
-                    const unsigned char *p =
-                        fill_src + ((size_t)y * (size_t)sw + (size_t)x) * 4u;
-                    if (exclude_fg && fill_pixel_foreground(p))
-                        continue;
-                    rs[n] = p[0];
-                    gs[n] = p[1];
-                    bs[n] = p[2];
-                    n++;
-                }
-            fill_valid[a][d] = n > 0;
-            if (n > 0) {
-                fill_grid[a][d][0] = (float)fill_median(rs, n);
-                fill_grid[a][d][1] = (float)fill_median(gs, n);
-                fill_grid[a][d][2] = (float)fill_median(bs, n);
-            }
-        }
-    }
-    /* Cells that were all foreground (cursor body, a text glyph)
-     * diffuse in from their neighbours: background interpolation, no
-     * hole and no shape left behind. */
-    for (int iter = 0; iter < FILL_ALONG; iter++) {
-        int filled = 0, remaining = 0;
-        for (int a = 0; a < FILL_ALONG; a++)
-            for (int d = 0; d < FILL_DIST; d++) {
-                if (fill_valid[a][d])
-                    continue;
-                float sum[3] = { 0.0f, 0.0f, 0.0f };
-                int cnt = 0;
-                const int da[4] = { -1, 1, 0, 0 };
-                const int dd[4] = { 0, 0, -1, 1 };
-                for (int k = 0; k < 4; k++) {
-                    int aa = a + da[k], ddd = d + dd[k];
-                    if (aa < 0 || aa >= FILL_ALONG || ddd < 0 || ddd >= FILL_DIST)
-                        continue;
-                    if (!fill_valid[aa][ddd])
-                        continue;
-                    for (int c = 0; c < 3; c++)
-                        sum[c] += fill_grid[aa][ddd][c];
-                    cnt++;
-                }
-                if (cnt > 0) {
-                    for (int c = 0; c < 3; c++)
-                        fill_grid[a][d][c] = sum[c] / (float)cnt;
-                    fill_valid[a][d] = 2;   /* usable, but not a source yet */
-                    filled++;
-                } else {
-                    remaining++;
-                }
-            }
-        for (int a = 0; a < FILL_ALONG; a++)
-            for (int d = 0; d < FILL_DIST; d++)
-                if (fill_valid[a][d] == 2)
-                    fill_valid[a][d] = 1;
-        if (!remaining || !filled)
-            break;
-    }
-    /* Clamp outliers (a cursor shadow grey enough to pass as
-     * background, a wireframe line, a dark wall spot) toward a blurred
-     * reference, then blur hard twice. What survives is only the
-     * strip's slow colour variation. */
-    fill_blur(3, 5);
-    for (int a = 0; a < FILL_ALONG; a++)
-        for (int d = 0; d < FILL_DIST; d++)
-            for (int c = 0; c < 3; c++) {
-                float ref = fill_tmp[a][d][c];
-                float v = fill_grid[a][d][c];
-                if (v > ref + 26.0f) v = ref + 26.0f;
-                if (v < ref - 26.0f) v = ref - 26.0f;
-                fill_grid[a][d][c] = v;
-            }
-    fill_blur(3, 5);
-    memcpy(fill_grid, fill_tmp, sizeof fill_grid);
-    fill_blur(3, 5);
-    memcpy(fill_grid, fill_tmp, sizeof fill_grid);
-    /* Bake the distance falloff: at the seam the blurred edge colour
-     * at full brightness; toward the screen edge, fade to the strip's
-     * per-row ambient average (vertical profile kept, pattern gone),
-     * darken to 65% and desaturate, so the side reads as vignette. */
-    for (int a = 0; a < FILL_ALONG; a++) {
-        float avg[3] = { 0.0f, 0.0f, 0.0f };
-        for (int d = 0; d < FILL_DIST; d++)
-            for (int c = 0; c < 3; c++)
-                avg[c] += fill_grid[a][d][c] / (float)FILL_DIST;
-        for (int d = 0; d < FILL_DIST; d++) {
-            float t = ((float)d + 0.5f) / (float)FILL_DIST;
-            float ease = t * t * (3.0f - 2.0f * t);
-            float fade = 0.75f * ease;
-            float dark = 1.0f - 0.30f * ease;
-            float col[3];
-            for (int c = 0; c < 3; c++)
-                col[c] = fill_grid[a][d][c] * (1.0f - fade) + avg[c] * fade;
-            float lum = (col[0] * 3.0f + col[1] * 6.0f + col[2]) / 10.0f;
-            unsigned char *dst = fill_dst +
-                ((size_t)a * (size_t)FILL_DIST + (size_t)d) * 4u;
-            for (int c = 0; c < 3; c++) {
-                float v = (col[c] + (lum - col[c]) * 0.25f * t) * dark;
-                if (v < 0.0f) v = 0.0f;
-                if (v > 255.0f) v = 255.0f;
-                dst[c] = (unsigned char)(v + 0.5f);
-            }
-            dst[3] = 255;
-        }
-    }
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, FILL_DIST, FILL_ALONG, 0,
-                 GL_RGBA, GL_UNSIGNED_BYTE, fill_dst);
-    return 1;
-}
-
-/* One side quad with explicit corner UVs (u = distance from the art
- * edge, v = along it; see fill_upload_ambient). The falloff is baked
- * into the texture, so the vertex colour is plain white. */
-static void fill_quad_uv(float x0, float y0, float x1, float y1,
-                         const float uv[4][2])
-{
-    glColor4f(1, 1, 1, 1);
-    glBegin(GL_QUADS);
-    glTexCoord2f(uv[0][0], uv[0][1]); glVertex2f(x0, y0);
-    glTexCoord2f(uv[1][0], uv[1][1]); glVertex2f(x1, y0);
-    glTexCoord2f(uv[2][0], uv[2][1]); glVertex2f(x1, y1);
-    glTexCoord2f(uv[3][0], uv[3][1]); glVertex2f(x0, y1);
-    glEnd();
-}
-
-void bk_menu_fill(const void *unused)
-{
-    (void)unused;
-    int seen = frame_backdrop_seen;
-    frame_backdrop_seen = 0;
-#if defined(__vita__)
-    (void)seen;   /* vitaGL framebuffer-copy support unverified: keep old look */
-    return;
-#else
-    if (!B.menu_fit || B.menu_over_gameplay || seen)
-        return;
-    if (B.fb_w <= 0 || B.fb_h <= 0 || B.vp_w <= 0 || B.vp_h <= 0)
-        return;
-    /* The 640x480 menu art fitted inside the viewport (GL coords, y up). */
-    int art_x, art_y, art_w, art_h;
-    if ((int64_t)B.vp_w * 480 > (int64_t)B.vp_h * 640) {
-        art_h = B.vp_h;
-        art_w = (int)((int64_t)B.vp_h * 640 / 480);
-        art_x = B.vp_x + (B.vp_w - art_w) / 2;
-        art_y = B.vp_y;
-    } else {
-        art_w = B.vp_w;
-        art_h = (int)((int64_t)B.vp_w * 480 / 640);
-        art_x = B.vp_x;
-        art_y = B.vp_y + (B.vp_h - art_h) / 2;
-    }
-    int left_w = art_x - B.vp_x;
-    int right_w = (B.vp_x + B.vp_w) - (art_x + art_w);
-    int bottom_h = art_y - B.vp_y;
-    int top_h = (B.vp_y + B.vp_h) - (art_y + art_h);
-    if (left_w <= 0 && right_w <= 0 && bottom_h <= 0 && top_h <= 0)
-        return;
-    /* Wide standalone menus: the sides are the guest's tiled wall
-     * repeat, so cover them even though they are non-uniform. Narrower
-     * targets keep the old rule -- only uniform sides are filled, and
-     * guest content already there stays. */
-    int wide_menu = (int64_t)B.rt_w * 480 > (int64_t)B.rt_h * 640;
-    int fill_left = left_w > 0 &&
-        (wide_menu ||
-         !fill_side_has_content(B.vp_x, B.vp_y, art_x, B.vp_y + B.vp_h, 1));
-    int fill_right = right_w > 0 &&
-        (wide_menu ||
-         !fill_side_has_content(art_x + art_w, B.vp_y, B.vp_x + B.vp_w,
-                                B.vp_y + B.vp_h, 1));
-    int fill_bottom = bottom_h > 0 &&
-        !fill_side_has_content(art_x, B.vp_y, art_x + art_w, art_y, 0);
-    int fill_top = top_h > 0 &&
-        !fill_side_has_content(art_x, art_y + art_h, art_x + art_w,
-                               B.vp_y + B.vp_h, 0);
-    static int logged_key;
-    int key = (B.fb_w << 8) ^ B.fb_h ^ (art_x << 4) ^ art_w ^
-              (fill_left << 1) ^ (fill_right << 2) ^
-              (fill_bottom << 3) ^ (fill_top << 4) ^ (wide_menu << 5);
-    if (key != logged_key) {
-        logged_key = key;
-        rt_log("menu fill: fb=%dx%d vp=%d,%d %dx%d art=%d,%d %dx%d "
-               "fill L%d R%d B%d T%d wide=%d shift=%.1f mode=ambient32x128 glerr=%u",
-               B.fb_w, B.fb_h, B.vp_x, B.vp_y, B.vp_w, B.vp_h,
-               art_x, art_y, art_w, art_h,
-               fill_left, fill_right, fill_bottom, fill_top,
-               wide_menu, (double)menu_art_shift(),
-               (unsigned)glGetError());
-    }
-    if (!fill_left && !fill_right && !fill_bottom && !fill_top)
-        return;
-    if (!menu_fill_tex)
-        glGenTextures(1, &menu_fill_tex);
-    glDisable(GL_SCISSOR_TEST);
-    glDisable(GL_BLEND);
-    glDisable(GL_DEPTH_TEST);
-    glDisable(GL_ALPHA_TEST);
-    glDisable(GL_CULL_FACE);
-    glDisable(GL_LIGHTING);
-    glDisable(GL_FOG);
-    glActiveTexture(GL_TEXTURE1);
-    glDisable(GL_TEXTURE_2D);
-    glActiveTexture(GL_TEXTURE0);
-    glEnable(GL_TEXTURE_2D);
-    glBindTexture(GL_TEXTURE_2D, menu_fill_tex);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    /* MODULATE with white vertices: the distance falloff is baked
-     * into the ambient texture. RGB/alpha scales stay 1 so no
-     * combiner state leaks in. */
-    glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
-#if defined(GL_RGB_SCALE)
-    glTexEnvi(GL_TEXTURE_ENV, GL_RGB_SCALE, 1);
-#endif
-#if defined(GL_ALPHA_SCALE)
-    glTexEnvi(GL_TEXTURE_ENV, GL_ALPHA_SCALE, 1);
-#endif
-    glDisableClientState(GL_COLOR_ARRAY);
-    glDisableClientState(GL_NORMAL_ARRAY);
-    glDisableClientState(GL_TEXTURE_COORD_ARRAY);
-    glDisableClientState(GL_VERTEX_ARRAY);
-    ptr_cache_reset();
-    c_viewport(0, 0, B.fb_w, B.fb_h);
-    float m[16];
-    ortho_matrix(0, B.fb_w, 0, B.fb_h, -1, 1, m);
-    c_load_matrix(GL_PROJECTION, m);
-    c_load_matrix(GL_MODELVIEW, identity_matrix);
-    c_color(1, 1, 1, 1);
-    /* Each side: read a 128px strip from the art edge, reduce it to
-     * the ambient texture and stretch that across the side in one
-     * quad (see fill_upload_ambient). The quad overlaps the art by a
-     * pixel so no clear-colour hairline can open at the seam; the
-     * texel there is the full-brightness blurred edge column. */
-    const int strip = 128;
-    if (fill_left) {
-        int sw = strip;
-        if (sw > art_w / 2) sw = art_w / 2;
-        if (art_x + sw > B.fb_w) sw = B.fb_w - art_x;
-        static const float uv[4][2] = { { 1, 0 }, { 0, 0 }, { 0, 1 }, { 1, 1 } };
-        if (sw > 0 && fill_upload_ambient(art_x, art_y, sw, art_h, 1, 0))
-            fill_quad_uv((float)B.vp_x, (float)B.vp_y,
-                         (float)(art_x + 1), (float)(B.vp_y + B.vp_h), uv);
-    }
-    if (fill_right) {
-        int sw = strip;
-        if (sw > art_w / 2) sw = art_w / 2;
-        int sx = art_x + art_w - sw;
-        if (sx < 0) { sw += sx; sx = 0; }
-        static const float uv[4][2] = { { 0, 0 }, { 1, 0 }, { 1, 1 }, { 0, 1 } };
-        if (sw > 0 && fill_upload_ambient(sx, art_y, sw, art_h, 1, 1))
-            fill_quad_uv((float)(art_x + art_w - 1), (float)B.vp_y,
-                         (float)(B.vp_x + B.vp_w), (float)(B.vp_y + B.vp_h), uv);
-    }
-    if (fill_bottom) {
-        int sh = strip;
-        if (sh > art_h / 2) sh = art_h / 2;
-        if (art_y + sh > B.fb_h) sh = B.fb_h - art_y;
-        static const float uv[4][2] = { { 1, 0 }, { 1, 1 }, { 0, 1 }, { 0, 0 } };
-        if (sh > 0 && fill_upload_ambient(art_x, art_y, art_w, sh, 0, 0))
-            fill_quad_uv((float)art_x, (float)B.vp_y,
-                         (float)(art_x + art_w), (float)(art_y + 1), uv);
-    }
-    if (fill_top) {
-        int sh = strip;
-        if (sh > art_h / 2) sh = art_h / 2;
-        int sy = art_y + art_h - sh;
-        if (sy < 0) { sh += sy; sy = 0; }
-        static const float uv[4][2] = { { 0, 0 }, { 0, 1 }, { 1, 1 }, { 1, 0 } };
-        if (sh > 0 && fill_upload_ambient(art_x, sy, art_w, sh, 0, 1))
-            fill_quad_uv((float)art_x, (float)(art_y + art_h - 1),
-                         (float)(art_x + art_w), (float)(B.vp_y + B.vp_h), uv);
-    }
-#endif
-}
-
 void bk_init(const void *unused)
 {
     (void)unused;
     overlay_font_tex = 0;  /* GL context may have been recreated */
-    menu_fill_tex = 0;
-    frame_backdrop_seen = 0;
     c_viewport(0, 0, B.fb_w, B.fb_h);
     glClearColor(0, 0, 0, 1);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
@@ -1247,27 +750,6 @@ static int draw_is_full_target(const DrawCmd *d)
     return 1;
 }
 
-/* 1 when a draw's stage-0 UVs span more than one texture repeat: a
- * single full-target quad can still be the guest's tiled wall (UVs
- * running past 1), not a composed backdrop image. Client arrays only;
- * buffer-object draws keep the old behaviour. */
-static int draw_uv_repeats(const DrawCmd *d)
-{
-    if (!d->A.uv[0] || d->A.vbo || d->nv == 0)
-        return 0;
-    int stride = d->A.stride > 0 ? d->A.stride : 8;
-    const char *base = (const char *)d->A.uv[0];
-    float min_u = 1e9f, max_u = -1e9f, min_v = 1e9f, max_v = -1e9f;
-    for (uint32_t i = 0; i < d->nv; i++) {
-        const float *uv = (const float *)(base + (size_t)i * (size_t)stride);
-        if (uv[0] < min_u) min_u = uv[0];
-        if (uv[0] > max_u) max_u = uv[0];
-        if (uv[1] < min_v) min_v = uv[1];
-        if (uv[1] > max_v) max_v = uv[1];
-    }
-    return max_u - min_u > 1.02f || max_v - min_v > 1.02f;
-}
-
 /* Orthographic projection over the whole render target in D3D pixel coordinates.
  * D3D samples pixel centers at integer coordinates, GL at +0.5, so the image is
  * moved by half a pixel. When the game image is scaled up, though, every window
@@ -1278,14 +760,16 @@ static int draw_uv_repeats(const DrawCmd *d)
  * and to the right. */
 static void load_screen_ortho_mode(int texel_snap, int full)
 {
-    /* Two layers while a menu is up: a full-target draw (the menu backdrop)
-     * fills the whole viewport, everything else goes into the fitted menu
-     * rect -- the menu (green panel, text, cursor) sits centred at near-4:3
-     * while the background behind it still fills the screen. The ortho stays
-     * over the whole render target in both cases, so only the viewport
-     * changes. 3D draws never come through here. */
+    /* Standalone menu (not full-target backdrop): stretch the
+     * 640-authored art window over the whole game viewport. Full-target
+     * backdrop/dim draws and pause-menu art keep their existing paths:
+     * backdrop fills the viewport in render-target coordinates, pause
+     * art uses the fitted rect with the scene at its sides. The ortho
+     * right edge is therefore the art width only for the standalone
+     * stretch; every other pre-transformed draw spans the target. */
+    int stretch = !full && menu_stretch();
     int ew = B.vp_w, eh = B.vp_h;
-    if (B.menu_fit && !full && menu_w > 0 && menu_h > 0) {
+    if (B.menu_fit && !full && !stretch && menu_w > 0 && menu_h > 0) {
         c_viewport(menu_x, menu_y, menu_w, menu_h);
         ew = menu_w;
         eh = menu_h;
@@ -1300,20 +784,18 @@ static void load_screen_ortho_mode(int texel_snap, int full)
      * blit/overlay paths and the published touch transform. */
     (void)texel_snap;
     double off = (ew != B.rt_w || eh != B.rt_h) ? 0.0 : 0.5;
-    /* Standalone wide menu: centre the 640-authored art window (see
-     * menu_art_shift). Full-target backdrop/dim draws stay unshifted
-     * and fill the viewport; bk_menu_fill covers tiled sides. */
-    double shift = full ? 0.0 : (double)menu_art_shift();
+    double right = stretch ? (double)menu_art_width() : (double)B.rt_w;
     static int logged_off_key;
     int off_key = (B.rt_w << 16) ^ B.rt_h ^ (ew << 4) ^ eh ^ (off != 0.0) ^
-                  ((int)shift << 8) ^ (full << 1);
+                  (stretch << 8) ^ (full << 1);
     if (off_key != logged_off_key) {
         logged_off_key = off_key;
-        rt_log("ortho: rt=%dx%d effvp=%dx%d off=%.3f shift=%.1f menu_fit=%d full=%d",
-               B.rt_w, B.rt_h, ew, eh, off, shift, B.menu_fit, full);
+        rt_log("ortho: rt=%dx%d effvp=%dx%d off=%.3f menu_fit=%d full=%d mode=%s",
+               B.rt_w, B.rt_h, ew, eh, off, B.menu_fit, full,
+               stretch ? "menu-stretch-full-viewport" : "fitted");
     }
     float m[16];
-    ortho_matrix(-shift - off, B.rt_w - shift - off, B.rt_h - off, -off, 0.0, -1.0, m);
+    ortho_matrix(-off, right - off, B.rt_h - off, -off, 0.0, -1.0, m);
     if (use_z_remap()) {
         c_depthrange(0.0f, 1.0f);
     } else {
@@ -1325,8 +807,9 @@ static void load_screen_ortho_mode(int texel_snap, int full)
     c_load_matrix(GL_MODELVIEW, identity_matrix);
 }
 
-/* 2D in the fitted menu rect (the UI box, text) unless it is a full-target
- * draw; blits call this and then force the full viewport themselves. */
+/* 2D menu art (standalone stretch or pause fitted rect) unless it is a
+ * full-target draw; blits call this and then force the full viewport
+ * themselves when they are not menu art. */
 static void load_screen_ortho(int texel_snap)
 {
     load_screen_ortho_mode(texel_snap, 0);
@@ -1370,9 +853,6 @@ void bk_quad(const void *p)
 {
     const QuadCmd *q = p;
     const int w = q->w, h = q->h;
-    if (B.menu_fit && !q->blend && q->dr.l <= 2 && q->dr.t <= 2 &&
-        q->dr.r >= B.rt_w - 2 && q->dr.b >= B.rt_h - 2)
-        frame_backdrop_seen = 1;   /* opaque full-target blit already fills */
     glBindTexture(GL_TEXTURE_2D, rq_tex_name(q->tex));
 #if defined(__vita__)
     /* vitaGL's glTexSubImage2D writes in place while earlier draws of this frame are
@@ -1412,12 +892,12 @@ void bk_quad(const void *p)
     }
     glDisable(GL_BLEND);
     load_screen_ortho(0);
-    /* A whole-target blit (loading screens, video) never uses the fitted
-     * menu rect. A blit inside the 640-authored menu art window is menu
-     * art, though: keep load_screen_ortho's centred transform so it moves
-     * with the panel/text instead of staying anchored left. */
-    float art_w = B.rt_h > 0 ? (float)B.rt_h * 640.0f / 480.0f : 0.0f;
-    int menu_art_blit = menu_art_shift() > 0.0f && q->dr.l >= -2 &&
+    /* A whole-target blit (loading screens, video) never uses the menu
+     * transform. A blit inside the 640-authored menu art window is menu
+     * art, though: keep load_screen_ortho's full-viewport stretch so it
+     * moves and widens with the panel/text. */
+    float art_w = menu_art_width();
+    int menu_art_blit = menu_stretch() && q->dr.l >= -2 &&
                         (float)q->dr.r <= art_w + 2.0f && q->dr.t >= -2 &&
                         q->dr.b <= B.rt_h + 2;
     if (!menu_art_blit) {
@@ -1898,14 +1378,6 @@ static void apply_transforms(const DrawCmd *d)
         /* Front-end classification first; the lone-quad heuristic stays
          * as a fallback for paths that do not classify (dynvb). */
         int full = d->L.full_target || draw_is_full_target(d);
-        /* Only a lone opaque textured backdrop counts as covering the
-         * sides: a transparent dim, an untextured quad, or the guest's
-         * tiled wall background (full bounds, interior vertices) must
-         * not suppress the side fill that replaces the tiling. */
-        if (B.menu_fit && full && d->stage[0].tex && !d->blend &&
-            !frame_backdrop_seen && draw_is_full_target(d) &&
-            !draw_uv_repeats(d))
-            frame_backdrop_seen = 1;
         load_screen_ortho_mode(d->stage[0].tex && d->stage[0].magf == GL_NEAREST, full);
         return;
     }
