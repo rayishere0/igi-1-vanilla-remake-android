@@ -606,6 +606,8 @@ static void c_color(float r, float g, float b, float a)
 }
 #define glColor4f c_color
 
+static void ptr_cache_reset(void);   /* defined with bk_draw below */
+
 /* Paint the area outside the game image black (glClear alone is not reliable
  * outside the viewport on vitaGL). */
 void bk_bars(const void *unused)
@@ -641,6 +643,7 @@ void bk_bars(const void *unused)
         glVertex2f(quads[i][0], quads[i][3]);
     }
     glEnd();
+    ptr_cache_reset();
 }
 
 void bk_init(const void *unused)
@@ -920,6 +923,7 @@ void bk_quad(const void *p)
     glTexCoord2f(u0, v1);
     glVertex2f((float)dr->l, (float)dr->b);
     glEnd();
+    ptr_cache_reset();
 }
 
 /* ---- 3D state ----------------------------------------------------------- */
@@ -1055,6 +1059,7 @@ static int apply_stages(const DrawCmd *d)
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, st->minf);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, st->magf);
 #if !defined(__vita__)
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, st->max_level);
 #endif
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, st->wrap_s);
@@ -1096,6 +1101,7 @@ void bk_sampler(const void *draw_stage)
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, st->minf);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, st->magf);
 #if !defined(__vita__)
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, 0);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, st->max_level);
 #endif
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, st->wrap_s);
@@ -1471,6 +1477,28 @@ void bk_draw(const void *cmd)
     apply_states(d);
     int stages = apply_stages(d);
     apply_transforms(d);
+#if !defined(__vita__)
+    if (B.menu_fit && stages > 0) {
+        static int menu_frame_logged;
+        if (!menu_frame_logged) {
+            menu_frame_logged = 1;
+            GLint vp[4] = { 0, 0, 0, 0 };
+            GLint bound = 0, minf = 0, magf = 0, base_level = -1, max_level = -1;
+            glGetIntegerv(GL_VIEWPORT, vp);
+            glGetIntegerv(GL_TEXTURE_BINDING_2D, &bound);
+            if (bound) {
+                glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, &minf);
+                glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, &magf);
+                glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, &base_level);
+                glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, &max_level);
+            }
+            rt_log("menu frame: drawable %dx%d guest %dx%d viewport %d,%d %dx%d "
+                   "gl_viewport %d,%d %dx%d tex %d minf 0x%x magf 0x%x base_level %d max_level %d",
+                   B.fb_w, B.fb_h, B.rt_w, B.rt_h, B.vp_x, B.vp_y, B.vp_w, B.vp_h,
+                   vp[0], vp[1], vp[2], vp[3], bound, minf, magf, base_level, max_level);
+        }
+    }
+#endif
 
     /* Pointers are offsets into A->vbo while it is bound (vitaGL and GL record
      * the binding with each pointer). */
