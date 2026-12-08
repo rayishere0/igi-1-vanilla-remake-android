@@ -344,9 +344,16 @@ def patch_ingame_menu(script):
     pause = screen_of(script, 900)
     if pause is None:
         raise Error("pause screen 900 not found in ingamemenu.qvm")
-    add_entry(rows_frame_of(pause), "MenuManager_PushScreen(%d)\n" % CHEATS_SCREEN, "Cheats")
-    add_entry(rows_frame_of(pause), "Customise_Open()", "Customise Controls")
-    add_entry(rows_frame_of(pause), "Customise_Reset()", "Reset Controls")
+    # Increase the pause menu background frame and list heights to fit the new rows
+    if pause.args[7] == 410:
+        pause.args[7] = 450
+    rows_frame = rows_frame_of(pause)
+    if rows_frame.args[7] == 200:
+        rows_frame.args[7] = 250
+
+    add_entry(rows_frame, "MenuManager_PushScreen(%d)\n" % CHEATS_SCREEN, "Cheats")
+    add_entry(rows_frame, "Customise_Open()", "Customise Controls")
+    add_entry(rows_frame, "Customise_Reset()", "Reset Controls")
     mgr = manager_of(script)
     if not screen_of(script, CHEATS_SCREEN):
         # TRUE: commit the widgets on leaving, so a ToggleBox's Set runs.

@@ -178,11 +178,13 @@ static void apply_cheats(Ctx *c, uint32_t sp, uint32_t player)
          * when the player node changes (mission reload). */
         static uint32_t last_player;
         static int prev_dead;
+        static int prev_weapons;
         int dead_now = (RD32(player + HUMAN_DEAD_FLAG) & 0x20000u) != 0u ||
                        RD8(player + HUMAN_DEAD_BYTE) != 0u;
         if (player != last_player) {
             last_player = player;
             prev_dead = 0;
+            prev_weapons = 0;
         }
         if (dead_now && !prev_dead) {
             WR32(player + HUMAN_DEAD_FLAG, RD32(player + HUMAN_DEAD_FLAG) & ~0x20000u);
@@ -221,7 +223,10 @@ static void apply_cheats(Ctx *c, uint32_t sp, uint32_t player)
             }
         }
 
-        if (weapons) {
+        int weapons_trigger = weapons && !prev_weapons;
+        prev_weapons = weapons;
+
+        if (weapons_trigger) {
             /* Grant every roster weapon the player does not own, with rounds
              * = the record's clip size. Human::GunPickup(human, {id,
              * rounds}): the struct lives in host-owned guest scratch, like
