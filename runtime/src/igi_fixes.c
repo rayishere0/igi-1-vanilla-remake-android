@@ -107,17 +107,67 @@ uint32_t win32_tick_count(void);   /* shim/src/kernel32.c (also declared below, 
  * after which input is gameplay again. The cutscene window clears it
  * positively (a cutscene is never a menu). */
 #define MENU_GRACE_MS 300u
+#define WINDOW_STATE_MENU_ACTIVE 2u   /* a menu screen is active (see save_config) */
+#define WINDOW_STATE_OFFSET 0x28u     /* the window's state field (probe below) */
 static uint32_t menu_window;      /* last window rendered in a menu state */
 static uint32_t menu_state;       /* its state */
 static uint32_t menu_last_ms;     /* win32_tick_count() at that render */
 static uint32_t gameplay_last_ms; /* win32_tick_count() at the last state-9 (gameplay HUD) render */
+static uint32_t menu_frames_since = 999u;     /* presented frames since last menu render */
+static uint32_t gameplay_frames_since = 999u; /* presented frames since last HUD render */
 
-/* 1 while a menu window was rendered recently (see above). */
+/* 1 while a menu screen is up. NOT purely render-recency: a static
+ * pause menu does not necessarily re-render every frame (nothing on it
+ * changed), so a 300 ms grace expires under a perfectly live menu --
+ * menu_fit drops, the fitted rect flips to the full viewport, the
+ * touch transform flips with it, and the next press (which dirties the
+ * menu and re-renders it) flips both back. That flip-flop is the
+ * pause-menu cursor stutter Ray reports on press and hold, and PR #5's
+ * sticky over-gameplay latch could not fix it because the latch itself
+ * cleared when this grace expired.
+ *
+ * So the menu is latched by its own state field: while the remembered
+ * window still reads state 2 (screen active -- the state save_config
+ * watches it leave), the menu is up however long since it last
+ * rendered. The grace remains as the fallback for transition states
+ * (closing/switching screens render in other states, then stop): once
+ * the window leaves state 2 and stops rendering, the menu expires
+ * MENU_GRACE_MS after its last render, as before. Gameplay (9) and
+ * cutscene (16) are never menu-live. */
 static int menu_live(void)
 {
     if (!menu_window)
         return 0;
-    return win32_tick_count() - menu_last_ms <= MENU_GRACE_MS;   /* unsigned: wrap-safe */
+    uint32_t state = RD32(menu_window + WINDOW_STATE_OFFSET);
+    if (state == WINDOW_STATE_GAMEPLAY || state == WINDOW_STATE_CUTSCENE)
+        return 0;
+    int live;
+    if (state == WINDOW_STATE_MENU_ACTIVE) {
+        /* Diagnostic, once per menu window: proof the latch is what
+         * holds the menu (and its transform) steady past the grace. */
+        static uint32_t latch_logged_window;
+        if (win32_tick_count() - menu_last_ms > MENU_GRACE_MS &&
+            latch_logged_window != menu_window) {
+            latch_logged_window = menu_window;
+            rt_log("menu: latch held window=%08X state=%u age_ms=%u",
+                   menu_window, state, win32_tick_count() - menu_last_ms);
+        }
+        live = 1;
+    } else {
+        /* Transition states: expiry needs BOTH the wall-clock grace and
+         * presented frames without the menu -- a paused/hitched loop
+         * that presents slowly must not expire a menu no frame was
+         * presented without. After a real close gameplay presents at
+         * full rate, so exit latency grows by at most a few frames. */
+        live = win32_tick_count() - menu_last_ms <= MENU_GRACE_MS ||
+               menu_frames_since <= 3u;
+    }
+    static int was_live;
+    if (was_live && !live)
+        rt_log("menu: live->dead ms=%u frames_since=%u state=%u",
+               win32_tick_count() - menu_last_ms, menu_frames_since, state);
+    was_live = live;
+    return live;
 }
 
 int igi_skip_cutscene_2d(void)
@@ -135,6 +185,10 @@ void igi_end_frame(void)
     igi_controls_end_frame();
     if (++ui_frames > 2u)
         ui_state = IGI_UI_NONE;   /* no UI window drawn lately (videos, loading) */
+    if (menu_frames_since < 999u)
+        menu_frames_since++;
+    if (gameplay_frames_since < 999u)
+        gameplay_frames_since++;
     if (computer_frames <= COMPUTER_SEEN_FRAMES)
         computer_frames++;
 }
@@ -176,7 +230,8 @@ int igi_menu_over_gameplay(void)
         menu_over_gameplay_latched = 0;
         return 0;
     }
-    if (win32_tick_count() - gameplay_last_ms <= MENU_GRACE_MS)   /* unsigned: wrap-safe */
+    if (win32_tick_count() - gameplay_last_ms <= MENU_GRACE_MS ||
+        gameplay_frames_since <= 3u)
         menu_over_gameplay_latched = 1;
     return menu_over_gameplay_latched;
 }
@@ -507,15 +562,26 @@ void rt_probe(Ctx *c, uint32_t func)
              * positively (its first render), so the cutscene is never
              * mistaken for a menu even within the grace period. */
             menu_window = 0;
+            menu_frames_since = 999u;
         } else if (state == WINDOW_STATE_GAMEPLAY) {
             gameplay_last_ms = win32_tick_count();
+            gameplay_frames_since = 0;
         } else {
             /* A menu-state render refreshes the remembered menu window (see
              * the note by menu_window): the HUD window rendering after it
-             * must not erase it. */
+             * must not erase it. Transitions are logged (capped) so a
+             * logcat shows whether the remembered window/state flips
+             * under a static pause menu. */
+            if (obj != menu_window || state != menu_state) {
+                static uint32_t menu_transitions;
+                if (menu_transitions < 40u || (menu_transitions % 60u) == 0u)
+                    rt_log("menu: window %08X state %u", obj, state);
+                menu_transitions++;
+            }
             menu_window = obj;
             menu_state = state;
             menu_last_ms = win32_tick_count();
+            menu_frames_since = 0;
         }
         break;
     }
@@ -544,9 +610,26 @@ void rt_probe(Ctx *c, uint32_t func)
     case 0x0048A5D0u:
         loading_screen(func, sp);
         break;
-    case 0x0046AC30u:
-        computer_frames = 0;   /* the map computer screen is updating */
+    case 0x0046AC30u: {
+        /* The map computer screen is updating. Diagnostic for a future
+         * crosshair servo: the crosshair position is not readable from
+         * anything this repo establishes (WINDOW_MOUSE is a menu
+         * window's cursor; the computer keeps its own), so log what
+         * this function is handed -- the first calls after each open
+         * and every 60th -- to find the computer object (its this /
+         * first argument) whose fields accumulate the DirectInput
+         * delta. No address is assumed here; this only records. */
+        static uint32_t comp_calls;
+        if (computer_frames > COMPUTER_SEEN_FRAMES)
+            comp_calls = 0;               /* fresh open */
+        computer_frames = 0;
+        if (comp_calls < 4u || (comp_calls % 60u) == 0u)
+            rt_log("computer: 0x46AC30 call=%u ret=%08X args %08X %08X %08X %08X",
+                   comp_calls, RD32(sp), RD32(sp + 4u), RD32(sp + 8u),
+                   RD32(sp + 12u), RD32(sp + 16u));
+        comp_calls++;
         break;
+    }
     case 0x004234E0u:
         igi_controls_probe(c, func, sp);
         return;   /* every frame of the controls screen */

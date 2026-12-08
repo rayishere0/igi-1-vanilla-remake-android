@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>   /* sinf/cosf/sqrtf for the Android on-screen button circles/icons */
+#include <stdatomic.h>
 
 #if defined(__APPLE__)
 #define GL_SILENCE_DEPRECATION
@@ -35,10 +36,45 @@ static FrameParams B;
 static int menu_x, menu_y, menu_w, menu_h;
 static void fit_2d_rect(int vx, int vy, int vw, int vh, int *ox, int *oy, int *ow, int *oh);
 
+/* The menu transform snapshot the touch layer reads. bk_params runs on
+ * the render thread; render_backend_menu_transform is called from the
+ * game/platform thread. Reading B/menu_* directly there could tear
+ * (new menu_fit, old rect) mid-update. bk_params publishes the exact
+ * scale/offset it draws with through this sequence lock; the touch
+ * inverse is then built from identical numbers, never a torn mix.
+ * Identity until the first params, as before. */
+static _Atomic unsigned snap_seq;
+static float snap_sx = 1.0f, snap_sy = 1.0f, snap_ox, snap_oy;
+
+static void publish_menu_transform(void)
+{
+    float sx = 1.0f, sy = 1.0f, ox = 0.0f, oy = 0.0f;
+    if (B.rt_w > 0 && B.rt_h > 0 && B.vp_w > 0 && B.vp_h > 0) {
+        if (B.menu_fit && menu_w > 0 && menu_h > 0) {
+            sx = (float)menu_w / (float)B.rt_w;
+            sy = (float)menu_h / (float)B.rt_h;
+            ox = (float)menu_x;
+            oy = (float)(B.fb_h - (menu_y + menu_h));
+        } else {
+            sx = (float)B.vp_w / (float)B.rt_w;
+            sy = (float)B.vp_h / (float)B.rt_h;
+            ox = (float)B.vp_x;
+            oy = (float)(B.fb_h - (B.vp_y + B.vp_h));
+        }
+    }
+    atomic_fetch_add_explicit(&snap_seq, 1u, memory_order_acq_rel);   /* odd: writing */
+    snap_sx = sx;
+    snap_sy = sy;
+    snap_ox = ox;
+    snap_oy = oy;
+    atomic_fetch_add_explicit(&snap_seq, 1u, memory_order_acq_rel);   /* even: stable */
+}
+
 void bk_params(const void *p)
 {
     B = *(const FrameParams *)p;
     fit_2d_rect(B.vp_x, B.vp_y, B.vp_w, B.vp_h, &menu_x, &menu_y, &menu_w, &menu_h);
+    publish_menu_transform();
 }
 
 /* State setup and draw-call time (single thread with timing on). */
@@ -89,30 +125,26 @@ static void fit_2d_rect(int vx, int vy, int vw, int vh, int *ox, int *oy, int *o
  * rect is the whole game viewport, as before. */
 void render_backend_menu_transform(float *scale_x, float *scale_y, float *offset_x, float *offset_y)
 {
-    /* B.vp is already the rect the game is drawn in (update_letterbox
-     * computed it: fill = whole drawable, keep = pillarboxed). Outside the
-     * menu-fit case, do NOT re-fit it here -- fit_2d_rect would re-impose
-     * pillarbox on a stretched (fill) viewport and the touch hit-test
-     * would drift away from the drawn menu. The fitted rect itself is
-     * computed once in bk_params, not here. */
-    if (B.rt_w <= 0 || B.rt_h <= 0 || B.vp_w <= 0 || B.vp_h <= 0) {
-        *scale_x = 1.0f;
-        *scale_y = 1.0f;
-        *offset_x = 0.0f;
-        *offset_y = 0.0f;
-        return;
+    /* Read the snapshot bk_params published (see above): the same
+     * fitted-rect or full-viewport numbers the backend draws with,
+     * derived from the actual drawable/viewport/render target on
+     * every params change -- never a hardcoded size or a cached scale
+     * from a previous resolution. Retry while a publish is in flight
+     * so the four values always come from one params set. */
+    for (;;) {
+        unsigned seq = atomic_load_explicit(&snap_seq, memory_order_acquire);
+        if (seq & 1u)
+            continue;
+        float sx = snap_sx, sy = snap_sy, ox = snap_ox, oy = snap_oy;
+        atomic_thread_fence(memory_order_acquire);
+        if (atomic_load_explicit(&snap_seq, memory_order_acquire) == seq) {
+            *scale_x = sx;
+            *scale_y = sy;
+            *offset_x = ox;
+            *offset_y = oy;
+            return;
+        }
     }
-    if (B.menu_fit && menu_w > 0 && menu_h > 0) {
-        *scale_x = (float)menu_w / (float)B.rt_w;
-        *scale_y = (float)menu_h / (float)B.rt_h;
-        *offset_x = (float)menu_x;
-        *offset_y = (float)(B.fb_h - (menu_y + menu_h));   /* GL rect is y up; the transform is y down */
-        return;
-    }
-    *scale_x = (float)B.vp_w / (float)B.rt_w;
-    *scale_y = (float)B.vp_h / (float)B.rt_h;
-    *offset_x = (float)B.vp_x;
-    *offset_y = (float)(B.fb_h - (B.vp_y + B.vp_h));   /* GL rect is y up; the transform is y down */
 }
 
 

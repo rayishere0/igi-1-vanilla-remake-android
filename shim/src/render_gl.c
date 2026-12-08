@@ -292,6 +292,14 @@ static void update_letterbox(void)
     vp_y = (fb_h - vp_h) / 2;
 }
 
+/* menu_fit is frozen for the frame at the first send_params() of the
+ * frame (render_begin_frame re-arms it): send_params is re-evaluated at
+ * clear/blit/every draw/overlay/buttons, and the menu probe state can
+ * cross its expiry boundary mid-frame, which drew half the frame
+ * fitted and half full-width. One value per presented frame. */
+static int frame_menu_fit;
+static int frame_menu_fit_valid;
+
 /* The backend's copy of the settings above (and fine timing), sent when they change. */
 static FrameParams params_sent;
 static int params_sent_valid;
@@ -307,13 +315,24 @@ static void send_params(void)
      * in pause, false in gameplay and in cutscenes, and the pause case stays
      * latched by igi_menu_over_gameplay() as before. The map computer is NOT
      * a menu here: its own touch path is tuned to the full viewport, so it
-     * keeps menu_fit off. False in gameplay, so the HUD is untouched. Read
-     * fresh on every send: the probe state is stable across a frame, so every
-     * draw of the frame agrees. */
-    int32_t menu_cx, menu_cy;
-    int menu_fit = igi_menu_over_gameplay() || igi_menu_cursor(&menu_cx, &menu_cy);
-    if (igi_computer_active())
-        menu_fit = 0;
+     * keeps menu_fit off. False in gameplay, so the HUD is untouched.
+     * Frozen at the first send of the frame (frame_menu_fit above), so
+     * every draw of the frame agrees even at an expiry boundary. */
+    if (!frame_menu_fit_valid) {
+        int32_t menu_cx, menu_cy;
+        frame_menu_fit = igi_menu_over_gameplay() || igi_menu_cursor(&menu_cx, &menu_cy);
+        if (igi_computer_active())
+            frame_menu_fit = 0;
+        frame_menu_fit_valid = 1;
+        static int last_menu_fit = -1;
+        if (frame_menu_fit != last_menu_fit) {
+            rt_log("menu_fit %d->%d rt=%dx%d fb=%dx%d vp=%d,%d %dx%d computer=%d",
+                   last_menu_fit, frame_menu_fit, rt_w, rt_h, fb_w, fb_h,
+                   vp_x, vp_y, vp_w, vp_h, igi_computer_active());
+            last_menu_fit = frame_menu_fit;
+        }
+    }
+    int menu_fit = frame_menu_fit;
     FrameParams f = { rt_w, rt_h, fb_w, fb_h, vp_x, vp_y, vp_w, vp_h, diag_mode, cull_override, z_remap,
                       fine_timing > 0 && !rq_on, menu_fit };
     const int *a = (const int *)(const void *)&f, *b = (const int *)(const void *)&params_sent;
@@ -494,6 +513,7 @@ void render_init(int w, int h)
 void render_begin_frame(void)
 {
     update_letterbox();
+    frame_menu_fit_valid = 0;   /* next send_params freezes this frame's menu_fit */
 }
 
 #if defined(__vita__)
