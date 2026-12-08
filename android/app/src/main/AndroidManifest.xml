@@ -11,17 +11,31 @@
         android:required="true" />
 
     <uses-permission android:name="android.permission.VIBRATE" />
-    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" />
-    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" />
-    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
+    <!-- No storage permissions: the game folder is picked through the
+         system folder picker (SAF) and copied into app-specific storage. -->
 
     <application
         android:label="Project I.G.I."
         android:icon="@mipmap/ic_launcher"
         android:allowBackup="true"
-        android:requestLegacyExternalStorage="true"
         android:theme="@style/AppTheme"
         android:hardwareAccelerated="true" >
+
+        <!-- Launcher: picks/validates the game folder, then starts the game. -->
+        <activity
+            android:name="com.ray.igi.GameFolderActivity"
+            android:label="Project I.G.I."
+            android:screenOrientation="sensorLandscape"
+            android:configChanges="layoutDirection|locale|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation"
+            android:exported="true" >
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <meta-data
+                android:name="android.app.shortcuts"
+                android:resource="@xml/shortcuts" />
+        </activity>
 
         <activity
             android:name="com.ray.igi.MainActivity"
@@ -31,12 +45,7 @@
             android:screenOrientation="sensorLandscape"
             android:configChanges="layoutDirection|locale|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation"
             android:preferMinimalPostProcessing="true"
-            android:exported="true" >
-            <intent-filter>
-                <action android:name="android.intent.action.MAIN" />
-                <category android:name="android.intent.category.LAUNCHER" />
-            </intent-filter>
-        </activity>
+            android:exported="false" />
     </application>
 
 </manifest>
