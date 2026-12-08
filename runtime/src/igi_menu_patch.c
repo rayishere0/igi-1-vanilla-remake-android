@@ -1300,10 +1300,19 @@ static void patch_file(const char *name, int is_main)
     if ((size_t)snprintf(orig, sizeof(orig), "%s.orig", path) >= sizeof(orig))
         return;
 
+    host_path_resolve_case(path, sizeof(path));
+    snprintf(orig, sizeof(orig), "%s.orig", path);
     uint32_t len = 0;
     uint8_t *blob = read_file(path, &len);
-    if (!blob)
-        return;   /* no such menu file */
+    if (!blob) {
+        /* Not fatal here, but never silent: without this file the guest
+         * menu system has nothing to load. The file must come from the
+         * user-picked game folder copy under g_game_dir. */
+        rt_log("menu patch: %s: not found at %s (game folder copy incomplete?)",
+               name, path);
+        return;
+    }
+    rt_log("menu patch: %s: loading from %s", name, path);
 
     Arena arena = { 0 };
     Ctxp x = { &arena, 0 };

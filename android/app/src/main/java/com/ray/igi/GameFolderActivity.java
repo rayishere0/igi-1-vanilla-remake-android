@@ -44,7 +44,7 @@ public class GameFolderActivity extends Activity {
     private static final String KEY_URI = "tree_uri";
     private static final String KEY_FINGERPRINT = "fingerprint";
     private static final String KEY_COPY_VERSION = "copy_version";
-    private static final int COPY_VERSION = 1;
+    private static final int COPY_VERSION = 2; // 2: lower-case copy + qvm/language validation
     private static final String MARKER_NAME = "game_folder_copy.txt";
     public static final String EXTRA_CHANGE = "change_game_folder";
 
@@ -269,18 +269,48 @@ public class GameFolderActivity extends Activity {
         throw new Exception("That folder does not contain IGI.exe, so it is not the game folder.");
     }
 
+    /**
+     * The qvm and language files are never part of the APK; they must come
+     * from the picked game folder. Native code patches
+     * menusystem/mainmenu.qvm + ingamemenu.qvm at start-up and the guest
+     * loads language/<lang>/menusystem.res for its menu texts, so a folder
+     * without them would only fail later, inside the game.
+     */
     private void checkMenusystem(Uri treeUri, List<String[]> siblings) throws Exception {
+        boolean menusystemOk = false;
+        boolean languageOk = false;
         for (String[] child : siblings) {
-            if (child[1].equalsIgnoreCase("menusystem") && isDir(child[2])) {
+            if (!isDir(child[2])) continue;
+            if (child[1].equalsIgnoreCase("menusystem")) {
+                boolean main = false;
+                boolean inGame = false;
                 for (String[] menuChild : listChildren(treeUri, child[0])) {
-                    if (menuChild[1].equalsIgnoreCase("mainmenu.qvm")) return;
+                    if (menuChild[1].equalsIgnoreCase("mainmenu.qvm")) main = true;
+                    if (menuChild[1].equalsIgnoreCase("ingamemenu.qvm")) inGame = true;
                 }
-                throw new Exception("The menusystem folder is missing mainmenu.qvm, "
-                        + "so this game folder looks incomplete.");
+                if (!main || !inGame) {
+                    throw new Exception("The menusystem folder is missing "
+                            + (!main ? "mainmenu.qvm" : "ingamemenu.qvm")
+                            + ", so this game folder looks incomplete.");
+                }
+                menusystemOk = true;
+            } else if (child[1].equalsIgnoreCase("language")) {
+                for (String[] langChild : listChildren(treeUri, child[0])) {
+                    if (!isDir(langChild[2])) continue;
+                    for (String[] resChild : listChildren(treeUri, langChild[0])) {
+                        if (resChild[1].equalsIgnoreCase("menusystem.res")) languageOk = true;
+                    }
+                }
             }
         }
-        throw new Exception("That folder has IGI.exe but no menusystem folder, "
-                + "so this game folder looks incomplete.");
+        if (!menusystemOk) {
+            throw new Exception("That folder has IGI.exe but no menusystem folder, "
+                    + "so this game folder looks incomplete.");
+        }
+        if (!languageOk) {
+            throw new Exception("That folder has no language/<language>/menusystem.res, "
+                    + "so this game folder looks incomplete.");
+        }
     }
 
     private boolean isDir(String mime) {
@@ -328,8 +358,13 @@ public class GameFolderActivity extends Activity {
                     stack.push(new String[]{child[0], rel});
                 } else {
                     Entry entry = new Entry();
-                    // Native code opens IGI.exe by that exact name.
-                    entry.relPath = rel.equalsIgnoreCase("IGI.exe") ? "IGI.exe" : rel;
+                    // Native code opens IGI.exe by that exact name. Every
+                    // other path is copied lower-case: retail installs vary
+                    // in case (MenuSystem/MainMenu.qvm, Language/English/...)
+                    // while native and guest lookups use one spelling and
+                    // Android storage is case-sensitive.
+                    entry.relPath = rel.equalsIgnoreCase("IGI.exe")
+                            ? "IGI.exe" : rel.toLowerCase(Locale.ROOT);
                     entry.docId = child[0];
                     entry.size = child[3] != null ? parseLong(child[3]) : -1;
                     scan.files.add(entry);
@@ -453,8 +488,21 @@ public class GameFolderActivity extends Activity {
         if (prefs().getString(KEY_URI, null) == null) return false;
         if (prefs().getInt(KEY_COPY_VERSION, 0) != COPY_VERSION) return false;
         if (!new File(pcDir(), "IGI.exe").isFile()) return false;
+        if (!new File(pcDir(), "menusystem/mainmenu.qvm").isFile()) return false;
+        if (!new File(pcDir(), "menusystem/ingamemenu.qvm").isFile()) return false;
+        if (!hasLanguageCopy()) return false;
         String fingerprint = prefs().getString(KEY_FINGERPRINT, null);
         return fingerprint != null && fingerprint.equals(readMarkerFingerprint());
+    }
+
+    private boolean hasLanguageCopy() {
+        File[] languages = new File(pcDir(), "language").listFiles();
+        if (languages == null) return false;
+        for (File language : languages) {
+            if (language.isDirectory()
+                    && new File(language, "menusystem.res").isFile()) return true;
+        }
+        return false;
     }
 
     private String readMarkerFingerprint() {

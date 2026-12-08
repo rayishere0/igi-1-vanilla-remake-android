@@ -82,4 +82,8 @@ void rt_missing_import(Ctx *c, const char *name);
 /* Game data directory (contains IGI.exe and the game folders). */
 extern char g_game_dir[1024];
 
+/* Resolve a host path case-insensitively, component by component, in place
+ * (runtime/src/host_path.c). Returns 1 when the whole path exists. */
+int host_path_resolve_case(char *path, size_t size);
+
 #endif
