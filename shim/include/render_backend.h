@@ -192,8 +192,6 @@ void bk_overlay(const void *overlay_cmd);
 void bk_rotate_prompt(const void *unused);
 /* On-screen touch buttons (semi-transparent rounded rects with a letter). */
 void bk_buttons(const void *buttons_cmd);
-/* Startup splash screen (Project IGI CD logo with fade in and fade out) */
-void bk_splash(const void *unused);
 /* Single-thread mode with timing on: state setup and draw-call microseconds since the last call. */
 void bk_take_timing(uint64_t *state_us, uint64_t *gl_us);
 /* The menu transform: how the backend maps game coordinates to drawable

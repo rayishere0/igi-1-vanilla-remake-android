@@ -3,5 +3,6 @@
     <!-- Base application theme. -->
     <style name="AppTheme" parent="android:Theme.NoTitleBar.Fullscreen">
         <!-- Customize your theme here. -->
+        <item name="android:windowBackground">@android:color/black</item>
     </style>
 </resources>
