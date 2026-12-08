@@ -13,8 +13,7 @@
  *   - a second finger landing on the grabbed button starts a pinch: the
  *     button's diameter follows the finger spacing (position frozen while
  *     pinching). Text buttons ("Map") have no diameter and do not resize.
- *   - a tap -- down and up with at most 12 px of movement -- on the MENU
- *     (hamburger) button saves the layout and leaves customise mode. BACK /
+ *   - a tap -- down and up with at most 12 px of movement -- on the Menu button saves the layout and leaves customise mode. BACK /
  *     Escape does the same (platform_android.c intercepts it).
  *
  * One grab at a time; a finger that was already down when the mode opened is
@@ -31,9 +30,10 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define CUST_MAX_BUTTONS 20     /* matches BUTTONS_MAX / AT_MAX_BUTTONS */
-#define CUST_D_MIN 0.03f       /* pinch clamp: diameter, fraction of drawable height */
-#define CUST_D_MAX 0.30f
+#define CUST_MAX_BUTTONS 24     /* matches AT_MAX_BUTTONS */
+#define CUST_SCALE_MIN 0.4f    /* pinch/SIZE clamp, x the default size (old port) */
+#define CUST_SCALE_MAX 2.5f
+#define CUST_D_MAX 2.5f        /* load sanity cap (diameter fraction, or text scale) */
 #define CUST_TAP_MOVE_PX 12    /* down+up within this is a tap (Done on MENU) */
 #define CUST_PINCH_PAD_FRAC 0.5f   /* 2nd finger must land within the grabbed rect +50% */
 
@@ -41,7 +41,10 @@
 
 static float ov_cx[CUST_MAX_BUTTONS], ov_cy[CUST_MAX_BUTTONS], ov_d[CUST_MAX_BUTTONS], ov_alpha[CUST_MAX_BUTTONS];
 static uint8_t ov_has[CUST_MAX_BUTTONS];
+static uint8_t ov_hidden[CUST_MAX_BUTTONS];
 static int ov_loaded;
+static float cust_opacity = 0.75f;  /* global, old-port default */
+static int selected = -1;           /* tap-to-select target for SIZE/HIDE */
 
 /* ---- mode state ---- */
 
@@ -65,6 +68,7 @@ void android_customize_load(void)
     if (ov_loaded)
         return;
     ov_loaded = 1;
+    cust_opacity = android_settings_touch_opacity();
     for (int i = 0; i < CUST_MAX_BUTTONS; i++)
         ov_alpha[i] = 1.0f;
     const char *path = android_controls_path();
@@ -81,7 +85,13 @@ void android_customize_load(void)
         /* Comment and blank lines fail the sscanf and are skipped. */
         char name[32];
         float cx, cy, d, alpha = 1.0f;
-        int m = sscanf(line, "%31s %f %f %f %f", name, &cx, &cy, &d, &alpha);
+        int hidden = 0;
+        int m = sscanf(line, "%31s %f %f %f %f %d", name, &cx, &cy, &d, &alpha, &hidden);
+        if (m >= 2 && strcmp(name, "OPACITY") == 0) {
+            if (cx >= 0.2f && cx <= 1.0f)
+                cust_opacity = cx;
+            continue;
+        }
         if (m < 4)
             continue;
         int id = android_button_id_by_name(name);
@@ -101,6 +111,7 @@ void android_customize_load(void)
         ov_cy[id] = cy;
         ov_d[id] = d;
         ov_alpha[id] = alpha;
+        ov_hidden[id] = hidden ? 1 : 0;
         ov_has[id] = 1;
         n++;
     }
@@ -122,9 +133,10 @@ static void save(void)
         rt_log("customise: cannot write %s", path);
         return;
     }
-    fputs("# Custom touch-button layout: NAME cx cy d alpha\n"
+    fputs("# Custom touch-button layout: NAME cx cy d alpha hidden\n"
           "# cx/cy are centre fractions of drawable width/height; d is the diameter\n"
-          "# as a fraction of drawable height (0 = text-sized, e.g. Map).\n", f);
+          "# as a fraction of drawable height (text buttons: a size scale, 0 = 1x).\n", f);
+    fprintf(f, "OPACITY %.2f\n", (double)cust_opacity);
     int n = android_button_count();
     for (int i = 0; i < n && i < CUST_MAX_BUTTONS; i++) {
         const char *name = android_button_name(i);
@@ -139,7 +151,8 @@ static void save(void)
         } else {
             android_button_default(i, &cx, &cy, &d);
         }
-        fprintf(f, "%s %.4f %.4f %.4f %.2f\n", name, cx, cy, d, alpha);
+        fprintf(f, "%s %.4f %.4f %.4f %.2f %d\n", name, cx, cy, d, alpha,
+                ov_hidden[i] ? 1 : 0);
     }
     fclose(f);
     rt_log("customise: layout saved to %s", path);
@@ -183,6 +196,10 @@ void android_customize_close(int save_now)
 void android_customize_reset(void)
 {
     memset(ov_has, 0, sizeof(ov_has));
+    memset(ov_hidden, 0, sizeof(ov_hidden));
+    selected = -1;
+    cust_opacity = 0.75f;
+    android_settings_set_touch_opacity(cust_opacity);
     for (int i = 0; i < CUST_MAX_BUTTONS; i++)
         ov_alpha[i] = 1.0f;
     grabbed = -1;
@@ -232,7 +249,76 @@ void android_customize_set_alpha(int id, float alpha)
 
 int android_customize_is_grabbed(int id)
 {
-    return active && id == grabbed;
+    return active && (id == grabbed || id == selected);
+}
+
+int android_customize_hidden(int id)
+{
+    return id >= 0 && id < CUST_MAX_BUTTONS && ov_hidden[id];
+}
+
+float android_customize_opacity(void)
+{
+    if (!ov_loaded)
+        android_customize_load();
+    return cust_opacity;
+}
+
+/* Toolbar: one row across the top, centred. Widths in drawable-height
+ * units (SAVE & EXIT is the wide one); the drawing and the hit-test
+ * both call this, so they cannot drift apart. */
+static const float toolbar_w[ANDROID_CUSTOMIZE_TOOLBAR_N] =
+    { 0.32f, 0.18f, 0.14f, 0.14f, 0.20f, 0.14f };
+static const char *toolbar_label[ANDROID_CUSTOMIZE_TOOLBAR_N] =
+    { "SAVE & EXIT", "RESET", "SIZE+", "SIZE-", "OPACITY", "HIDE" };
+
+const char *android_customize_toolbar_label(int k)
+{
+    return (k >= 0 && k < ANDROID_CUSTOMIZE_TOOLBAR_N) ? toolbar_label[k] : "";
+}
+
+void android_customize_toolbar_rect(int k, int dw, int dh,
+                                    float *x, float *y, float *w, float *h)
+{
+    float spacing = (float)dh * 0.02f, total = -spacing;
+    for (int i = 0; i < ANDROID_CUSTOMIZE_TOOLBAR_N; i++)
+        total += toolbar_w[i] * (float)dh + spacing;
+    float cx = ((float)dw - total) * 0.5f;
+    for (int i = 0; i < k && i < ANDROID_CUSTOMIZE_TOOLBAR_N; i++)
+        cx += toolbar_w[i] * (float)dh + spacing;
+    if (x) *x = cx;
+    if (y) *y = (float)dh * 0.03f;
+    if (w) *w = toolbar_w[k] * (float)dh;
+    if (h) *h = (float)dh * 0.075f;
+}
+
+/* Resize one element by a scale step relative to its default size
+ * (old port SIZE +/-: +-0.1 of scale, clamped 0.4..2.5x). Text buttons
+ * store the scale itself in ov_d (0 = 1x, the old file format). */
+static void resize_element(int id, float step)
+{
+    if (id < 0 || id >= CUST_MAX_BUTTONS)
+        return;
+    float dcx, dcy, dd;
+    android_button_default(id, &dcx, &dcy, &dd);
+    if (!ov_has[id]) {
+        ov_cx[id] = dcx;
+        ov_cy[id] = dcy;
+        ov_d[id] = dd;
+        ov_has[id] = 1;
+    }
+    if (dd > 0.0f) {
+        float nd = ov_d[id] + step * dd;
+        if (nd < CUST_SCALE_MIN * dd) nd = CUST_SCALE_MIN * dd;
+        if (nd > CUST_SCALE_MAX * dd) nd = CUST_SCALE_MAX * dd;
+        ov_d[id] = nd;
+    } else {
+        float s = ov_d[id] > 0.0f ? ov_d[id] : 1.0f;
+        s += step;
+        if (s < CUST_SCALE_MIN) s = CUST_SCALE_MIN;
+        if (s > CUST_SCALE_MAX) s = CUST_SCALE_MAX;
+        ov_d[id] = s;
+    }
 }
 
 /* ---- gesture helpers ---- */
@@ -306,93 +392,80 @@ void android_customize_poll(int dw, int dh)
         if (t.r[i].released)
             forget_ignored(t.r[i].id);
 
-    /* --- check top bar overlay buttons --- */
-    float bar_y = (float)dh * 0.03f;
-    float btn_w = (float)dh * 0.14f;
-    float btn_h = (float)dh * 0.07f;
-    float start_x = (float)dw * 0.5f - btn_w * 3.3f;
-    float spacing = (float)dh * 0.02f;
-
+    /* --- toolbar (SAVE & EXIT / RESET / SIZE+ / SIZE- / OPACITY / HIDE) ---
+     * A toolbar action fires on release, but only for a finger that
+     * went DOWN on that toolbar button (recorded here): dragging an
+     * element into the toolbar and lifting must not trigger it, and a
+     * finger down on the toolbar must not grab the element under it. */
+    static int64_t toolbar_finger = -1;
+    static int toolbar_k = -1;
     for (int i = 0; i < t.n; i++) {
-        if (!t.r[i].released || is_ignored(t.r[i].id))
+        if (t.r[i].released || is_ignored(t.r[i].id))
             continue;
-        float fx = (float)t.r[i].x, fy = (float)t.r[i].y;
-        if (fy >= bar_y && fy <= bar_y + btn_h) {
-            for (int k = 0; k < 6; k++) {
-                float bx0 = start_x + (float)k * (btn_w + spacing);
-                float bx1 = bx0 + btn_w;
-                if (fx >= bx0 && fx <= bx1) {
-                    if (k == 0) { /* DONE */
-                        android_customize_close(1);
-                        return;
-                    }
-                    if (k == 1) { /* RESET */
-                        android_customize_reset();
-                        return;
-                    }
-                    if (k == 2) { /* SIZE- */
-                        if (grabbed >= 0) {
-                            float dcx, dcy, dd;
-                            android_button_default(grabbed, &dcx, &dcy, &dd);
-                            float cd = ov_has[grabbed] ? ov_d[grabbed] : dd;
-                            ov_d[grabbed] = fmaxf(CUST_D_MIN, cd - 0.02f);
-                            if (!ov_has[grabbed]) store_centre(grabbed, dcx, dcy);
-                        } else {
-                            for (int id = 0; id < CUST_MAX_BUTTONS; id++) {
-                                float dcx, dcy, dd;
-                                android_button_default(id, &dcx, &dcy, &dd);
-                                float cd = ov_has[id] ? ov_d[id] : dd;
-                                if (dd > 0.0f) {
-                                    ov_d[id] = fmaxf(CUST_D_MIN, cd - 0.02f);
-                                    if (!ov_has[id]) store_centre(id, dcx, dcy);
-                                }
-                            }
-                        }
-                    }
-                    if (k == 3) { /* SIZE+ */
-                        if (grabbed >= 0) {
-                            float dcx, dcy, dd;
-                            android_button_default(grabbed, &dcx, &dcy, &dd);
-                            float cd = ov_has[grabbed] ? ov_d[grabbed] : dd;
-                            ov_d[grabbed] = fminf(CUST_D_MAX, cd + 0.02f);
-                            if (!ov_has[grabbed]) store_centre(grabbed, dcx, dcy);
-                        } else {
-                            for (int id = 0; id < CUST_MAX_BUTTONS; id++) {
-                                float dcx, dcy, dd;
-                                android_button_default(id, &dcx, &dcy, &dd);
-                                float cd = ov_has[id] ? ov_d[id] : dd;
-                                if (dd > 0.0f) {
-                                    ov_d[id] = fminf(CUST_D_MAX, cd + 0.02f);
-                                    if (!ov_has[id]) store_centre(id, dcx, dcy);
-                                }
-                            }
-                        }
-                    }
-                    if (k == 4) { /* ALPHA- */
-                        if (grabbed >= 0) {
-                            float ca = ov_has[grabbed] ? ov_alpha[grabbed] : 1.0f;
-                            android_customize_set_alpha(grabbed, ca - 0.15f);
-                        } else {
-                            for (int id = 0; id < CUST_MAX_BUTTONS; id++) {
-                                float ca = ov_has[id] ? ov_alpha[id] : 1.0f;
-                                android_customize_set_alpha(id, ca - 0.15f);
-                            }
-                        }
-                    }
-                    if (k == 5) { /* ALPHA+ */
-                        if (grabbed >= 0) {
-                            float ca = ov_has[grabbed] ? ov_alpha[grabbed] : 1.0f;
-                            android_customize_set_alpha(grabbed, ca + 0.15f);
-                        } else {
-                            for (int id = 0; id < CUST_MAX_BUTTONS; id++) {
-                                float ca = ov_has[id] ? ov_alpha[id] : 1.0f;
-                                android_customize_set_alpha(id, ca - 0.15f);
-                            }
-                        }
-                    }
-                    return;
-                }
+        for (int k = 0; k < ANDROID_CUSTOMIZE_TOOLBAR_N; k++) {
+            float bx, by, bw, bh;
+            android_customize_toolbar_rect(k, dw, dh, &bx, &by, &bw, &bh);
+            if ((float)t.r[i].x >= bx && (float)t.r[i].x <= bx + bw &&
+                (float)t.r[i].y >= by && (float)t.r[i].y <= by + bh) {
+                toolbar_finger = t.r[i].id;
+                toolbar_k = k;
             }
+        }
+    }
+    for (int i = 0; i < t.n; i++) {
+        if (!t.r[i].released || is_ignored(t.r[i].id) ||
+            t.r[i].id != toolbar_finger)
+            continue;
+        toolbar_finger = -1;
+        float fx = (float)t.r[i].x, fy = (float)t.r[i].y;
+        for (int k = 0; k < ANDROID_CUSTOMIZE_TOOLBAR_N; k++) {
+            float bx, by, bw, bh;
+            android_customize_toolbar_rect(k, dw, dh, &bx, &by, &bw, &bh);
+            if (k != toolbar_k || fx < bx || fx > bx + bw ||
+                fy < by || fy > by + bh)
+                continue;
+            toolbar_k = -1;
+            /* SIZE/HIDE act on the selected element; with none selected
+             * they act on FIRE (the old port's default target). */
+            int target = selected >= 0 ? selected
+                                       : android_button_id_by_name("FIRE");
+            switch (k) {
+            case 0:   /* SAVE & EXIT */
+                android_customize_close(1);
+                break;
+            case 1:   /* RESET (stays in customise, defaults restored) */
+                android_customize_reset();
+                break;
+            case 2:   /* SIZE+ */
+                resize_element(target, 0.1f);
+                break;
+            case 3:   /* SIZE- */
+                resize_element(target, -0.1f);
+                break;
+            case 4:   /* OPACITY: cycle 100 -> 70 -> 45 -> 25 -> 100 */
+                cust_opacity = cust_opacity >= 0.90f ? 0.70f
+                             : cust_opacity >= 0.65f ? 0.45f
+                             : cust_opacity >= 0.40f ? 0.25f : 1.0f;
+                android_settings_set_touch_opacity(cust_opacity);
+                rt_log("customise: opacity %.2f", (double)cust_opacity);
+                break;
+            case 5:   /* HIDE: toggle the selected element */
+                if (target >= 0 && target < CUST_MAX_BUTTONS) {
+                    if (!ov_has[target]) {
+                        float dcx, dcy, dd;
+                        android_button_default(target, &dcx, &dcy, &dd);
+                        ov_cx[target] = dcx;
+                        ov_cy[target] = dcy;
+                        ov_d[target] = dd;
+                        ov_has[target] = 1;
+                    }
+                    ov_hidden[target] = !ov_hidden[target];
+                    rt_log("customise: %s %s", android_button_name(target),
+                           ov_hidden[target] ? "hidden" : "shown");
+                }
+                break;
+            }
+            return;
         }
     }
 
@@ -409,16 +482,17 @@ void android_customize_poll(int dw, int dh)
             if (pinch_dist0 > 1.0f && dist > 1.0f) {
                 float dcx, dcy, dd;
                 android_button_default(grabbed, &dcx, &dcy, &dd);
-                if (dd > 0.0f) {   /* text buttons have no diameter: no resize */
-                    float nd = pinch_d0 * dist / pinch_dist0;
-                    if (nd < CUST_D_MIN)
-                        nd = CUST_D_MIN;
-                    if (nd > CUST_D_MAX)
-                        nd = CUST_D_MAX;
-                    if (!ov_has[grabbed])
-                        store_centre(grabbed, dcx, dcy);
-                    ov_d[grabbed] = nd;
-                }
+                /* Pinch scales 0.4..2.5x the default size (old port);
+                 * text buttons pinch their stored scale the same way. */
+                float base = dd > 0.0f ? dd : 1.0f;
+                float nd = pinch_d0 * dist / pinch_dist0;
+                if (nd < CUST_SCALE_MIN * base)
+                    nd = CUST_SCALE_MIN * base;
+                if (nd > CUST_SCALE_MAX * base)
+                    nd = CUST_SCALE_MAX * base;
+                if (!ov_has[grabbed])
+                    store_centre(grabbed, dcx, dcy);
+                ov_d[grabbed] = nd;
             }
             return;   /* position frozen while pinching */
         }
@@ -455,14 +529,15 @@ void android_customize_poll(int dw, int dh)
                 (float)t.r[i].y >= ry - pady && (float)t.r[i].y <= ry + rh + pady) {
                 float dcx, dcy, dd;
                 android_button_default(grabbed, &dcx, &dcy, &dd);
-                if (dd > 0.0f) {
+                {
                     float dx = (float)(f->x - t.r[i].x), dy = (float)(f->y - t.r[i].y);
                     float dist = sqrtf(dx * dx + dy * dy);
                     if (dist > 1.0f) {
                         pinching = 1;
                         pinch_finger = t.r[i].id;
                         pinch_dist0 = dist;
-                        pinch_d0 = ov_has[grabbed] ? ov_d[grabbed] : dd;
+                        pinch_d0 = (ov_has[grabbed] && ov_d[grabbed] > 0.0f)
+                                 ? ov_d[grabbed] : (dd > 0.0f ? dd : 1.0f);
                         return;
                     }
                 }
@@ -481,7 +556,8 @@ void android_customize_poll(int dw, int dh)
 
     /* --- no grab: a fresh finger down on a button grabs it --- */
     for (int i = 0; i < t.n; i++) {
-        if (t.r[i].released || is_ignored(t.r[i].id))
+        if (t.r[i].released || is_ignored(t.r[i].id) ||
+            t.r[i].id == toolbar_finger)
             continue;
         int best = -1;
         float best_d2 = 1e30f;
@@ -490,7 +566,7 @@ void android_customize_poll(int dw, int dh)
             float rx, ry, rw, rh;
             if (!android_button_rect(id, &rx, &ry, &rw, &rh))
                 continue;
-            /* Same 10% pad as the gameplay hit test (android_touch.c). */
+            /* Generous pad, like the gameplay 1.15x-radius hit test. */
             float padx = rw * 0.10f, pady = rh * 0.10f;
             if ((float)t.r[i].x < rx - padx || (float)t.r[i].x >= rx + rw + padx ||
                 (float)t.r[i].y < ry - pady || (float)t.r[i].y >= ry + rh + pady)
@@ -507,6 +583,7 @@ void android_customize_poll(int dw, int dh)
             float rx, ry, rw, rh;
             android_button_rect(best, &rx, &ry, &rw, &rh);
             grabbed = best;
+            selected = best;   /* tap-to-select: SIZE/HIDE target */
             grab_finger = t.r[i].id;
             grab_off_x = (float)t.r[i].x - (rx + rw * 0.5f);
             grab_off_y = (float)t.r[i].y - (ry + rh * 0.5f);

@@ -31,13 +31,22 @@ const char *android_cfg_get(const char *key);
  * anywhere aims; PAD_TOUCH_SPLIT: right half aims, left half is a virtual
  * movement stick). igi.cfg touch_mode=drag|split, default drag. */
 int android_settings_touch_mode(void);
-/* Right-stick / touch-aim sensitivity multiplier. igi.cfg
- * stick_sensitivity=<float>, default 1.0. */
-float android_settings_stick_sensitivity(void);
-/* Floating movement stick. igi.cfg stick_floating=0|1, default 0 (the
- * fixed circle): 1 makes any touch starting on the left half (and not on
- * a button) anchor the stick where the thumb lands, and the ring/knob are
- * drawn there instead of at the fixed spot. */
+/* Touch sensitivity multiplier (old-port design): scales touch look and
+ * stick reach. igi.cfg touch_sensitivity=<float> clamped 0.2..3.0,
+ * default 1.0. The legacy stick_sensitivity key is read as a fallback so
+ * an existing igi.cfg keeps working; touch_sensitivity wins. */
+float android_settings_touch_sensitivity(void);
+/* Global opacity of the on-screen touch controls (old-port design).
+ * igi.cfg touch_opacity=<float> clamped 0.2..1.0, default 0.75. The
+ * customiser's OPACITY button cycles it and persists it back to igi.cfg
+ * (android_settings_set_touch_opacity) and to controls_layout.cfg. */
+float android_settings_touch_opacity(void);
+void android_settings_set_touch_opacity(float opacity);
+/* Floating movement stick (old-port default ON). igi.cfg
+ * stick_floating=0|1, default 1: a touch near the stick's rest spot, or
+ * in the left 42% of the screen below 30% height (and not on a button),
+ * anchors the stick where the thumb lands; the ring/knob are drawn there.
+ * stick_floating=0 restores the fixed circle. */
 int android_settings_stick_floating(void);
 /* Whether the touchscreen drives the game at all. igi.cfg front_touch=0|1,
  * default 1. */

@@ -50,7 +50,7 @@
 #include <stdint.h>
 
 #define AT_MAX_FINGERS 8
-#define AT_MAX_BUTTONS 20
+#define AT_MAX_BUTTONS 24
 #define AT_MAX_WIDGETS 64
 #define AT_MAX_EVENTS 48
 
@@ -77,7 +77,9 @@ typedef struct {
     float cx, cy;       /* centre, drawable pixels (joystick anchor) */
     int visible;
     int is_stick;
-    int is_fire;
+    int is_fire;        /* a Fire button (either hand) */
+    int fire_aims;      /* right Fire only: dragging it also aims.
+                           Left Fire is fire-only (old-port design). */
 } AtButton;
 
 /* One live menu widget, as igi_menu_widgets() reports it (game coords). */
@@ -97,8 +99,13 @@ typedef struct {
     AtMode mode;
     int buttons_on;         /* on-screen buttons visible */
     int split_mode;         /* left half = anchored stick (buttons off) */
-    int stick_floating;     /* floating stick (buttons on): a left-half touch
-                               not on a button anchors the stick where it lands */
+    int stick_floating;     /* floating stick (buttons on, the old-port
+                               default): a touch near the stick's rest spot,
+                               or in the left 42% below 30% height, anchors
+                               the stick where it lands */
+    float touch_sensitivity; /* old-port touch sensitivity 0.2..3.0 (0 = 1.0):
+                               scales look counts; stick reach divides by
+                               it clamped to 0.5..2.0 */
     int n_buttons;
     AtButton buttons[AT_MAX_BUTTONS];
     int n_widgets;
@@ -155,8 +162,7 @@ void at_poll(const AtFrame *in, AtOut *out);
 /* Retire fingers lifted before this poll (call after at_poll). */
 void at_poll_end(void);
 
-/* Per-direction stick hysteresis, shared with the physical pad's left
- * stick in platform_pump: a direction engages past 0.40 of the radius
+/* Per-direction stick hysteresis: a direction engages past 0.35 of the radius
  * (floored at engage_floor) and releases only under 0.22 of radius, so
  * movement does not cut out while the thumb is still visibly deflected
  * on the way back. `held` is the direction's latched state. */

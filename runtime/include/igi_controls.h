@@ -72,6 +72,10 @@ uint8_t igi_controls_key_for(uint32_t action);
  *   WEAPON        NextWeapon       TAP       each tap = next weapon
  *   MAP           MapComputer      TAP       the game toggles the map per press
  *   BINOCULARS    Binoculars       TAP       the game toggles per press
+ *   PEEK          Peek             HOLD      lean while held (old port)
+ *   ZOOM IN/OUT   ZoomIn/ZoomOut   HOLD      step an optic's zoom (old port);
+ *                                     always visible: no reliable
+ *                                     optic-zoomed query exists yet
  *   SPRINT        ToggleWalkRun    TAP(*)    each tap flips walk/run; this one
  *                                     mapping is NOT from OpenIGI (its
  *                                     TouchButton enum has Crouch, Binoculars,
@@ -118,6 +122,9 @@ typedef enum IgiButtonAction {
     IGI_BUTTON_BINOCULARS,
     IGI_BUTTON_SPRINT,
     IGI_BUTTON_PREV_WEAPON,
+    IGI_BUTTON_PEEK,        /* "Peek" (old port): lean, HOLD */
+    IGI_BUTTON_ZOOM_IN,     /* "ZoomIn" (old port): optic zoom, HOLD */
+    IGI_BUTTON_ZOOM_OUT,    /* "ZoomOut" (old port): optic zoom, HOLD */
     IGI_BUTTON_COUNT
 } IgiButtonAction;
 

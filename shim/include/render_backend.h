@@ -135,7 +135,7 @@ typedef struct OverlayCmd {
  * ring.
  * The Platform phase owns the layout (which button, where, in drawable
  * pixels); the backend only draws what it is given. */
-#define BUTTONS_MAX 20
+#define BUTTONS_MAX 28   /* 18 Android buttons + customise toolbar/labels headroom */
 /* Android button icons (style 1 only), aligned with PlayIGI.com's green
  * circular touch HUD (`AND_ICON_STICK` is drawn as the green ring + knob,
  * and new values are appended after AND_ICON_CROUCH so existing numeric ids
@@ -157,7 +157,10 @@ enum {
     AND_ICON_PREV,       /* prev weapon: '<' chevron */
     AND_ICON_NEXT,       /* next weapon: '>' chevron */
     AND_ICON_MAP,        /* map computer: folded map icon */
-    AND_ICON_PAUSE       /* pause: '||' bars */
+    AND_ICON_PAUSE,      /* pause: '||' bars */
+    AND_ICON_PEEK,       /* peek/lean: head leaning out past a wall edge */
+    AND_ICON_ZOOM_IN,    /* optic zoom in: magnifier + plus */
+    AND_ICON_ZOOM_OUT    /* optic zoom out: magnifier + minus */
 };
 typedef struct OnscreenButton {
     float x, y, w, h;   /* drawable pixels, y down from the top-left */

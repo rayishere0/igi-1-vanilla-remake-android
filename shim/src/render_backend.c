@@ -1511,12 +1511,26 @@ static const uint16_t *glyph(char ch)
         { 7, 1, 2, 4, 7 },                                                                             /* Z */
     };
     static const uint16_t dot[5] = { 0, 0, 0, 0, 2 };
+    static const uint16_t plus[5] = { 0, 2, 7, 2, 0 };
+    static const uint16_t minus[5] = { 0, 0, 7, 0, 0 };
+    static const uint16_t amp[5] = { 2, 5, 2, 5, 3 };
+    static const uint16_t slash[5] = { 1, 1, 2, 4, 4 };
     if (ch >= '0' && ch <= '9')
         return digits[ch - '0'];
     if (ch >= 'A' && ch <= 'Z')
         return letters[ch - 'A'];
+    if (ch >= 'a' && ch <= 'z')   /* plain-text buttons: "Menu", "Map", "Skip" */
+        return letters[ch - 'a'];
     if (ch == '.')
         return dot;
+    if (ch == '+')
+        return plus;
+    if (ch == '-')
+        return minus;
+    if (ch == '&')
+        return amp;
+    if (ch == '/')
+        return slash;
     return NULL;
 }
 
@@ -1709,7 +1723,7 @@ void bk_rotate_prompt(const void *unused)
  * buffer (the `first` offset only shifts the vertex stream), GL_TRIANGLES maps
  * straight to a native sceGxm draw. On the real Vita the GL_QUADS path closed the
  * game when the buttons were enabled; the native triangle path draws them fine. */
-#define BTN_MAX_VERTS 16384  /* Android discs+rings+solid icons need more than the Vita rects:
+#define BTN_MAX_VERTS 32768  /* Android discs+rings+solid icons need more than the Vita rects:
                               * a ring button is ~60 (disc) + ~168 (ring) + ~250 (solid icon)
                               * vertices worst case, x12 buttons; 8192 was too close. */
 static float btn_verts[BTN_MAX_VERTS * 2];
@@ -1976,6 +1990,23 @@ static void btn_icon(uint8_t icon, float cx, float cy, float s, float px, float 
         btn_quad(cx - 18 * u, cy - 22 * u, cx - 5 * u, cy + 22 * u);
         btn_quad(cx + 5 * u, cy - 22 * u, cx + 18 * u, cy + 22 * u);
         break;
+    case AND_ICON_PEEK:          /* peek/lean: a head + shoulder leaning out past a wall edge */
+        btn_line(cx + 18 * u, cy - 30 * u, cx + 18 * u, cy + 30 * u, 6 * u);   /* wall edge */
+        btn_circle_fill(cx - 2 * u, cy - 18 * u, 10 * u);                      /* head */
+        btn_line(cx - 4 * u, cy - 8 * u, cx - 14 * u, cy + 22 * u, 9 * u);     /* torso, leaning */
+        btn_line(cx - 8 * u, cy + 2 * u, cx + 10 * u, cy + 14 * u, 7 * u);     /* arm to the wall */
+        break;
+    case AND_ICON_ZOOM_IN:       /* optic zoom in: magnifier + plus */
+        btn_circle_outline(cx - 6 * u, cy - 6 * u, 20 * u, t * 2.0f);
+        btn_line(cx + 8 * u, cy + 8 * u, cx + 26 * u, cy + 26 * u, 8 * u);     /* handle */
+        btn_line(cx - 16 * u, cy - 6 * u, cx + 4 * u, cy - 6 * u, 6 * u);
+        btn_line(cx - 6 * u, cy - 16 * u, cx - 6 * u, cy + 4 * u, 6 * u);
+        break;
+    case AND_ICON_ZOOM_OUT:      /* optic zoom out: magnifier + minus */
+        btn_circle_outline(cx - 6 * u, cy - 6 * u, 20 * u, t * 2.0f);
+        btn_line(cx + 8 * u, cy + 8 * u, cx + 26 * u, cy + 26 * u, 8 * u);     /* handle */
+        btn_line(cx - 16 * u, cy - 6 * u, cx + 4 * u, cy - 6 * u, 6 * u);
+        break;
     case AND_ICON_STICK:         /* joystick: drawn by bk_buttons in its own green groups */
         (void)kx; (void)ky; (void)r;
         break;
@@ -2131,7 +2162,10 @@ void bk_buttons(const void *p)
             if (vn > 0) {
                 glVertexPointer(2, GL_FLOAT, 0, &btn_verts[v0 * 2]);
                 ptr_cache_reset();
-                glColor4f(0.431f, 1.0f, 0.431f, 0.95f * ba);
+                if (b->icon == AND_ICON_NONE)
+                    glColor4f(1.0f, 1.0f, 1.0f, 0.95f * ba);  /* plain white text */
+                else
+                    glColor4f(0.431f, 1.0f, 0.431f, 0.95f * ba);
                 glDrawArrays(GL_TRIANGLES, 0, vn);
             }
         }
@@ -2163,7 +2197,7 @@ void bk_buttons(const void *p)
             if (vn > 0) {
                 glVertexPointer(2, GL_FLOAT, 0, &btn_verts[v0 * 2]);
                 ptr_cache_reset();
-                glColor4f(0.0f, 0.549f, 0.0f, 0.35f * ba);
+                glColor4f(0.55f, 0.55f, 0.55f, 0.55f * ba);   /* grey knob */
                 glDrawArrays(GL_TRIANGLES, 0, vn);
             }
 
