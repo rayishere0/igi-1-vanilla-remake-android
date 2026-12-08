@@ -35,6 +35,11 @@ static GLuint overlay_font_tex;
  * over gameplay, or on its own on the main menu); recomputed whenever the
  * frame params change. */
 static int menu_x, menu_y, menu_w, menu_h;
+/* Set when a full-target backdrop/dim draw (or full-target blit) actually
+ * covered the viewport this frame; bk_menu_fill consumes and resets it
+ * at present. */
+static int frame_backdrop_seen;
+static GLuint menu_fill_tex;
 static void fit_2d_rect(int vx, int vy, int vw, int vh, int *ox, int *oy, int *ow, int *oh);
 
 /* The menu transform snapshot the touch layer reads. bk_params runs on
@@ -601,10 +606,142 @@ void bk_bars(const void *unused)
     glEnd();
 }
 
+/* Menu side fill, the guarantee behind the two-layer menu: if no
+ * full-target backdrop covered the viewport this frame, extend the
+ * 640x480 menu art's edge strips over the sides (mirrored, so the seam
+ * is continuous) instead of leaving the black clear showing. Covers
+ * both shapes: a 4:3 guest mode fitted in a wide viewport, and a wide
+ * guest mode with the 640x480 art centred in it. Pause menus keep the
+ * 3D scene at their sides (menu_over_gameplay) and the map computer
+ * never sets menu_fit, so neither is touched. Touch is untouched: the
+ * UI still draws in its rect and the published transform is unchanged.
+ * Queued once per present from render_present, which is also the reset
+ * point for frame_backdrop_seen. */
+void bk_menu_fill(const void *unused)
+{
+    (void)unused;
+    int seen = frame_backdrop_seen;
+    frame_backdrop_seen = 0;
+#if defined(__vita__)
+    (void)seen;   /* vitaGL framebuffer-copy support unverified: keep old look */
+    return;
+#else
+    if (!B.menu_fit || B.menu_over_gameplay || seen)
+        return;
+    if (B.fb_w <= 0 || B.fb_h <= 0 || B.vp_w <= 0 || B.vp_h <= 0)
+        return;
+    /* The 640x480 menu art fitted inside the viewport (GL coords, y up). */
+    int art_x, art_y, art_w, art_h;
+    if ((int64_t)B.vp_w * 480 > (int64_t)B.vp_h * 640) {
+        art_h = B.vp_h;
+        art_w = (int)((int64_t)B.vp_h * 640 / 480);
+        art_x = B.vp_x + (B.vp_w - art_w) / 2;
+        art_y = B.vp_y;
+    } else {
+        art_w = B.vp_w;
+        art_h = (int)((int64_t)B.vp_w * 480 / 640);
+        art_x = B.vp_x;
+        art_y = B.vp_y + (B.vp_h - art_h) / 2;
+    }
+    int left_w = art_x - B.vp_x;
+    int right_w = (B.vp_x + B.vp_w) - (art_x + art_w);
+    int bottom_h = art_y - B.vp_y;
+    int top_h = (B.vp_y + B.vp_h) - (art_y + art_h);
+    if (left_w <= 0 && right_w <= 0 && bottom_h <= 0 && top_h <= 0)
+        return;
+    if (!menu_fill_tex)
+        glGenTextures(1, &menu_fill_tex);
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_BLEND);
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_ALPHA_TEST);
+    glDisable(GL_CULL_FACE);
+    glDisable(GL_LIGHTING);
+    glDisable(GL_FOG);
+    glActiveTexture(GL_TEXTURE1);
+    glDisable(GL_TEXTURE_2D);
+    glActiveTexture(GL_TEXTURE0);
+    glEnable(GL_TEXTURE_2D);
+    glBindTexture(GL_TEXTURE_2D, menu_fill_tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE);
+    c_viewport(0, 0, B.fb_w, B.fb_h);
+    float m[16];
+    ortho_matrix(0, B.fb_w, 0, B.fb_h, -1, 1, m);
+    c_load_matrix(GL_PROJECTION, m);
+    c_load_matrix(GL_MODELVIEW, identity_matrix);
+    c_color(1, 1, 1, 1);
+    const int strip = 8;
+    /* Each side: copy the art's edge strip, draw it stretched over the
+     * side rect with u/v mirrored at the seam. */
+    if (left_w > 0) {
+        int sx = art_x + 1;
+        if (sx + strip > B.fb_w)
+            sx = B.fb_w - strip;
+        glCopyTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, sx, art_y, strip, art_h, 0);
+        float x0 = (float)B.vp_x, x1 = (float)art_x;
+        float y0 = (float)B.vp_y, y1 = (float)(B.vp_y + B.vp_h);
+        glBegin(GL_QUADS);
+        glTexCoord2f(1, 0); glVertex2f(x0, y0);
+        glTexCoord2f(0, 0); glVertex2f(x1, y0);
+        glTexCoord2f(0, 1); glVertex2f(x1, y1);
+        glTexCoord2f(1, 1); glVertex2f(x0, y1);
+        glEnd();
+    }
+    if (right_w > 0) {
+        int sx = art_x + art_w - strip - 1;
+        if (sx < 0)
+            sx = 0;
+        glCopyTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, sx, art_y, strip, art_h, 0);
+        float x0 = (float)(art_x + art_w), x1 = (float)(B.vp_x + B.vp_w);
+        float y0 = (float)B.vp_y, y1 = (float)(B.vp_y + B.vp_h);
+        glBegin(GL_QUADS);
+        glTexCoord2f(1, 0); glVertex2f(x0, y0);
+        glTexCoord2f(0, 0); glVertex2f(x1, y0);
+        glTexCoord2f(0, 1); glVertex2f(x1, y1);
+        glTexCoord2f(1, 1); glVertex2f(x0, y1);
+        glEnd();
+    }
+    if (bottom_h > 0) {
+        int sy = art_y + 1;
+        if (sy + strip > B.fb_h)
+            sy = B.fb_h - strip;
+        glCopyTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, art_x, sy, art_w, strip, 0);
+        float x0 = (float)art_x, x1 = (float)(art_x + art_w);
+        float y0 = (float)B.vp_y, y1 = (float)art_y;
+        glBegin(GL_QUADS);
+        glTexCoord2f(0, 1); glVertex2f(x0, y0);
+        glTexCoord2f(1, 1); glVertex2f(x1, y0);
+        glTexCoord2f(1, 0); glVertex2f(x1, y1);
+        glTexCoord2f(0, 0); glVertex2f(x0, y1);
+        glEnd();
+    }
+    if (top_h > 0) {
+        int sy = art_y + art_h - strip - 1;
+        if (sy < 0)
+            sy = 0;
+        glCopyTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, art_x, sy, art_w, strip, 0);
+        float x0 = (float)art_x, x1 = (float)(art_x + art_w);
+        float y0 = (float)(art_y + art_h), y1 = (float)(B.vp_y + B.vp_h);
+        glBegin(GL_QUADS);
+        glTexCoord2f(0, 1); glVertex2f(x0, y0);
+        glTexCoord2f(1, 1); glVertex2f(x1, y0);
+        glTexCoord2f(1, 0); glVertex2f(x1, y1);
+        glTexCoord2f(0, 0); glVertex2f(x0, y1);
+        glEnd();
+    }
+#endif
+}
+
 void bk_init(const void *unused)
 {
     (void)unused;
     overlay_font_tex = 0;  /* GL context may have been recreated */
+    menu_fill_tex = 0;
+    frame_backdrop_seen = 0;
     c_viewport(0, 0, B.fb_w, B.fb_h);
     glClearColor(0, 0, 0, 1);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
@@ -788,6 +925,9 @@ void bk_quad(const void *p)
 {
     const QuadCmd *q = p;
     const int w = q->w, h = q->h;
+    if (B.menu_fit && q->dr.l <= 2 && q->dr.t <= 2 &&
+        q->dr.r >= B.rt_w - 2 && q->dr.b >= B.rt_h - 2)
+        frame_backdrop_seen = 1;   /* full-target blit already fills */
     glBindTexture(GL_TEXTURE_2D, rq_tex_name(q->tex));
 #if defined(__vita__)
     /* vitaGL's glTexSubImage2D writes in place while earlier draws of this frame are
@@ -1302,7 +1442,12 @@ static void apply_states_now(const DrawCmd *d)
 static void apply_transforms(const DrawCmd *d)
 {
     if (d->L.pretransformed) {
-        load_screen_ortho_mode(d->stage[0].tex && d->stage[0].magf == GL_NEAREST, draw_is_full_target(d));
+        /* Front-end classification first; the lone-quad heuristic stays
+         * as a fallback for paths that do not classify (dynvb). */
+        int full = d->L.full_target || draw_is_full_target(d);
+        if (B.menu_fit && full)
+            frame_backdrop_seen = 1;
+        load_screen_ortho_mode(d->stage[0].tex && d->stage[0].magf == GL_NEAREST, full);
         return;
     }
     GLint x, y;

@@ -16,6 +16,9 @@
 /* Interleaved vertex layout of a draw or batch. */
 typedef struct Layout {
     int pretransformed, has_normal, has_color, has_spec, ntex;   /* draw key */
+    int full_target;    /* pre-transformed draw covering the whole render target
+                           (menu backdrop/dim): classified in the front end before
+                           batching, drawn full-viewport while a menu is up */
     int pos_size;               /* 4: pre-transformed (x/w, y/w, z/w, 1/w); 3: object space */
     int use_color;
     int use_fog;                /* game vertex fog taken from the specular alpha (Vita: right after uv0) */
@@ -50,10 +53,14 @@ typedef struct FrameParams {
                                    fitted menu rect (near-4:3, centred) instead of
                                    stretched across the whole viewport, so menu items sit
                                    close together and are tappable. The 3D scene behind
-                                   the menu still fills the whole screen (its draws use
-                                   the full viewport), and the main menu -- no 3D scene
-                                   behind it -- stays stretched full-width with no black
-                                   bars. 0 everywhere else (gameplay HUD included). */
+                                   a pause menu still fills the whole screen (its draws
+                                   use the full viewport); a full-target backdrop draw
+                                   fills it too, and bk_menu_fill extends the menu art
+                                   over any side the backdrop did not cover, so no
+                                   black borders remain. 0 everywhere else (gameplay
+                                   HUD and the map computer included). */
+    int menu_over_gameplay;     /* 1: the menu sits over the 3D scene (pause):
+                                   its sides show the scene, never the side fill */
 } FrameParams;
 
 enum { DIAG_NONE, DIAG_NO_BATCH, DIAG_NO_CULL, DIAG_FLIP_ZREMAP, DIAG_NO_SCREEN, DIAG_NO_3D, DIAG_DEPTH_LEQUAL,
@@ -174,6 +181,7 @@ typedef struct ButtonsCmd {
 void bk_params(const void *frame_params);
 void bk_init(const void *unused);       /* viewport and clear after a mode set */
 void bk_bars(const void *unused);       /* black bars around the game image */
+void bk_menu_fill(const void *unused);  /* extend menu art over uncovered sides */
 void bk_clear(const void *clear_cmd);
 void bk_quad(const void *quad_cmd);
 void bk_lights(const void *light_snapshot);

@@ -29,10 +29,10 @@ const char *android_cfg_get(const char *key);
  * opacity/sensitivity/layout live in touch_layout.json; igi.cfg touch
  * keys from the deleted implementation are deliberately not read. */
 /* Aspect framing. igi.cfg aspect=keep|widescreen, default widescreen: the
- * game fills the whole phone display and the renderer widens the
- * horizontal FOV to match, so nothing is stretched and circles stay
- * round. aspect=keep restores the 4:3 pillarbox (black bars on the
- * sides). The renderer's Vita settings store defaults to fill and reads a
+ * guest runs a wide display mode matching the phone screen (ddraw.c), so
+ * the game fills the whole display with correct proportions and nothing
+ * is stretched. aspect=keep restores the retail 4:3 mode pillarboxed
+ * (black bars on the sides). The renderer's Vita settings store reads a
  * different igi.cfg path, so Android owns this key itself. */
 int android_settings_aspect_keep(void);
 

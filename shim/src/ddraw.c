@@ -2,6 +2,10 @@
 #include "ddraw_priv.h"
 #include "platform.h"
 #include "render.h"
+#if defined(__ANDROID__)
+#include "android_settings.h"
+#include <SDL.h>
+#endif
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -846,8 +850,51 @@ static void dd_SetCooperativeLevel(Ctx *c)
     stdcall_ret(c, DD_OK, 3);
 }
 
+#if defined(__ANDROID__)
+/* Widescreen framing: the guest itself runs a mode as wide as the phone
+ * screen (height preserved), so its projection, software-projected
+ * terrain, culling and HUD all widen together and nothing is stretched.
+ * The retail modes are 4:3; presenting one full-screen on a wide phone
+ * was the permanently-wide gameplay. aspect=keep in igi.cfg opts out
+ * (the renderer pillarboxes instead). Returns the wide width for a
+ * requested height, or 0 when widescreen does not apply. */
+static int wide_mode_width(int h)
+{
+    if (h <= 0 || android_settings_aspect_keep())
+        return 0;
+    int dw = 0, dh = 0;
+    platform_get_drawable_size(&dw, &dh);
+    if (dw <= 0 || dh <= 0 || dw == g_dd_width) {
+        /* No window yet (mode enumeration / first SetDisplayMode): the
+         * desktop mode is the phone screen, as in platform_create_window. */
+        SDL_DisplayMode dm;
+        if (SDL_GetDesktopDisplayMode(0, &dm) == 0 && dm.w > 0 && dm.h > 0) {
+            dw = dm.w;
+            dh = dm.h;
+        }
+    }
+    if (dw <= 0 || dh <= 0 || dw <= dh)
+        return 0;   /* portrait or square: nothing to widen */
+    int w = (int)((int64_t)h * dw / dh);
+    w = (w + 2) & ~3;   /* even, 4-aligned, aspect error under a pixel row */
+    return w > h ? w : 0;
+}
+#endif
+
 static void set_mode(int w, int h, int bpp)
 {
+#if defined(__ANDROID__)
+    int wide_w = wide_mode_width(h);
+    if (wide_w > 0 && wide_w != w) {
+        rt_log("display: aspect=widescreen, guest mode %dx%d widened to %dx%d "
+               "(screen aspect, correct proportions, no stretch)",
+               w, h, wide_w, h);
+        w = wide_w;
+    } else {
+        rt_log("display: guest mode %dx%d (aspect=%s)", w, h,
+               android_settings_aspect_keep() ? "keep" : "widescreen");
+    }
+#endif
     rt_log("SetDisplayMode(%d, %d, %d)", w, h, bpp);
     g_dd_width = w;
     g_dd_height = h;
@@ -1007,12 +1054,21 @@ static void dd_EnumDisplayModes(Ctx *c)
     int version = ddraw_version(THIS);
     uint32_t ctx = ARG(3), cb = ARG(4);
     static const int modes[][2] = { { 640, 480 }, { 800, 600 }, { 1024, 768 }, { 1280, 960 }, { 1280, 1024 } };
+    /* On Android widescreen the enumerated modes are the wide equivalents
+     * (same heights, screen aspect), so the guest's own resolution list
+     * and config agree with the mode set_mode actually runs. */
     static const int depths[] = { 16, 32 };
     uint32_t size = version >= 4 ? 124u : 108u;
     uint32_t d = heap_alloc(size);
     for (unsigned b = 0; b < 2; b++) {
         for (unsigned i = 0; i < sizeof(modes) / sizeof(modes[0]); i++) {
-            write_mode_desc(d, size, modes[i][0], modes[i][1], depths[b]);
+            int mw = modes[i][0];
+#if defined(__ANDROID__)
+            int wide_w = wide_mode_width(modes[i][1]);
+            if (wide_w > 0)
+                mw = wide_w;
+#endif
+            write_mode_desc(d, size, mw, modes[i][1], depths[b]);
             uint32_t args[2] = { d, ctx };
             if (!guest_call(c, cb, 2, args))
                 goto done;

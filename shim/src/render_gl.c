@@ -7,6 +7,9 @@
 #include "igi_fixes.h"
 #include "render.h"
 #include "vita_settings.h"
+#if defined(__ANDROID__)
+#include "android_settings.h"
+#endif
 
 #include <stdatomic.h>
 #include <stddef.h>
@@ -240,12 +243,18 @@ static int z_remap = 1;
 
 static void load_aspect_setting(void)
 {
-    /* Always fill the display: no black bars, native-resolution
-     * gameplay, and no 16:9/4:3 setting to fiddle with. The menu
-     * background still fills the display -- a full-target 2D draw or a
-     * blit goes full-viewport -- while only the menu UI itself is laid
-     * out in the fitted rect (menu_fit in send_params). */
+    /* Fill the display: no black bars. On Android the guest runs a wide
+     * mode matching the screen (ddraw.c wide_mode_width), so filling the
+     * viewport is correct proportions, not a stretch; aspect=keep in
+     * igi.cfg is the explicit opt-out and pillarboxes the 4:3 mode.
+     * The menu background fills the display -- a full-target 2D draw or a
+     * blit goes full-viewport, bk_menu_fill extends the art over any
+     * side it missed -- while only the menu UI itself is laid out in
+     * the fitted rect (menu_fit in send_params). */
     aspect_fill = 1;
+#if defined(__ANDROID__)
+    aspect_fill = !android_settings_aspect_keep();
+#endif
     const char *v = getenv("IGI_ASPECT");
     const char *cv = getenv("IGI_CULL");
 #if defined(__vita__)
@@ -290,6 +299,20 @@ static void update_letterbox(void)
     }
     vp_x = (fb_w - vp_w) / 2;
     vp_y = (fb_h - vp_h) / 2;
+    /* Effective display mode, once per change: the line that proves what
+     * the phone is actually presenting (guest mode, drawable, viewport). */
+    static int logged_rt_w, logged_rt_h, logged_fb_w, logged_fb_h, logged_fill = -1;
+    if (rt_w != logged_rt_w || rt_h != logged_rt_h || fb_w != logged_fb_w ||
+        fb_h != logged_fb_h || aspect_fill != logged_fill) {
+        logged_rt_w = rt_w;
+        logged_rt_h = rt_h;
+        logged_fb_w = fb_w;
+        logged_fb_h = fb_h;
+        logged_fill = aspect_fill;
+        rt_log("display: drawable %dx%d game %dx%d viewport %d,%d %dx%d aspect=%s",
+               fb_w, fb_h, rt_w, rt_h, vp_x, vp_y, vp_w, vp_h,
+               aspect_fill ? "widescreen" : "keep");
+    }
 }
 
 /* menu_fit is frozen for the frame at the first send_params() of the
@@ -298,6 +321,7 @@ static void update_letterbox(void)
  * cross its expiry boundary mid-frame, which drew half the frame
  * fitted and half full-width. One value per presented frame. */
 static int frame_menu_fit;
+static int frame_menu_over;   /* menu over gameplay (pause), frozen with menu_fit */
 static int frame_menu_fit_valid;
 
 /* The backend's copy of the settings above (and fine timing), sent when they change. */
@@ -320,9 +344,12 @@ static void send_params(void)
      * every draw of the frame agrees even at an expiry boundary. */
     if (!frame_menu_fit_valid) {
         int32_t menu_cx, menu_cy;
-        frame_menu_fit = igi_menu_over_gameplay() || igi_menu_cursor(&menu_cx, &menu_cy);
-        if (igi_computer_active())
+        frame_menu_over = igi_menu_over_gameplay();
+        frame_menu_fit = frame_menu_over || igi_menu_cursor(&menu_cx, &menu_cy);
+        if (igi_computer_active()) {
             frame_menu_fit = 0;
+            frame_menu_over = 0;
+        }
         frame_menu_fit_valid = 1;
         static int last_menu_fit = -1;
         if (frame_menu_fit != last_menu_fit) {
@@ -334,7 +361,7 @@ static void send_params(void)
     }
     int menu_fit = frame_menu_fit;
     FrameParams f = { rt_w, rt_h, fb_w, fb_h, vp_x, vp_y, vp_w, vp_h, diag_mode, cull_override, z_remap,
-                      fine_timing > 0 && !rq_on, menu_fit };
+                      fine_timing > 0 && !rq_on, menu_fit, frame_menu_over };
     const int *a = (const int *)(const void *)&f, *b = (const int *)(const void *)&params_sent;
     int diff = !params_sent_valid;
     for (size_t i = 0; i < sizeof(f) / sizeof(int); i++)
@@ -599,6 +626,11 @@ void render_present(void)
     platform_scripted_input();   /* cutscenes present frames without pumping messages */
     igi_end_frame();
     draw_bars();
+    /* Menu side fill: after the scene, before overlays. The backend
+     * extends the menu art over any side no backdrop covered (and does
+     * nothing in gameplay, pause-over-scene, or the map computer). */
+    send_params();
+    rq_exec(bk_menu_fill, NULL, 0);
 #if !defined(__vita__)
     onscreen_buttons_debug();   /* IGI_ONSCREEN_BUTTONS=1: preview the layout (before the screenshot) */
 #endif
@@ -1232,6 +1264,7 @@ static void layout_init(Layout *L, int pretransformed, int has_normal, int has_c
         li = &cur;
     }
     L->pretransformed = pretransformed;
+    L->full_target = 0;   /* classified by the batching paths, below */
     L->has_normal = has_normal;
     L->has_color = has_color;
     L->has_spec = has_spec;
@@ -1735,7 +1768,8 @@ static void trace_draw(int prim, const RVertex *v, uint32_t nv, uint32_t ni, int
 
 /* Unbatched draw of the game's vertices as given. */
 static void draw_now(int prim, const RVertex *v, uint32_t nv, const uint16_t *idx, uint32_t ni,
-                     int pretransformed, int has_normal, int has_color, int has_spec, int ntex)
+                     int pretransformed, int has_normal, int has_color, int has_spec, int ntex,
+                     int full_target)
 {
     if (!nv)
         return;
@@ -1743,6 +1777,7 @@ static void draw_now(int prim, const RVertex *v, uint32_t nv, const uint16_t *id
         trace_draw(prim, v, nv, ni, pretransformed, has_normal, has_color, has_spec, ntex);
     Layout L;
     layout_init(&L, pretransformed, has_normal, has_color, has_spec, ntex);
+    L.full_target = full_target;
     stream_begin(&L, nv, idx ? ni : 0u);
     pack_vertices(&L, v, nv, 0);
     if (idx) {
@@ -1783,6 +1818,62 @@ static uint32_t batch_nv, batch_ni;
 static uint32_t batch_serial;
 static Layout batch_layout;
 static int batch_active;
+
+/* Menu backdrop classification, before batching: a pre-transformed draw
+ * whose referenced vertices cover (approximately) the whole render
+ * target is the menu backdrop/dim and must draw full-viewport while the
+ * menu UI stays in the fitted rect. Classifying here, and splitting
+ * batches on the class, stops an untextured backdrop merging with
+ * untextured panel quads into one batch the backend then has to fit
+ * whole -- the black menu sides. Interior vertices are fine (subdivided
+ * backdrops); only the bounds matter. Gated on the menu hint so gameplay
+ * batching is untouched; a one-frame-stale hint at menu entry is covered
+ * by the backend side fill. */
+static int bounds_full_target(float min_x, float max_x, float min_y, float max_y)
+{
+    return rt_w > 0 && rt_h > 0 && min_x <= 2.0f && max_x >= (float)rt_w - 2.0f &&
+           min_y <= 2.0f && max_y >= (float)rt_h - 2.0f;
+}
+
+static int draw_full_target_rv(const RVertex *v, uint32_t nv, const uint16_t *idx, uint32_t ni)
+{
+    if (!frame_menu_fit)
+        return 0;
+    float min_x = 1e9f, max_x = -1e9f, min_y = 1e9f, max_y = -1e9f;
+    uint32_t n = idx ? ni : nv;
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t j = idx ? idx[i] : i;
+        if (j >= nv)
+            continue;
+        if (v[j].x < min_x) min_x = v[j].x;
+        if (v[j].x > max_x) max_x = v[j].x;
+        if (v[j].y < min_y) min_y = v[j].y;
+        if (v[j].y > max_y) max_y = v[j].y;
+    }
+    return bounds_full_target(min_x, max_x, min_y, max_y);
+}
+
+static int draw_full_target_guest(const GuestVerts *g, uint32_t nv, const uint16_t *idx, uint32_t ni)
+{
+    if (!frame_menu_fit || !g->pretransformed)
+        return 0;
+    float min_x = 1e9f, max_x = -1e9f, min_y = 1e9f, max_y = -1e9f;
+    uint32_t n = idx ? ni : nv;
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t j = idx ? idx[i] : i;
+        if (j >= nv)
+            continue;
+        const uint8_t *vb = g->base + (size_t)(g->src ? g->src[j] : j) * g->stride;
+        float x, y;
+        memcpy(&x, vb, 4);
+        memcpy(&y, vb + 4, 4);
+        if (x < min_x) min_x = x;
+        if (x > max_x) max_x = x;
+        if (y < min_y) min_y = y;
+        if (y > max_y) max_y = y;
+    }
+    return bounds_full_target(min_x, max_x, min_y, max_y);
+}
 
 /* ---- on-screen performance overlay ----------------------------------------
  * Per-frame averages over one second: total frame time, time spent submitting
@@ -2180,9 +2271,11 @@ static void batch_draw_impl(int prim, const RVertex *v, uint32_t nv, const uint1
     int batchable = batch_enabled && cur_diag() != DIAG_NO_BATCH &&
                     (prim == PRIM_TRIANGLES || prim == PRIM_TRIANGLE_STRIP || prim == PRIM_TRIANGLE_FAN);
     uint32_t tris = prim == PRIM_TRIANGLES ? n / 3u : (n >= 3u ? n - 2u : 0u);
+    int full_target = pretransformed && draw_full_target_rv(v, nv, idx, ni);
     if (!nex && (!batchable || nv > BATCH_MAX_V || tris * 3u > BATCH_MAX_I || cur_trace())) {
         flush_local();
-        draw_now(prim, v, nv, idx, ni, pretransformed, has_normal, has_color, has_spec, ntex);
+        draw_now(prim, v, nv, idx, ni, pretransformed, has_normal, has_color, has_spec, ntex,
+                 full_target);
         return;
     }
     if (!tris)
@@ -2191,12 +2284,13 @@ static void batch_draw_impl(int prim, const RVertex *v, uint32_t nv, const uint1
     if (batch_active &&
         (batch_nv + nv + nex > vtx_cap || batch_ni + tris * 3u > idx_cap || bl->pretransformed != pretransformed ||
          bl->has_normal != has_normal || bl->has_color != has_color || bl->has_spec != has_spec || bl->ntex != ntex ||
-         cur_serial() != batch_serial))
+         bl->full_target != full_target || cur_serial() != batch_serial))
         flush_local();
     if (!batch_active) {
         batch_active = 1;
         batch_serial = cur_serial();
         layout_init(&batch_layout, pretransformed, has_normal, has_color, has_spec, ntex);
+        batch_layout.full_target = full_target;
         stream_begin(&batch_layout, nv + nex, tris * 3u);
         batch_nv = batch_ni = 0;
     }
@@ -2569,17 +2663,19 @@ int render_draw_guest(int prim, const GuestVerts *g, uint32_t nv, const uint16_t
     uint64_t t0 = fine_now_fe();
     PROF_RS(PROF_H_BATCH);
     if (tris) {
+        int full_target = draw_full_target_guest(g, nv, idx, ni);
         const Layout *bl = &batch_layout;
         if (batch_active &&
             (batch_nv + nv > vtx_cap || batch_ni + tris * 3u > idx_cap ||
              bl->pretransformed != g->pretransformed ||
              bl->has_normal != g->has_normal || bl->has_color != g->has_color || bl->has_spec != g->has_spec ||
-             bl->ntex != g->ntex || cur_serial() != batch_serial))
+             bl->ntex != g->ntex || bl->full_target != full_target || cur_serial() != batch_serial))
             flush_local();
         if (!batch_active) {
             batch_active = 1;
             batch_serial = cur_serial();
             layout_init(&batch_layout, g->pretransformed, g->has_normal, g->has_color, g->has_spec, g->ntex);
+            batch_layout.full_target = full_target;
             stream_begin(&batch_layout, nv, tris * 3u);
             batch_nv = batch_ni = 0;
         }

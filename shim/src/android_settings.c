@@ -128,10 +128,10 @@ const char *android_cfg_get(const char *key)
 
 int android_settings_aspect_keep(void)
 {
-    /* True 16:9 widescreen is the default: the game fills the whole phone
-     * screen and the renderer widens the horizontal FOV to match, so
-     * nothing is stretched and circles stay round. Only an explicit
-     * aspect=keep in igi.cfg restores the 4:3 pillarbox (black bars). */
+    /* Widescreen is the default: the guest runs a wide mode matching the
+     * phone screen (ddraw.c wide_mode_width), filling it with correct
+     * proportions. Only an explicit aspect=keep in igi.cfg restores the
+     * retail 4:3 mode pillarboxed (black bars). */
     const char *v = android_cfg_get("aspect");
     return v && strcmp(v, "keep") == 0;
 }
