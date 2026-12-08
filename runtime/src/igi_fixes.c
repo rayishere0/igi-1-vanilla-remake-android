@@ -79,8 +79,14 @@ static uint32_t cutscene_window;     /* window object seen in the cutscene state
 static uint32_t ui_window, ui_state = IGI_UI_NONE;   /* last UI window rendered and its state */
 static uint32_t ui_frames;           /* frames presented since a UI window was last rendered */
 static uint32_t flushing_state;      /* node state of the 2D queue entry being drawn */
-static uint32_t computer_frames = 3; /* frames presented since the map computer last updated */
-#define COMPUTER_SEEN_FRAMES 2u
+#define COMPUTER_SEEN_FRAMES 5u
+static uint32_t computer_frames = COMPUTER_SEEN_FRAMES + 1u; /* frames since map computer last updated */
+static uint32_t comp_obj;            /* active map computer object (0x46AC30 arg0) */
+static int comp_place_pending;
+static int32_t comp_place_x, comp_place_y;
+static uint32_t menu_mobj;           /* cursor object (0x424CE0 arg0 / menu_window+0x27C8) */
+static int menu_place_pending;
+static int32_t menu_place_x, menu_place_y;
 
 uint32_t win32_tick_count(void);   /* shim/src/kernel32.c (also declared below, by save_config) */
 
@@ -191,6 +197,12 @@ void igi_end_frame(void)
         gameplay_frames_since++;
     if (computer_frames <= COMPUTER_SEEN_FRAMES)
         computer_frames++;
+    else {
+        comp_place_pending = 0;
+        comp_obj = 0;
+    }
+    if (!menu_live())
+        menu_place_pending = 0;
 }
 
 uint32_t igi_ui_state(void)
@@ -241,6 +253,101 @@ int igi_computer_active(void)
     return computer_frames <= COMPUTER_SEEN_FRAMES;
 }
 
+void igi_screen_size(int32_t *w, int32_t *h)
+{
+    int32_t sw = (int32_t)RD32(0x00C28B44u);
+    int32_t sh = (int32_t)RD32(0x00C28B48u);
+    if (sw <= 0 || sw > 8192) sw = 640;
+    if (sh <= 0 || sh > 8192) sh = 480;
+    if (w) *w = sw;
+    if (h) *h = sh;
+}
+
+static void clamp_screen_xy(int32_t *x, int32_t *y)
+{
+    int32_t sw = 640, sh = 480;
+    igi_screen_size(&sw, &sh);
+    if (*x < 0) *x = 0;
+    if (*x >= sw) *x = sw - 1;
+    if (*y < 0) *y = 0;
+    if (*y >= sh) *y = sh - 1;
+}
+
+/* Menu cursor object (task 0x57BC60 / menu_window+0x27C8): its +0x24/+0x28
+ * hold the render-target cursor coords drawn by 0x424C40 and converted into
+ * 640x480 WINDOW_MOUSE by 0x418419. (0x57BC6C is the cursor bitmap list.) */
+static uint32_t current_menu_mobj(void)
+{
+    if (menu_mobj >= GUEST_IMAGE_BASE && menu_mobj + 0x40u <= g_guest_mem_size)
+        return menu_mobj;
+    if (menu_live()) {
+        uint32_t m = RD32(menu_window + 0x27C8u);
+        if (m >= GUEST_IMAGE_BASE && m + 0x40u <= g_guest_mem_size)
+            return m;
+    }
+    return 0;
+}
+
+void igi_menu_place_cursor(int32_t x, int32_t y)
+{
+    int32_t sw = 640, sh = 480;
+    igi_screen_size(&sw, &sh);
+    clamp_screen_xy(&x, &y);
+    menu_place_x = x;
+    menu_place_y = y;
+    menu_place_pending = 1;
+    uint32_t mobj = current_menu_mobj();
+    if (mobj) {
+        WR32(mobj + 0x24u, (uint32_t)x);
+        WR32(mobj + 0x28u, (uint32_t)y);
+    }
+    WR32(0x0057BC58u, (uint32_t)x);
+    WR32(0x0057BC5Cu, (uint32_t)y);
+    if (menu_live()) {
+        WR32(menu_window + WINDOW_MOUSE + WINDOW_MOUSE_X, (uint32_t)(x + (320 - sw / 2)));
+        WR32(menu_window + WINDOW_MOUSE + WINDOW_MOUSE_Y, (uint32_t)(y + (240 - sh / 2)));
+    }
+}
+
+int igi_computer_cursor(int32_t *x, int32_t *y)
+{
+    if (!igi_computer_active() || comp_obj < GUEST_IMAGE_BASE ||
+        comp_obj + 0x30u > g_guest_mem_size)
+        return 0;
+    double fx = RDF32(comp_obj + 0x24u);
+    double fy = RDF32(comp_obj + 0x28u);
+    if (x) *x = (int32_t)(fx >= 0.0 ? fx + 0.5 : fx - 0.5);
+    if (y) *y = (int32_t)(fy >= 0.0 ? fy + 0.5 : fy - 0.5);
+    return 1;
+}
+
+static void clamp_computer_xy(float *fx, float *fy)
+{
+    int32_t sw = 640, sh = 480;
+    igi_screen_size(&sw, &sh);
+    float min_x = (float)sw * 0.0484375f;
+    float max_x = (float)sw * (1.0f - 0.0453125f);
+    float min_y = (float)sh * 0.054166667f;
+    float max_y = (float)sh * (1.0f - 0.09583333f);
+    if (*fx < min_x) *fx = min_x;
+    if (*fx > max_x) *fx = max_x;
+    if (*fy < min_y) *fy = min_y;
+    if (*fy > max_y) *fy = max_y;
+}
+
+void igi_computer_place_cursor(int32_t x, int32_t y)
+{
+    float fx = (float)x, fy = (float)y;
+    clamp_computer_xy(&fx, &fy);
+    comp_place_x = (int32_t)(fx + 0.5f);
+    comp_place_y = (int32_t)(fy + 0.5f);
+    comp_place_pending = 1;
+    if (comp_obj >= GUEST_IMAGE_BASE && comp_obj + 0x30u <= g_guest_mem_size) {
+        WRF32(comp_obj + 0x24u, (double)fx);
+        WRF32(comp_obj + 0x28u, (double)fy);
+    }
+}
+
 /* The current menu window's own mouse cursor (window+0x27CC+0xC/+0x10), in
  * game-screen coordinates, when a menu screen is up (a menu window rendered
  * recently -- the remembered menu window, not necessarily the one rendered
@@ -254,11 +361,28 @@ int igi_menu_cursor(int32_t *x, int32_t *y)
     /* The cursor of the REMEMBERED menu window, not the last-rendered one:
      * while the pause menu is up the gameplay HUD window may render after
      * it, and the cursor still belongs to the menu window (it is the one
-     * the game's hit-test uses). */
+     * the game's hit-test uses, in centered 640x480 widget space). */
     if (!menu_live())
         return 0;
     *x = (int32_t)RD32(menu_window + WINDOW_MOUSE + WINDOW_MOUSE_X);
     *y = (int32_t)RD32(menu_window + WINDOW_MOUSE + WINDOW_MOUSE_Y);
+    return 1;
+}
+
+int igi_menu_cursor_screen(int32_t *x, int32_t *y)
+{
+    if (!menu_live())
+        return 0;
+    uint32_t mobj = current_menu_mobj();
+    if (mobj) {
+        *x = (int32_t)RD32(mobj + 0x24u);
+        *y = (int32_t)RD32(mobj + 0x28u);
+        return 1;
+    }
+    int32_t sw = 640, sh = 480;
+    igi_screen_size(&sw, &sh);
+    *x = (int32_t)RD32(menu_window + WINDOW_MOUSE + WINDOW_MOUSE_X) - (320 - sw / 2);
+    *y = (int32_t)RD32(menu_window + WINDOW_MOUSE + WINDOW_MOUSE_Y) - (240 - sh / 2);
     return 1;
 }
 
@@ -610,24 +734,51 @@ void rt_probe(Ctx *c, uint32_t func)
     case 0x0048A5D0u:
         loading_screen(func, sp);
         break;
+    case 0x00424CE0u: {
+        uint32_t mobj = RD32(sp + 4u);
+        if (mobj >= GUEST_IMAGE_BASE && mobj + 0x40u <= g_guest_mem_size)
+            menu_mobj = mobj;
+        if (menu_place_pending) {
+            int32_t x = menu_place_x, y = menu_place_y;
+            clamp_screen_xy(&x, &y);
+            uint32_t target = current_menu_mobj();
+            if (target) {
+                WR32(target + 0x24u, (uint32_t)x);
+                WR32(target + 0x28u, (uint32_t)y);
+            }
+            WR32(0x0057BC58u, (uint32_t)x);
+            WR32(0x0057BC5Cu, (uint32_t)y);
+            WR32(0x00BC20F4u, 0u);
+            WR32(0x00BC20F8u, 0u);
+            WR32(0x00C28F84u, 0u);
+            WR32(0x00C28F88u, 0u);
+            menu_place_pending = 0;
+        }
+        break;
+    }
     case 0x0046AC30u: {
-        /* The map computer screen is updating. Diagnostic for a future
-         * crosshair servo: the crosshair position is not readable from
-         * anything this repo establishes (WINDOW_MOUSE is a menu
-         * window's cursor; the computer keeps its own), so log what
-         * this function is handed -- the first calls after each open
-         * and every 60th -- to find the computer object (its this /
-         * first argument) whose fields accumulate the DirectInput
-         * delta. No address is assumed here; this only records. */
-        static uint32_t comp_calls;
-        if (computer_frames > COMPUTER_SEEN_FRAMES)
-            comp_calls = 0;               /* fresh open */
+        /* 0x46AC30 arg0 ([sp+4]) is the map computer object whose +0x24/+0x28
+         * floats hold the crosshair screen coordinates. */
+        comp_obj = RD32(sp + 4u);
         computer_frames = 0;
-        if (comp_calls < 4u || (comp_calls % 60u) == 0u)
-            rt_log("computer: 0x46AC30 call=%u ret=%08X args %08X %08X %08X %08X",
-                   comp_calls, RD32(sp), RD32(sp + 4u), RD32(sp + 8u),
-                   RD32(sp + 12u), RD32(sp + 16u));
-        comp_calls++;
+        if (comp_place_pending && comp_obj >= GUEST_IMAGE_BASE &&
+            comp_obj + 0x30u <= g_guest_mem_size) {
+            float fx = (float)comp_place_x, fy = (float)comp_place_y;
+            clamp_computer_xy(&fx, &fy);
+            WRF32(comp_obj + 0x24u, (double)fx);
+            WRF32(comp_obj + 0x28u, (double)fy);
+            /* Zero the normalized mouse deltas in player input ([[0x5BE2CC]+0x14]+0x1B0/0x1B4)
+             * so 0x46AC30 does not add residual deltas on top of the placed crosshair. */
+            uint32_t p_in = RD32(0x005BE2CCu);
+            if (p_in >= GUEST_IMAGE_BASE && p_in + 0x18u <= g_guest_mem_size) {
+                uint32_t ebp = RD32(p_in + 0x14u);
+                if (ebp >= GUEST_IMAGE_BASE && ebp + 0x1B8u <= g_guest_mem_size) {
+                    WR32(ebp + 0x1B0u, 0u);
+                    WR32(ebp + 0x1B4u, 0u);
+                }
+            }
+            comp_place_pending = 0;
+        }
         break;
     }
     case 0x004234E0u:

@@ -50,7 +50,7 @@
 #include <stdint.h>
 
 #define AT_MAX_FINGERS 8
-#define AT_MAX_BUTTONS 16
+#define AT_MAX_BUTTONS 20
 #define AT_MAX_WIDGETS 64
 #define AT_MAX_EVENTS 48
 

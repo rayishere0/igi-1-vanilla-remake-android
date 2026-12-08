@@ -456,12 +456,11 @@ static void mouse_motion(int32_t mx, int32_t my)
 
 enum AndroidButtonId {
     AB_MENU, AB_MAP, AB_STICK, AB_FIRE, AB_AIM, AB_SPRINT, AB_JUMP, AB_RELOAD, AB_USE, AB_WEAPON, AB_CROUCH,
-    AB_SKIP,
+    AB_SKIP, AB_PREV, AB_BINO,
     AB_COUNT
 };
-/* AB_COUNT is 12 == BUTTONS_MAX: the table is FULL. No further button can
- * be added without raising BUTTONS_MAX (render_backend.h) and AT_MAX_BUTTONS
- * (android_touch.h, currently 16, so the touch layer still has room). */
+/* Keep AB_MENU..AB_SKIP names intact for saved controls_layout.cfg files;
+ * AB_COUNT is bounded by BUTTONS_MAX / AT_MAX_BUTTONS / CUST_MAX_BUTTONS (20). */
 enum AndroidButtonKind { ABK_ACTION, ABK_KEY, ABK_STICK };
 typedef struct AndroidButtonDef {
     uint8_t icon;       /* AND_ICON_* (render_backend.h), 0 = text only */
@@ -518,19 +517,21 @@ typedef struct AndroidButtonDef {
  * android_buttons_layout() reads this table, so the layout, hit-testing
  * and drawing all agree. */
 static const AndroidButtonDef android_buttons[AB_COUNT] = {
-    /*                          icon                    pill ring text    cx      cy      d       kind        action                 mouse tap tog dik       name */
-    { AND_ICON_NONE,      0, 0, "Menu", 0.927f, 0.073f, 0.0f,   ABK_KEY,   0,                   -1,   0, 0, DIK_ESCAPE, "MENU" },   /* menu (text, top-right; Skip shares this spot in cutscenes) */
-    { AND_ICON_NONE,      0, 0, "Map",  0.073f, 0.073f, 0.0f,   ABK_ACTION, IGI_BUTTON_MAP,    -1,   1, 0, 0, "MAP" },          /* map (top-left, clear of "Menu") */
-    { AND_ICON_STICK,     0, 0, NULL,   0.124f, 0.792f, 0.185f, ABK_STICK, 0,                   -1,   0, 0, 0, "STICK" },          /* joystick */
-    { AND_ICON_BULLET,    0, 1, NULL,   0.870f, 0.631f, 0.178f, ABK_ACTION, IGI_BUTTON_FIRE,    0,   0, 0, 0, "FIRE" },          /* fire */
-    { AND_ICON_CROSSHAIR, 0, 1, NULL,   0.966f, 0.504f, 0.118f, ABK_ACTION, IGI_BUTTON_AIM,     1,   0, 0, 0, "AIM" },          /* aim */
-    { AND_ICON_RUN,       0, 1, NULL,   0.760f, 0.420f, 0.095f, ABK_ACTION, IGI_BUTTON_SPRINT, -1,   1, 0, 0, "SPRINT" },          /* sprint */
-    { AND_ICON_JUMP,      0, 1, NULL,   0.760f, 0.550f, 0.095f, ABK_ACTION, IGI_BUTTON_JUMP,   -1,   1, 0, 0, "JUMP" },          /* jump */
-    { AND_ICON_RELOAD,    0, 1, NULL,   0.788f, 0.841f, 0.132f, ABK_ACTION, IGI_BUTTON_RELOAD, -1,   1, 0, 0, "RELOAD" },          /* reload */
-    { AND_ICON_USE,       0, 1, NULL,   0.871f, 0.841f, 0.133f, ABK_ACTION, IGI_BUTTON_USE,    -1,   1, 0, 0, "USE" },          /* use (hand) */
-    { AND_ICON_WEAPON,    0, 1, NULL,   0.760f, 0.680f, 0.095f, ABK_ACTION, IGI_BUTTON_WEAPON, -1,   1, 0, 0, "WEAPON" },          /* weapon */
-    { AND_ICON_CROUCH,    0, 1, NULL,   0.942f, 0.841f, 0.131f, ABK_ACTION, IGI_BUTTON_CROUCH, -1,   0, 1, 0, "CROUCH" },          /* crouch (person) */
-    { AND_ICON_NONE,      0, 0, "Skip", 0.927f, 0.073f, 0.0f,   ABK_KEY,   0,                   -1,   0, 0, DIK_ESCAPE, "SKIP" },   /* skip (cutscene only) */
+    /*                          icon                    pill ring text    cx      cy      d       kind        action                     mouse tap tog dik       name */
+    { AND_ICON_PAUSE,     0, 1, NULL,   0.945f, 0.085f, 0.098f, ABK_KEY,   0,                       -1,   0, 0, DIK_ESCAPE, "MENU" },   /* pause || (top-right PlayIGI bar) */
+    { AND_ICON_MAP,       0, 1, NULL,   0.865f, 0.085f, 0.098f, ABK_ACTION, IGI_BUTTON_MAP,        -1,   1, 0, 0, "MAP" },          /* map computer (top-right PlayIGI bar) */
+    { AND_ICON_STICK,     0, 0, NULL,   0.130f, 0.770f, 0.230f, ABK_STICK, 0,                       -1,   0, 0, 0, "STICK" },          /* joystick (bottom-left PlayIGI disc) */
+    { AND_ICON_BULLET,    0, 1, NULL,   0.865f, 0.635f, 0.195f, ABK_ACTION, IGI_BUTTON_FIRE,        0,   0, 0, 0, "FIRE" },          /* fire (large PlayIGI right cluster) */
+    { AND_ICON_CROSSHAIR, 0, 1, NULL,   0.942f, 0.430f, 0.122f, ABK_ACTION, IGI_BUTTON_AIM,         1,   0, 0, 0, "AIM" },          /* zoom/alt aim above fire */
+    { AND_ICON_RUN,       0, 1, NULL,   0.745f, 0.450f, 0.110f, ABK_ACTION, IGI_BUTTON_SPRINT,     -1,   1, 0, 0, "SPRINT" },          /* sprint toggle */
+    { AND_ICON_JUMP,      0, 1, NULL,   0.735f, 0.615f, 0.118f, ABK_ACTION, IGI_BUTTON_JUMP,       -1,   1, 0, 0, "JUMP" },          /* jump left of fire */
+    { AND_ICON_RELOAD,    0, 1, NULL,   0.742f, 0.845f, 0.125f, ABK_ACTION, IGI_BUTTON_RELOAD,     -1,   1, 0, 0, "RELOAD" },          /* reload bottom row */
+    { AND_ICON_USE,       0, 1, NULL,   0.842f, 0.845f, 0.125f, ABK_ACTION, IGI_BUTTON_USE,        -1,   1, 0, 0, "USE" },          /* use/activate bottom row (lit when nearby) */
+    { AND_ICON_NEXT,      0, 1, NULL,   0.705f, 0.085f, 0.098f, ABK_ACTION, IGI_BUTTON_WEAPON,     -1,   1, 0, 0, "WEAPON" },          /* next weapon '>' (top-right PlayIGI bar) */
+    { AND_ICON_CROUCH,    0, 1, NULL,   0.942f, 0.845f, 0.125f, ABK_ACTION, IGI_BUTTON_CROUCH,     -1,   0, 1, 0, "CROUCH" },          /* crouch latch bottom row */
+    { AND_ICON_NONE,      1, 0, "Skip", 0.927f, 0.080f, 0.0f,   ABK_KEY,   0,                       -1,   0, 0, DIK_ESCAPE, "SKIP" },   /* skip pill (cutscene only) */
+    { AND_ICON_PREV,      0, 1, NULL,   0.625f, 0.085f, 0.098f, ABK_ACTION, IGI_BUTTON_PREV_WEAPON,-1,   1, 0, 0, "PREV" },          /* prev weapon '<' (top-right PlayIGI bar) */
+    { AND_ICON_GOGGLES,   0, 1, NULL,   0.785f, 0.085f, 0.098f, ABK_ACTION, IGI_BUTTON_BINOCULARS, -1,   1, 0, 0, "BINO" },          /* binoculars (top-right PlayIGI bar) */
 };
 
 /* Button-table accessors for the customise module (android_customize.h):
@@ -576,7 +577,8 @@ typedef struct AndroidButtonRect {
 static AndroidButtonRect android_rects[AB_COUNT];
 static uint8_t android_btn_held[AB_COUNT];   /* the button is currently driven down */
 static uint8_t android_btn_want[AB_COUNT];   /* a finger is on the button this frame */
-static uint8_t android_btn_via_mouse[AB_COUNT];  /* this press drives the mouse button, not the key */
+static uint8_t android_btn_via_mouse[AB_COUNT];  /* this press drives mouse/wheel, not key */
+static uint8_t android_btn_mouse_plus1[AB_COUNT]; /* active pad_mouse_button + 1, 0 = none/wheel */
 static uint8_t tap_pending[AB_COUNT];        /* a TAP release is due (deadline below) */
 static uint32_t tap_deadline_ms[AB_COUNT];
 static int android_stick_finger = -1;          /* finger id driving the joystick */
@@ -660,28 +662,22 @@ int android_button_rect(int id, float *x, float *y, float *w, float *h)
  * so without it Skip would never be visible at all. */
 static int android_button_visible(int id)
 {
-    /* Customise mode shows every button (even Map, which gameplay hides),
+    /* Customise mode shows every button (even Map/Skip),
      * so each one can be grabbed. */
     if (android_customize_active())
         return 1;
-    /* Floating stick: while it is on and idle, the fixed stick ring is not
-     * drawn at its home spot (the stick appears where the thumb lands, so
-     * there is no fixed ring to show); once a floating stick is active the
-     * ring IS drawn, at the anchor (android_button_to_cmd overrides its
-     * rect). Customise mode above still shows it, so it can be grabbed. */
     if (id == AB_STICK && stick_floating_on && !android_stick_floating_active)
         return 0;
     if (igi_ui_state() == WINDOW_STATE_CUTSCENE)
         return id == AB_SKIP;
     if (igi_computer_active())
-        return id == AB_MAP;
+        return id == AB_MAP || id == AB_MENU;
+    int32_t mcx, mcy;
+    if (igi_menu_cursor(&mcx, &mcy))
+        return 0;
     if (pad_in_gameplay()) {
-        /* Contextual buttons: hide only on a positive "does not apply"
-         * from the weapon query (igi_controls.c). -1 (the weapon cannot
-         * be determined) leaves the button visible -- never hide a button
-         * on a guess. No ALT button exists in this port (AB_COUNT is
-         * full at 12), so there is nothing to hide for the M203 /
-         * proximity mine. */
+        if (id == AB_SKIP)
+            return 0;
         if (id == AB_RELOAD && igi_current_weapon_has_magazine() == 0)
             return 0;
         if (id == AB_AIM && igi_current_weapon_has_sight() == 0)
@@ -691,101 +687,75 @@ static int android_button_visible(int id)
     return 0;
 }
 
-/* The action names igi_controls.c resolves (its button_action_name table),
- * for Fire/Aim only: the two actions a fresh retail config binds to mouse
- * buttons, so the platform checks for a keyboard key before deciding the
- * path. Kept in sync with runtime/src/igi_controls.c by hand -- only the
- * two names are duplicated, and only to ask igi_action_key. */
-static const char *android_action_name(IgiButtonAction action)
+/* Fallback bits verified from retail ACTION_TABLE for actions frequently
+ * queried before profile tables finish binding resolution. */
+static uint32_t fallback_action_bit(IgiButtonAction action)
 {
     switch (action) {
-    case IGI_BUTTON_FIRE: return "Fire";
-    case IGI_BUTTON_AIM: return "AlternateFire";
-    default: return NULL;
+    case IGI_BUTTON_WEAPON:      return 0x00002000u;
+    case IGI_BUTTON_PREV_WEAPON: return 0x00080000u;
+    case IGI_BUTTON_BINOCULARS:  return 0x00010000u;
+    default:                     return 0;
     }
 }
 
-/* Drive one button's action down (down = 1) or up (down = 0). The path for
- * Fire/Aim is decided on the press and remembered until the release, so a
- * press/release pair can never split across the keyboard and mouse paths
- * if the bindings change mid-press. */
+/* Drive one button's action down (down = 1) or up (down = 0). On press we
+ * pick keyboard vs mouse button/wheel and latch that path in
+ * android_btn_via_mouse[id] + android_btn_mouse_plus1[id] until release. */
 static void android_button_drive(int id, int down)
 {
     const AndroidButtonDef *d = &android_buttons[id];
     switch (d->kind) {
     case ABK_ACTION: {
-        if (id == AB_WEAPON) {
-            /* Weapon: NextWeapon is the one TAP action a retail profile
-             * plausibly binds to the mouse wheel, and it was the only
-             * such button with no fallback when no keyboard key resolves
-             * (Fire/Aim drive mouse buttons for exactly this case). The
-             * fallback is decoded from the live binding by name
-             * (igi_action_mouse_fallback), never a guessed sign. If the
-             * name itself ever misses, drive the established bit
-             * 0x00002000 (pad_defaults in igi_controls.c) directly
-             * instead of a guessed fallback name. The chosen path is
-             * remembered until release, like Fire/Aim. */
-            static int weapon_mouse_button = -1;
-            uint32_t bit = igi_action_bit("NextWeapon");
-            int established = 0;
-            if (!bit) {
-                bit = 0x00002000u;
-                established = 1;
-            }
-            if (down) {
-                igi_controls_dump_once();
-                int wheel = 0, mb = -1;
-                android_btn_via_mouse[id] = 0;
-                weapon_mouse_button = -1;
-                if (!igi_action_key(bit) &&
-                    igi_action_mouse_fallback(bit, &wheel, &mb)) {
-                    android_btn_via_mouse[id] = 1;
-                    weapon_mouse_button = mb;
-                    if (wheel) {
-                        g_mouse.dz += wheel;
-                        rt_log("touch: WEAPON via wheel delta=%d (no keyboard binding)", wheel);
-                    } else if (mb >= 0) {
-                        pad_mouse_button(mb, 1);
-                        rt_log("touch: WEAPON via mouse button=%d (no keyboard binding)", mb);
-                    }
-                    break;
+        const char *aname = igi_button_action_name(d->action);
+        uint32_t bit = aname ? igi_action_bit(aname) : 0;
+        if (!bit)
+            bit = fallback_action_bit(d->action);
+        if (down) {
+            igi_controls_dump_once();
+            int wheel = 0, mb = -1;
+            android_btn_via_mouse[id] = 0;
+            android_btn_mouse_plus1[id] = 0;
+            if (bit && !igi_action_key(bit) &&
+                igi_action_mouse_fallback(bit, &wheel, &mb)) {
+                android_btn_via_mouse[id] = 1;
+                if (wheel) {
+                    g_mouse.dz += wheel;
+                    rt_log("touch: %s via wheel delta=%d", d->name ? d->name : "BTN", wheel);
+                } else if (mb >= 0) {
+                    android_btn_mouse_plus1[id] = (uint8_t)(mb + 1);
+                    pad_mouse_button(mb, 1);
+                    rt_log("touch: %s via mouse button=%d", d->name ? d->name : "BTN", mb);
                 }
-                if (established)
-                    rt_log("touch: WEAPON via established bit 0x00002000 (name not in table)");
-            } else if (android_btn_via_mouse[id]) {
-                if (weapon_mouse_button >= 0)
-                    pad_mouse_button(weapon_mouse_button, 0);
-                weapon_mouse_button = -1;
-                android_btn_via_mouse[id] = 0;
-                break;   /* a wheel notch has no release */
+                break;
             }
-            if (established)
-                igi_action_press(bit, down);
-            else
-                igi_button_action(d->action, down);
-            break;
-        }
-        if (d->mouse_button >= 0) {
-            if (down) {
-                /* Fire / Aim: keyboard key first; no key (fresh retail
-                 * config: mouse-bound only) -> the real mouse button. */
-                const char *name = android_action_name(d->action);
-                uint32_t bit = name ? igi_action_bit(name) : 0;
-                uint8_t key = bit ? igi_action_key(bit) : 0;
-                android_btn_via_mouse[id] = key ? 0 : 1;
+            if (d->mouse_button >= 0 && (!bit || !igi_action_key(bit))) {
+                android_btn_via_mouse[id] = 1;
+                android_btn_mouse_plus1[id] = (uint8_t)(d->mouse_button + 1);
+                pad_mouse_button(d->mouse_button, 1);
+                break;
             }
-            if (android_btn_via_mouse[id])
-                pad_mouse_button(d->mouse_button, down);
+            if (bit && !igi_action_key(bit))
+                igi_action_press(bit, 1);
             else
-                igi_button_action(d->action, down);
+                igi_button_action(d->action, 1);
         } else {
-            igi_button_action(d->action, down);
+            if (android_btn_via_mouse[id]) {
+                if (android_btn_mouse_plus1[id] > 0)
+                    pad_mouse_button((int)android_btn_mouse_plus1[id] - 1, 0);
+                android_btn_mouse_plus1[id] = 0;
+                android_btn_via_mouse[id] = 0;
+                break;
+            }
+            if (bit && !igi_action_key(bit))
+                igi_action_press(bit, 0);
+            else
+                igi_button_action(d->action, 0);
         }
         break;
     }
     case ABK_KEY:
-        /* Menu: Escape, the game's own pause key. A plain
-         * keyboard key, not a pad control. */
+        /* Menu / Skip: Escape key. */
         pad_key(d->dik, down);
         break;
     default:   /* ABK_STICK: no press action; the deflection drives movement */
@@ -883,15 +853,8 @@ static void android_button_to_cmd(int id, OnscreenButton *b)
     b->y = r->y;
     b->w = r->w;
     b->h = r->h;
-    b->pressed = android_btn_held[id] || android_customize_is_grabbed(id) ||
-                 (id == AB_USE && igi_usable_nearby() == 1);
-    /* USE's active state: when something is usable nearby the button draws
-     * in its pressed look (darker disc, full-white icon -- bk_buttons style
-     * 1 varies only `pressed`, the renderer has no glow / active state for
-     * buttons). A real glow (e.g. a yellow ring) needs a render-side change
-     * in render_backend.c, outside this change; until then the pressed look
-     * is the only visual channel available here. -1 (undetermined) or 0
-     * leaves USE exactly as it is. */
+    b->pressed = android_btn_held[id] || android_customize_is_grabbed(id);
+    b->lit = (id == AB_USE && igi_usable_nearby() == 1);
     b->style = 1;
     b->icon = d->icon;
     b->pill = d->pill;
@@ -1078,10 +1041,12 @@ static int32_t raw_target_gx, raw_target_gy;
 static int raw_click_pending;         /* a computer click is waiting to fire */
 static int raw_click_pumps;           /* pumps since the tap was placed */
 static int raw_click_finger_down;     /* the tap's finger is still down */
-static int raw_click_release_pending; /* pumps left holding a fired click whose finger already lifted */
+static int raw_click_release_pending; /* holding a fired click past SDL_FINGERUP until deadline */
+static uint32_t raw_click_down_ms;
+static uint32_t raw_click_release_at_ms;
 #define RAW_CLICK_MIN_PUMPS 2
 #define RAW_CLICK_MAX_PUMPS 180   /* homing+placement is multi-tick now */
-#define RAW_CLICK_HOLD_PUMPS 3
+#define RAW_CLICK_HOLD_MS 100u    /* hold quick clicks across >=2 ticks at 30 Hz */
 
 /* Computer homing (Ray, 2026-12-08: "wherever i click, the cursor SHOULD
  * go to that clicked coordinates, no matter what"). The crosshair's
@@ -1111,67 +1076,22 @@ static int raw_click_release_pending; /* pumps left holding a fired click whose 
  * probe diagnostic in igi_fixes.c logs what that function is handed. */
 enum { RAW_COMP_IDLE, RAW_COMP_HOMING, RAW_COMP_PLACING, RAW_COMP_SETTLED };
 static int raw_comp_phase;
-static int raw_comp_slams_left;
-static int raw_comp_phase_pumps;
 static int32_t raw_comp_tx, raw_comp_ty;         /* latest finger target, game px */
-static int32_t raw_comp_placed_x, raw_comp_placed_y;
-static float raw_comp_acc_x, raw_comp_acc_y;     /* drag remainder, counts */
-#define RAW_COMP_SLAMS 6
-#define RAW_COMP_SLAM_COUNTS 512   /* 6x512 = 3072 counts/axis total */
-#define RAW_COMP_PHASE_MAX_PUMPS 45
+static int raw_comp_place_pumps;
 
-static void raw_comp_post_slam(void)
-{
-    g_mouse.dx -= RAW_COMP_SLAM_COUNTS;
-    g_mouse.dy -= RAW_COMP_SLAM_COUNTS;
-    raw_comp_phase_pumps = 0;
-}
-
-static void raw_comp_post_place(void)
-{
-    float cpp = at_computer_counts_per_pixel();
-    g_mouse.dx += (int32_t)lroundf((float)raw_comp_tx * cpp);
-    g_mouse.dy += (int32_t)lroundf((float)raw_comp_ty * cpp);
-    raw_comp_placed_x = raw_comp_tx;
-    raw_comp_placed_y = raw_comp_ty;
-    raw_comp_phase = RAW_COMP_PLACING;
-    raw_comp_phase_pumps = 0;
-}
-
-/* Advance homing/placement once per pump. A stage advances only when
- * the game has consumed its delta (g_mouse.dx/dy cleared), except that
- * extra slams may stack on a timeout -- stacking negative counts is
- * harmless (the corner clamp absorbs them), while placing on top of an
- * unconsumed slam would net out and land in the corner, so the
- * slam->place transition always waits for consumption. */
 static void raw_comp_tick(void)
 {
-    if (raw_comp_phase == RAW_COMP_HOMING) {
-        int consumed = (g_mouse.dx == 0 && g_mouse.dy == 0);
-        if (consumed) {
-            if (--raw_comp_slams_left > 0)
-                raw_comp_post_slam();
-            else
-                raw_comp_post_place();
-        } else if (++raw_comp_phase_pumps >= RAW_COMP_PHASE_MAX_PUMPS &&
-                   raw_comp_slams_left > 1) {
-            raw_comp_slams_left--;
-            raw_comp_post_slam();
-        }
-    } else if (raw_comp_phase == RAW_COMP_PLACING) {
-        if (g_mouse.dx != 0 || g_mouse.dy != 0)
-            return;   /* placement not consumed yet */
-        if (raw_comp_tx != raw_comp_placed_x || raw_comp_ty != raw_comp_placed_y) {
-            /* Finger moved while placing: correct from the placed point. */
-            float cpp = at_computer_counts_per_pixel();
-            g_mouse.dx += (int32_t)lroundf((float)(raw_comp_tx - raw_comp_placed_x) * cpp);
-            g_mouse.dy += (int32_t)lroundf((float)(raw_comp_ty - raw_comp_placed_y) * cpp);
-            raw_comp_placed_x = raw_comp_tx;
-            raw_comp_placed_y = raw_comp_ty;
-            raw_comp_phase_pumps = 0;
-        } else {
+    if (raw_comp_phase != RAW_COMP_PLACING)
+        return;
+    int32_t cx, cy;
+    if (igi_computer_cursor(&cx, &cy)) {
+        if ((cx >= raw_comp_tx - 2 && cx <= raw_comp_tx + 2 &&
+             cy >= raw_comp_ty - 2 && cy <= raw_comp_ty + 2) ||
+            ++raw_comp_place_pumps >= 2) {
             raw_comp_phase = RAW_COMP_SETTLED;
         }
+    } else if (++raw_comp_place_pumps >= 2) {
+        raw_comp_phase = RAW_COMP_SETTLED;
     }
 }
 
@@ -1181,19 +1101,14 @@ static int raw_menu_active(void)
      * takes no taps, so no menu item can fire under the overlay. */
     if (android_customize_active())
         return 0;
-    /* The map computer is raw too: its cursor moves by relative motion
-     * only, so the same delta feed that drives menus drives it. The
-     * Map button (tap it to close the computer) is handled separately
-     * in handle_event -- it is a real button, not a mouse click -- so
-     * the raw bridge must not swallow a tap that lands on it. */
+    /* The map computer is raw too: its crosshair and click state come from
+     * direct placement + mouse button. The Map button (tap it to close the
+     * computer) is handled separately in handle_event -- it is a real button,
+     * not a mouse click -- so the raw bridge must not swallow a tap on it. */
     if (igi_computer_active())
         return 1;
     /* Never during a cutscene: the cutscene is routed through the touch
-     * layer (front_touch, mode 1) so the Skip button can be hit-tested.
-     * Without this guard a cutscene tap would ALSO land as a raw left
-     * mouse click at the tap point (raw_menu_place + pad_mouse_button),
-     * on top of the Skip Escape -- and igi_menu_cursor() already returns
-     * 0 in a cutscene, so the raw path has no cursor to place anyway. */
+     * layer (front_touch, mode 1) so the Skip button can be hit-tested. */
     if (igi_ui_state() == WINDOW_STATE_CUTSCENE)
         return 0;
     int32_t cx, cy;
@@ -1209,130 +1124,100 @@ static void raw_menu_place(float nx, float ny, int is_down)
     int32_t gx, gy;
     to_game((int)(nx * (float)dw), (int)(ny * (float)dh), &gx, &gy);
     if (igi_computer_active()) {
-        /* Homing placement (see the raw_comp_* note above): never anchor
-         * on g_mouse or the menu cursor -- neither is the crosshair. */
+        /* Place the map computer crosshair directly at (gx, gy) in guest
+         * memory ([comp+0x24], [comp+0x28]) rather than blindly slamming and
+         * guessing sensitivity via DirectInput counts. */
+        g_mouse.dx = 0;
+        g_mouse.dy = 0;
         g_mouse.x = gx;
         g_mouse.y = gy;
+        raw_comp_tx = gx;
+        raw_comp_ty = gy;
+        igi_computer_place_cursor(gx, gy);
         if (is_down) {
             if (raw_menu_button_down) {       /* supersede a held click */
                 pad_mouse_button(0, 0);
                 raw_menu_button_down = 0;
                 raw_click_release_pending = 0;
             }
-            raw_comp_tx = gx;
-            raw_comp_ty = gy;
-            raw_comp_acc_x = raw_comp_acc_y = 0.0f;
-            raw_comp_slams_left = RAW_COMP_SLAMS;
-            raw_comp_phase = RAW_COMP_HOMING;
-            raw_comp_post_slam();
-        } else if (raw_comp_phase == RAW_COMP_SETTLED) {
-            /* Drag-follow: incremental and anchor-free, remainder kept
-             * so slow drags do not lose sub-count motion. */
-            float cpp = at_computer_counts_per_pixel();
-            raw_comp_acc_x += (float)(gx - raw_comp_tx) * cpp;
-            raw_comp_acc_y += (float)(gy - raw_comp_ty) * cpp;
-            int32_t mx = (int32_t)raw_comp_acc_x, my = (int32_t)raw_comp_acc_y;
-            raw_comp_acc_x -= (float)mx;
-            raw_comp_acc_y -= (float)my;
-            g_mouse.dx += mx;
-            g_mouse.dy += my;
-            raw_comp_tx = gx;
-            raw_comp_ty = gy;
+            raw_comp_place_pumps = 0;
+            raw_comp_phase = RAW_COMP_PLACING;
         } else {
-            raw_comp_tx = gx;   /* retarget; placement uses the latest */
-            raw_comp_ty = gy;
+            raw_comp_phase = RAW_COMP_SETTLED;
         }
         return;
     }
-    /* Menu: relative delta only, like the Vita front touch: the game's
-     * menu cursor moves by relative DirectInput motion, so feed it the
-     * delta from where the cursor is (game cursor + motion not yet
-     * read) to the tap point. Do NOT post WM_MOUSEMOVE as well --
-     * posting it double-applies the move and overshoots (that was the
-     * stutter), and do NOT write the cursor directly (the game
-     * overwrites it from its own cursor each tick, so a direct write
-     * is undone and flickers). The Win32 mouse position (g_mouse) is
-     * still set, so a button press lands at the tap point. */
+    /* Menu: place the guest's cursor object ([0x57BC6C]+0x24/+0x28) directly at
+     * (gx, gy) and keep it pinned across 0x424CE0 updates, rather than feeding
+     * relative DirectInput deltas (which IGI scales by 320/255 and 240/255,
+     * truncates with fistp, clamps to +-255 per tick, and accumulates across
+     * multiple pumps while waiting on the 30 Hz pause step). */
     raw_target_gx = gx;
     raw_target_gy = gy;
     raw_target_valid = 1;
-    /* While a previous delta is still unread, do not re-place on
-     * motion: the cursor read is then stale (the game has not moved
-     * the cursor by the pending delta yet, and it scales the motion
-     * it reads), so correcting against it stacks deltas and the
-     * cursor oscillates around the finger -- the hold stutter. The
-     * next motion after the game consumes the delta places from the
-     * cursor's real position, so the cursor tracks the finger in
-     * game-tick steps with no jitter. Finger-down always places. */
-    if (!is_down && (g_mouse.dx != 0 || g_mouse.dy != 0)) {
-        g_mouse.x = gx;
-        g_mouse.y = gy;
-        return;
-    }
-    int32_t cx, cy;
-    int cursor_ok = igi_menu_cursor(&cx, &cy);
-    if (cursor_ok) {
-        cx += g_mouse.dx;
-        cy += g_mouse.dy;
-    } else {
-        cx = g_mouse.x;
-        cy = g_mouse.y;
-    }
+    g_mouse.dx = 0;
+    g_mouse.dy = 0;
+    g_mouse.x = gx;
+    g_mouse.y = gy;
+    igi_menu_place_cursor(gx, gy);
     if (is_down) {
         float sx, sy, ox, oy;
         render_backend_menu_transform(&sx, &sy, &ox, &oy);
-        rt_log("touch: RAW menu place gx=%d gy=%d cursor_ok=%d cursor=%d,%d pending=%d,%d scale=%.3f,%.3f off=%.1f,%.1f",
-               gx, gy, cursor_ok, cx, cy, g_mouse.dx, g_mouse.dy, sx, sy, ox, oy);
+        rt_log("touch: RAW menu place gx=%d gy=%d scale=%.3f,%.3f off=%.1f,%.1f",
+               gx, gy, sx, sy, ox, oy);
     }
-    g_mouse.dx += gx - cx;
-    g_mouse.dy += gy - cy;
-    g_mouse.x = gx;
-    g_mouse.y = gy;
 }
 
-/* Menu cursor servo, once per pump while the raw finger is held: after
- * the game consumes a placed delta, re-feed the residual to the finger
- * target. The menu scales the motion it reads by an unproven gain k;
- * a single full-gap delta lands at k*gap, and without re-feeding a
- * held-still finger never corrects (no motion events arrive). Residual
- * re-feed on consumption converges for any 0<k<2, relative-delta only,
- * no WM_MOUSEMOVE, no direct cursor write. Gated to the owning finger
- * being down so it can never steer after release or against a mouse. */
+/* Re-assert the touched menu cursor target while the finger is held so the
+ * cursor stays locked to the finger if the menu resets or re-centers it. */
 static void raw_menu_service(void)
 {
-    if (raw_finger_id < 0 || !raw_target_valid || igi_computer_active())
+    if (raw_finger_id < 0 || !raw_target_valid)
         return;
-    if (g_mouse.dx != 0 || g_mouse.dy != 0)
-        return;   /* previous delta not consumed yet */
+    if (igi_computer_active()) {
+        int32_t cx, cy;
+        if (!igi_computer_cursor(&cx, &cy) ||
+            cx < raw_comp_tx - 1 || cx > raw_comp_tx + 1 ||
+            cy < raw_comp_ty - 1 || cy > raw_comp_ty + 1) {
+            g_mouse.dx = 0;
+            g_mouse.dy = 0;
+            igi_computer_place_cursor(raw_comp_tx, raw_comp_ty);
+        }
+        return;
+    }
     int32_t cx, cy;
-    if (!igi_menu_cursor(&cx, &cy))
+    if (!igi_menu_cursor_screen(&cx, &cy))
         return;
-    int32_t ex = raw_target_gx - cx, ey = raw_target_gy - cy;
-    if (ex >= -1 && ex <= 1 && ey >= -1 && ey <= 1)
-        return;   /* on target (1 game px deadband) */
-    g_mouse.dx += ex;
-    g_mouse.dy += ey;
-    g_mouse.x = raw_target_gx;
-    g_mouse.y = raw_target_gy;
+    if (cx != raw_target_gx || cy != raw_target_gy) {
+        g_mouse.dx = 0;
+        g_mouse.dy = 0;
+        igi_menu_place_cursor(raw_target_gx, raw_target_gy);
+    }
 }
 
-/* 1 when a normalised touch point (nx, ny) lands on the Map button's
- * rect (drawable pixels, with the same 15% pad the touch layer uses).
- * Only used while the map computer is up and raw: the Map button is a
- * real button (tap it to close the computer), not a mouse click, so a
- * tap on it must drive the button instead of landing as a raw click on
- * the map underneath. */
-static int raw_on_map_button(float nx, float ny)
+/* Button id (AB_MAP or AB_MENU) when normalised touch point (nx, ny) lands on
+ * one of the computer overlay's visible buttons (drawable px + 15% pad), or
+ * -1 otherwise. */
+static int raw_comp_btn = -1;
+static int64_t raw_comp_btn_finger = -1;
+
+static int raw_computer_button(float nx, float ny)
 {
-    float rx, ry, rw, rh;
-    if (!android_button_rect(AB_MAP, &rx, &ry, &rw, &rh))
-        return 0;
+    static const int comp_btns[2] = { AB_MAP, AB_MENU };
     int dw, dh;
     platform_get_drawable_size(&dw, &dh);
     float px = nx * (float)dw, py = ny * (float)dh;
-    float padx = rw * 0.15f, pady = rh * 0.15f;
-    return px >= rx - padx && px < rx + rw + padx &&
-           py >= ry - pady && py < ry + rh + pady;
+    for (int i = 0; i < 2; i++) {
+        int id = comp_btns[i];
+        float rx, ry, rw, rh;
+        if (!android_button_rect(id, &rx, &ry, &rw, &rh))
+            continue;
+        float padx = rw * 0.15f, pady = rh * 0.15f;
+        if (px >= rx - padx && px < rx + rw + padx &&
+            py >= ry - pady && py < ry + rh + pady)
+            return id;
+    }
+    return -1;
 }
 
 static void front_touch(void)
@@ -1415,6 +1300,8 @@ static void front_touch(void)
         raw_comp_phase = RAW_COMP_IDLE;
         raw_finger_id = -1;
         raw_target_valid = 0;
+        raw_comp_btn = -1;
+        raw_comp_btn_finger = -1;
         /* A held stick direction dies too: vstick_want keeps its last
          * gameplay value otherwise (at_poll stops running in mode 0),
          * and the direction would stay pressed into the menu. */
@@ -1426,12 +1313,14 @@ static void front_touch(void)
         android_buttons_release_all();
         last_mode = mode;
     }
-    /* Deferred computer click: fire it once the cursor has had time to
-     * move to the tap point (see the state note above), then release it
-     * a few pumps later if the finger already lifted, so the game's
-     * 30 Hz tick still sees the press. */
-    if (raw_click_release_pending > 0) {
-        if (--raw_click_release_pending == 0) {
+    /* Deferred click: fire once the placed cursor has reached the tap point,
+     * then hold for at least RAW_CLICK_HOLD_MS even if the finger already
+     * lifted, so a quick tap in a 30 Hz pause menu or map computer is never
+     * released in < 33 ms between ticks. */
+    if (raw_click_release_pending &&
+        (int32_t)(SDL_GetTicks() - raw_click_release_at_ms) >= 0) {
+        raw_click_release_pending = 0;
+        if (raw_menu_button_down) {
             pad_mouse_button(0, 0);
             raw_menu_button_down = 0;
         }
@@ -1441,28 +1330,18 @@ static void front_touch(void)
         raw_menu_service();
     if (raw_click_pending) {
         raw_click_pumps++;
-        int delta_read = (g_mouse.dx == 0 && g_mouse.dy == 0);
-        if ((raw_comp_phase == RAW_COMP_SETTLED && delta_read &&
-             raw_click_pumps >= RAW_CLICK_MIN_PUMPS) ||
-            raw_click_pumps >= RAW_CLICK_MAX_PUMPS) {
+        int ready = (raw_comp_phase == RAW_COMP_SETTLED && raw_click_pumps >= RAW_CLICK_MIN_PUMPS);
+        if (ready || raw_click_pumps >= RAW_CLICK_MAX_PUMPS) {
             pad_mouse_button(0, 1);
             raw_menu_button_down = 1;
+            raw_click_down_ms = SDL_GetTicks();
             raw_click_pending = 0;
-            rt_log("touch: RAW computer click fired pumps=%d delta_read=%d",
-                   raw_click_pumps, delta_read);
-            /* Servo diagnostic: does WINDOW_MOUSE secretly track the
-             * crosshair? Values settling near tx,ty after placement
-             * would mean a position read exists; ok=0 or stale values
-             * confirm it does not (see the raw_comp_* note). */
-            {
-                int32_t mcx = -1, mcy = -1;
-                int mc_ok = igi_menu_cursor(&mcx, &mcy);
-                rt_log("touch: RAW computer diag tx=%d ty=%d phase=%d menu_cursor ok=%d %d,%d g_mouse=%d,%d",
-                       raw_comp_tx, raw_comp_ty, raw_comp_phase, mc_ok, mcx, mcy,
-                       g_mouse.x, g_mouse.y);
+            raw_click_pumps = 0;
+            rt_log("touch: RAW computer click fired phase=%d", raw_comp_phase);
+            if (!raw_click_finger_down) {
+                raw_click_release_at_ms = raw_click_down_ms + RAW_CLICK_HOLD_MS;
+                raw_click_release_pending = 1;
             }
-            if (!raw_click_finger_down)
-                raw_click_release_pending = RAW_CLICK_HOLD_PUMPS;
         }
     }
     AtFrame in;
@@ -1658,14 +1537,17 @@ static void handle_event(const SDL_Event *e)
         platform_get_drawable_size(&dw, &dh);
         at_finger_down(e->tfinger.fingerId, e->tfinger.x, e->tfinger.y, dw, dh);
         rt_log("touch: FINGERDOWN id=%lld x=%.3f y=%.3f dw=%d dh=%d", (long long)e->tfinger.fingerId, e->tfinger.x, e->tfinger.y, dw, dh);
-        /* Map computer + raw: a tap on the Map button closes the
-         * computer (a real button), so it must drive the button, not
-         * land as a raw mouse click on the map underneath. Every other
-         * computer tap goes raw. */
-        if (igi_computer_active() && raw_on_map_button(e->tfinger.x, e->tfinger.y)) {
-            android_button_set(AB_MAP, 1);
-            rt_log("touch: RAW computer Map button down");
-            break;
+        /* Map computer + raw: a tap on Map or Pause drives the overlay button
+         * instead of landing as a mouse click on the map underneath. */
+        if (igi_computer_active()) {
+            int btn = raw_computer_button(e->tfinger.x, e->tfinger.y);
+            if (btn >= 0) {
+                raw_comp_btn = btn;
+                raw_comp_btn_finger = e->tfinger.fingerId;
+                android_button_set(btn, 1);
+                rt_log("touch: RAW computer button %d down", btn);
+                break;
+            }
         }
         if (raw_menu_active() &&
             (raw_finger_id < 0 || raw_finger_id == e->tfinger.fingerId)) {
@@ -1684,8 +1566,12 @@ static void handle_event(const SDL_Event *e)
                 raw_click_release_pending = 0;
                 rt_log("touch: RAW computer click deferred gx=%d gy=%d", g_mouse.x, g_mouse.y);
             } else {
+                raw_click_release_pending = 0;
+                raw_click_finger_down = 1;
+                raw_click_pumps = 0;
                 pad_mouse_button(0, 1);
                 raw_menu_button_down = 1;
+                raw_click_down_ms = SDL_GetTicks();
                 rt_log("touch: RAW menu down gx=%d gy=%d", g_mouse.x, g_mouse.y);
             }
         }
@@ -1703,12 +1589,24 @@ static void handle_event(const SDL_Event *e)
     case SDL_FINGERUP:
         at_finger_up(e->tfinger.fingerId);
         rt_log("touch: FINGERUP id=%lld", (long long)e->tfinger.fingerId);
+        if (raw_comp_btn >= 0 && raw_comp_btn_finger == e->tfinger.fingerId) {
+            android_button_set(raw_comp_btn, 0);
+            raw_comp_btn = -1;
+            raw_comp_btn_finger = -1;
+        }
         if (raw_finger_id == e->tfinger.fingerId) {
-            if (raw_click_pending)
-                raw_click_finger_down = 0;   /* the deferred click still fires on schedule */
+            raw_click_finger_down = 0;
             if (raw_menu_button_down) {
-                pad_mouse_button(0, 0);
-                raw_menu_button_down = 0;
+                uint32_t held_ms = SDL_GetTicks() - raw_click_down_ms;
+                if (held_ms < RAW_CLICK_HOLD_MS) {
+                    /* Keep the press held long enough for a 30 Hz menu tick
+                     * even when the user taps and lifts within a few ms. */
+                    raw_click_release_at_ms = raw_click_down_ms + RAW_CLICK_HOLD_MS;
+                    raw_click_release_pending = 1;
+                } else {
+                    pad_mouse_button(0, 0);
+                    raw_menu_button_down = 0;
+                }
             }
             raw_finger_id = -1;
             raw_target_valid = 0;

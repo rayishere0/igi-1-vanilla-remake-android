@@ -1110,25 +1110,39 @@ int igi_action_mouse_fallback(uint32_t action, int *wheel_delta, int *mouse_butt
                 continue;
             char name[33];
             dump_key_name(device, code, name);
-            if (name_contains(name, "WHEEL") && name_contains(name, "DOWN")) {
+            if ((name_contains(name, "WHEEL") && name_contains(name, "DOWN")) || code == 0x200u) {
                 *wheel_delta = -120;
                 return 1;
             }
-            if (name_contains(name, "WHEEL") && name_contains(name, "UP")) {
+            if ((name_contains(name, "WHEEL") && name_contains(name, "UP")) || code == 0x100u) {
                 *wheel_delta = 120;
                 return 1;
             }
-            if (name_contains(name, "MOUSE") && name_contains(name, "LEFT")) {
+            if (name_contains(name, "MOUSE") &&
+                (name_contains(name, "LEFT") || name_contains(name, "BUTTON_1") || name_contains(name, "BUTTON 1"))) {
                 *mouse_button = 0;
                 return 1;
             }
-            if (name_contains(name, "MOUSE") && name_contains(name, "RIGHT")) {
+            if (name_contains(name, "MOUSE") &&
+                (name_contains(name, "RIGHT") || name_contains(name, "BUTTON_2") || name_contains(name, "BUTTON 2"))) {
                 *mouse_button = 1;
                 return 1;
             }
-            if (name_contains(name, "MOUSE") && name_contains(name, "MIDDLE")) {
+            if (name_contains(name, "MOUSE") &&
+                (name_contains(name, "MIDDLE") || name_contains(name, "BUTTON_3") || name_contains(name, "BUTTON 3"))) {
                 *mouse_button = 2;
                 return 1;
+            }
+            if (name_contains(name, "MOUSE") &&
+                (name_contains(name, "BUTTON_4") || name_contains(name, "BUTTON 4"))) {
+                *mouse_button = 3;
+                return 1;
+            }
+            if (device == 3u) {
+                if (code & 0x01u) { *mouse_button = 0; return 1; }
+                if (code & 0x02u) { *mouse_button = 1; return 1; }
+                if (code & 0x04u) { *mouse_button = 2; return 1; }
+                if (code & 0x08u) { *mouse_button = 3; return 1; }
             }
         }
     }
@@ -1149,7 +1163,15 @@ static const char *button_action_name[IGI_BUTTON_COUNT] = {
     [IGI_BUTTON_MAP] = "MapComputer",
     [IGI_BUTTON_BINOCULARS] = "Binoculars",
     [IGI_BUTTON_SPRINT] = "ToggleWalkRun",
+    [IGI_BUTTON_PREV_WEAPON] = "PrevWeapon",
 };
+
+const char *igi_button_action_name(IgiButtonAction button)
+{
+    if ((unsigned)button >= (unsigned)IGI_BUTTON_COUNT)
+        return NULL;
+    return button_action_name[button];
+}
 
 /* Fallback action names, tried in order when the primary name is not in
  * the game's action table (bit 0). Only tried when the primary fails, so

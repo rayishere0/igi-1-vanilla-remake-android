@@ -50,6 +50,7 @@ STRING_OPS = {'movsb', 'movsw', 'movsd', 'stosb', 'stosw', 'stosd', 'lodsb', 'lo
 # Guest functions whose entry calls rt_probe (see runtime/src/igi_fixes.c).
 GAME_HOOKS = [
     0x00418970,   # UI window render (cutscene window state)
+    0x00424CE0,   # menu mouse cursor update
     0x00497700,   # 2D render queue flush (start)
     0x00497860,   # 2D render queue: per-node state setup
     0x00402820,   # game clock: set the update/render rate (Hz)

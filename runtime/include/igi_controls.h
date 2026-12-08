@@ -117,9 +117,12 @@ typedef enum IgiButtonAction {
     IGI_BUTTON_MAP,
     IGI_BUTTON_BINOCULARS,
     IGI_BUTTON_SPRINT,
+    IGI_BUTTON_PREV_WEAPON,
     IGI_BUTTON_COUNT
 } IgiButtonAction;
 
+/* Action-table name for a button action, or NULL if invalid. */
+const char *igi_button_action_name(IgiButtonAction button);
 /* The game's action bit for an action NAME from its action table, 0 when the
  * table has no such action. */
 uint32_t igi_action_bit(const char *name);
@@ -131,7 +134,7 @@ uint8_t igi_action_key(uint32_t action);
 void igi_action_press(uint32_t action, int down);
 /* Mouse/wheel fallback for an action with no keyboard key: reads the
  * live binding and decodes it by its key-table name. Returns 1 and sets
- * exactly one of *wheel_delta (+/-120) / *mouse_button (0/1/2), else 0. */
+ * exactly one of *wheel_delta (+/-120) / *mouse_button (0/1/2/3), else 0. */
 int igi_action_mouse_fallback(uint32_t action, int *wheel_delta, int *mouse_button);
 /* One-time live action-table/binding dump to logcat (diagnostic). */
 void igi_controls_dump_once(void);

@@ -1914,19 +1914,14 @@ static void btn_icon(uint8_t icon, float cx, float cy, float s, float px, float 
         btn_line(cx - 15 * u, cy + 9 * u, cx - 22 * u, cy + 22 * u, t);       /* barrel L */
         btn_line(cx + 15 * u, cy + 9 * u, cx + 22 * u, cy + 22 * u, t);       /* barrel R */
         break;
-    case AND_ICON_RELOAD:        /* reload: two solid circular arrows chasing each other.
-                                  * Angles are y-down (0 = right, PI/2 = down): the top arc
-                                  * runs 3.8..5.7 rad through the top, the bottom arc
-                                  * 0.7..2.6 rad through the bottom; each arrowhead points
-                                  * along its arc's direction of travel. */
-        btn_arc_outline(cx, cy, r * 0.62f, t * 2.5f, 3.8f, 5.7f);
-        btn_arrowhead(cx + cosf(5.7f) * r * 0.62f, cy + sinf(5.7f) * r * 0.62f,
-                      -sinf(5.7f), cosf(5.7f), 11 * u, 10 * u);
-        btn_arc_outline(cx, cy, r * 0.62f, t * 2.5f, 0.7f, 2.6f);
-        btn_arrowhead(cx + cosf(2.6f) * r * 0.62f, cy + sinf(2.6f) * r * 0.62f,
-                      -sinf(2.6f), cosf(2.6f), 11 * u, 10 * u);
+    case AND_ICON_RELOAD:        /* reload: circular arc + arrow + small upright bullet (PlayIGI) */
+        btn_arc_outline(cx, cy, r * 0.62f, t * 2.4f, 0.35f, 5.45f);
+        btn_arrowhead(cx + cosf(5.45f) * r * 0.62f, cy + sinf(5.45f) * r * 0.62f,
+                      -sinf(5.45f), cosf(5.45f), 11 * u, 10 * u);
+        btn_quad(cx - 7 * u, cy - 2 * u, cx + 7 * u, cy + 16 * u);
+        btn_tri(cx - 7 * u, cy - 4 * u, cx + 7 * u, cy - 4 * u, cx, cy - 19 * u);
         break;
-    case AND_ICON_USE:           /* use: a solid white hand (palm + four fingers + thumb) */
+    case AND_ICON_USE:           /* use: a solid hand (palm + four fingers + thumb) */
         btn_line(cx - 13 * u, cy - 4 * u, cx - 13 * u, cy - 20 * u, 6 * u);     /* fingers */
         btn_line(cx - 5 * u, cy - 6 * u, cx - 5 * u, cy - 24 * u, 6 * u);
         btn_line(cx + 3 * u, cy - 6 * u, cx + 3 * u, cy - 24 * u, 6 * u);
@@ -1952,9 +1947,36 @@ static void btn_icon(uint8_t icon, float cx, float cy, float s, float px, float 
         btn_line(cx + 4 * u, cy + 2 * u, cx - 14 * u, cy + 14 * u, 8 * u);       /* back thigh */
         btn_line(cx - 14 * u, cy + 14 * u, cx - 20 * u, cy + 30 * u, 7 * u);     /* back shin */
         break;
-    case AND_ICON_STICK:         /* joystick: drawn by bk_buttons in its own green/grey
-                                  * groups (btn_icon's group is single-colour white, and the
-                                  * stick needs two colours). Nothing here. */
+    case AND_ICON_GRENADE:       /* alt: grenade silhouette (PlayIGI) */
+        btn_quad(cx - 10 * u, cy - 24 * u, cx + 10 * u, cy - 14 * u);           /* fuse cap */
+        btn_line(cx + 10 * u, cy - 20 * u, cx + 22 * u, cy - 26 * u, 4 * u);    /* spoon/pin */
+        btn_circle_fill(cx, cy + 6 * u, 20 * u);                                /* body */
+        break;
+    case AND_ICON_PREV:          /* '<' chevron */
+        btn_line(cx + 10 * u, cy - 22 * u, cx - 12 * u, cy, 7 * u);
+        btn_line(cx - 12 * u, cy, cx + 10 * u, cy + 22 * u, 7 * u);
+        break;
+    case AND_ICON_NEXT:          /* '>' chevron */
+        btn_line(cx - 10 * u, cy - 22 * u, cx + 12 * u, cy, 7 * u);
+        btn_line(cx + 12 * u, cy, cx - 10 * u, cy + 22 * u, 7 * u);
+        break;
+    case AND_ICON_MAP:           /* map computer folded map icon (PlayIGI) */
+        btn_line(cx - 26 * u, cy - 18 * u, cx - 9 * u, cy - 26 * u, 5 * u);
+        btn_line(cx - 9 * u, cy - 26 * u, cx + 9 * u, cy - 18 * u, 5 * u);
+        btn_line(cx + 9 * u, cy - 18 * u, cx + 26 * u, cy - 26 * u, 5 * u);
+        btn_line(cx - 26 * u, cy + 22 * u, cx - 9 * u, cy + 14 * u, 5 * u);
+        btn_line(cx - 9 * u, cy + 14 * u, cx + 9 * u, cy + 22 * u, 5 * u);
+        btn_line(cx + 9 * u, cy + 22 * u, cx + 26 * u, cy + 14 * u, 5 * u);
+        btn_line(cx - 26 * u, cy - 18 * u, cx - 26 * u, cy + 22 * u, 5 * u);
+        btn_line(cx - 9 * u, cy - 26 * u, cx - 9 * u, cy + 14 * u, 5 * u);
+        btn_line(cx + 9 * u, cy - 18 * u, cx + 9 * u, cy + 22 * u, 5 * u);
+        btn_line(cx + 26 * u, cy - 26 * u, cx + 26 * u, cy + 14 * u, 5 * u);
+        break;
+    case AND_ICON_PAUSE:         /* '||' pause bars (PlayIGI) */
+        btn_quad(cx - 18 * u, cy - 22 * u, cx - 5 * u, cy + 22 * u);
+        btn_quad(cx + 5 * u, cy - 22 * u, cx + 18 * u, cy + 22 * u);
+        break;
+    case AND_ICON_STICK:         /* joystick: drawn by bk_buttons in its own green groups */
         (void)kx; (void)ky; (void)r;
         break;
     default:
@@ -1989,21 +2011,12 @@ void bk_buttons(const void *p)
     c_load_matrix(GL_MODELVIEW, identity_matrix);
     float px = (float)B.fb_h / 181.0f;   /* same glyph scale as the overlay */
     float bw = px;                        /* border thickness */
-    float abw = px * 0.5f;                /* Android outline thickness: the reference's circle
-                                           * outlines and icon strokes are about half a glyph
-                                           * pixel (~2 px on a 720p screen), not a full one */
+    float abw = (float)B.fb_h * 0.0045f;  /* PlayIGI ~2px green ring thickness */
+    if (abw < 1.5f) abw = 1.5f;
 
-    /* All vertices are built once into btn_verts in contiguous groups; each
-     * group is then drawn from the start of its own vertex pointer (first = 0).
-     * Groups 1-3 are the Vita look (style 0, unchanged); groups 4-5 are the
-     * Android look (style 1): 4d = the dark translucent disc behind each ring
-     * button, 4 = the thin light ring + solid white icon, 5 = plain white
-     * text; the joystick is groups 6/8 (green ring / grey knob, single
-     * pass -- the stick is never "pressed"). Discs are drawn before their
-     * rings/icons, the knob last so it sits on top. A group is one glColor,
-     * so every colour gets its own group. */
+    /* State bucket per Android button: 0 idle, 1 lit (USE nearby), 2 pressed. */
     btn_count = 0;
-    /* Group 1: filled bodies (Vita only; Android buttons have no fill). */
+    /* Group 1: filled bodies (Vita only). */
     int g1_first = btn_count;
     for (int i = 0; i < c->n; i++) {
         const OnscreenButton *b = &c->b[i];
@@ -2012,7 +2025,7 @@ void bk_buttons(const void *p)
         btn_quad(b->x, b->y, b->x + b->w, b->y + b->h);
     }
     int g1_n = btn_count - g1_first;
-    /* Groups 2a/2b: a 1-wide frame per button, idle (grey) then pressed (yellow). Vita only. */
+    /* Groups 2a/2b: Vita frames. */
     int g2_first[2], g2_n[2];
     for (int pass = 0; pass < 2; pass++) {
         g2_first[pass] = btn_count;
@@ -2021,14 +2034,14 @@ void bk_buttons(const void *p)
             if (b->style || (int)b->pressed != pass)
                 continue;
             float x0 = b->x, y0 = b->y, x1 = b->x + b->w, y1 = b->y + b->h;
-            btn_quad(x0, y0, x1, y0 + bw);          /* top */
-            btn_quad(x0, y1 - bw, x1, y1);          /* bottom */
-            btn_quad(x0, y0, x0 + bw, y1);          /* left */
-            btn_quad(x1 - bw, y0, x1, y1);          /* right */
+            btn_quad(x0, y0, x1, y0 + bw);
+            btn_quad(x0, y1 - bw, x1, y1);
+            btn_quad(x0, y0, x0 + bw, y1);
+            btn_quad(x1 - bw, y0, x1, y1);
         }
         g2_n[pass] = btn_count - g2_first[pass];
     }
-    /* Group 3: labels (Vita only). */
+    /* Group 3: Vita labels. */
     int g3_first = btn_count;
     for (int i = 0; i < c->n; i++) {
         const OnscreenButton *b = &c->b[i];
@@ -2036,14 +2049,15 @@ void bk_buttons(const void *p)
             btn_label(b->label, b->x + b->w * 0.5f, b->y + b->h * 0.5f, px);
     }
     int g3_n = btn_count - g3_first;
-    /* Groups 4d-a/4d-b: the dark translucent disc behind each ring button,
-     * idle then pressed. Text buttons and the joystick have no disc. */
-    int g4d_first[2], g4d_n[2];
-    for (int pass = 0; pass < 2; pass++) {
+
+    /* Groups 4d: Android translucent green circular discs (0 idle, 1 lit, 2 pressed). */
+    int g4d_first[3], g4d_n[3];
+    for (int pass = 0; pass < 3; pass++) {
         g4d_first[pass] = btn_count;
         for (int i = 0; i < c->n; i++) {
             const OnscreenButton *b = &c->b[i];
-            if (!b->style || (int)b->pressed != pass)
+            int st = b->pressed ? 2 : (b->lit ? 1 : 0);
+            if (!b->style || st != pass)
                 continue;
             if (!b->ring || b->icon == AND_ICON_NONE || b->icon == AND_ICON_STICK)
                 continue;
@@ -2051,60 +2065,81 @@ void bk_buttons(const void *p)
         }
         g4d_n[pass] = btn_count - g4d_first[pass];
     }
-    /* Groups 4a/4b: Android circle outlines + solid white icons (+ the pill
-     * outline), idle then pressed. Text is group 5. The joystick is skipped
-     * here -- it is groups 6/7/8 below, in its own colours. */
-    int g4_first[2], g4_n[2];
-    for (int pass = 0; pass < 2; pass++) {
-        g4_first[pass] = btn_count;
+    /* Groups 4r: Android circle borders / pill outlines (0 idle, 1 lit, 2 pressed). */
+    int g4r_first[3], g4r_n[3];
+    for (int pass = 0; pass < 3; pass++) {
+        g4r_first[pass] = btn_count;
         for (int i = 0; i < c->n; i++) {
             const OnscreenButton *b = &c->b[i];
-            if (!b->style || (int)b->pressed != pass)
+            int st = b->pressed ? 2 : (b->lit ? 1 : 0);
+            if (!b->style || st != pass)
                 continue;
             float cx = b->x + b->w * 0.5f, cy = b->y + b->h * 0.5f;
-            if (b->icon != AND_ICON_NONE) {
-                if (b->icon == AND_ICON_STICK)
-                    continue;
-                /* The ring is on every round button (fire, aim, use, jump,
-                 * sprint, reload, weapon, crouch). Text buttons
-                 * and the joystick are bare in the reference -- no ring. */
-                if (b->ring)
-                    btn_circle_outline(cx, cy, b->w * 0.5f, abw);
-                btn_icon(b->icon, cx, cy, b->w, px, b->kx, b->ky);
-            } else if (b->pill) {
+            if (b->icon != AND_ICON_NONE && b->icon != AND_ICON_STICK && b->ring) {
+                float rw = (b->icon == AND_ICON_BULLET) ? abw * 1.45f : abw;
+                btn_circle_outline(cx, cy, b->w * 0.5f, rw);
+                if (pass == 1)
+                    btn_circle_outline(cx, cy, b->w * 0.5f + rw * 1.5f, rw * 0.8f);
+            } else if (b->icon == AND_ICON_NONE && b->pill) {
                 float x0 = b->x, y0 = b->y, x1 = b->x + b->w, y1 = b->y + b->h;
-                btn_quad(x0, y0, x1, y0 + abw);          /* top */
-                btn_quad(x0, y1 - abw, x1, y1);          /* bottom */
-                btn_quad(x0, y0, x0 + abw, y1);          /* left */
-                btn_quad(x1 - abw, y0, x1, y1);          /* right */
+                btn_quad(x0, y0, x1, y0 + abw);
+                btn_quad(x0, y1 - abw, x1, y1);
+                btn_quad(x0, y0, x0 + abw, y1);
+                btn_quad(x1 - abw, y0, x1, y1);
             }
         }
-        g4_n[pass] = btn_count - g4_first[pass];
+        g4r_n[pass] = btn_count - g4r_first[pass];
     }
-    /* Group 5: Android text labels ("Map", "Skip"), centred in the rect. */
+    /* Groups 4i: Android icons (0 idle, 1 lit, 2 pressed). */
+    int g4i_first[3], g4i_n[3];
+    for (int pass = 0; pass < 3; pass++) {
+        g4i_first[pass] = btn_count;
+        for (int i = 0; i < c->n; i++) {
+            const OnscreenButton *b = &c->b[i];
+            int st = b->pressed ? 2 : (b->lit ? 1 : 0);
+            if (!b->style || st != pass)
+                continue;
+            if (b->icon != AND_ICON_NONE && b->icon != AND_ICON_STICK) {
+                float cx = b->x + b->w * 0.5f, cy = b->y + b->h * 0.5f;
+                /* If both an icon and label text sit in the same slot (e.g.
+                 * weapon switcher), shift the icon slightly above center. */
+                float icy = b->text[0] ? cy - b->h * 0.16f : cy;
+                float isz = b->text[0] ? b->w * 0.72f : b->w;
+                btn_icon(b->icon, cx, icy, isz, px, b->kx, b->ky);
+            }
+        }
+        g4i_n[pass] = btn_count - g4i_first[pass];
+    }
+    /* Group 5: Android text labels (ammo "17 / 49", "SKIP"), bright IGI green. */
     int g5_first = btn_count;
     for (int i = 0; i < c->n; i++) {
         const OnscreenButton *b = &c->b[i];
         if (!b->style || !b->text[0])
             continue;
-        float tw = btn_text_w(b->text, px);
+        float tpx = b->icon != AND_ICON_NONE ? px * 0.78f : px;
+        float tw = btn_text_w(b->text, tpx);
         float tx = b->x + (b->w - tw) * 0.5f;
-        float ty = b->y + (b->h - 5.0f * px) * 0.5f;
-        btn_text(b->text, tx, ty, px);
+        float ty = (b->icon != AND_ICON_NONE)
+                 ? (b->y + b->h * 0.72f - 2.5f * tpx)
+                 : (b->y + (b->h - 5.0f * tpx) * 0.5f);
+        btn_text(b->text, tx, ty, tpx);
     }
     int g5_n = btn_count - g5_first;
-    /* Groups 6/8: the joystick, single pass (never pressed): green ring,
-     * grey knob at (cx + kx, cy + ky). No figure in the middle (Ray,
-     * 2026-12-07): the ring + the knob that follows the thumb is the
-     * whole control, clean and minimal. The knob is clamped to 70% of
-     * the ring radius by the touch layer (AT_KNOB_CLAMP in
-     * android_touch.c), so it stays inside the ring. */
+    /* Groups 6d/6/8/8r: PlayIGI translucent green stick disc, ring, knob fill, knob border. */
+    int g6d_first = btn_count;
+    for (int i = 0; i < c->n; i++) {
+        const OnscreenButton *b = &c->b[i];
+        if (!b->style || b->icon != AND_ICON_STICK)
+            continue;
+        btn_circle_fill(b->x + b->w * 0.5f, b->y + b->h * 0.5f, b->w * 0.5f);
+    }
+    int g6d_n = btn_count - g6d_first;
     int g6_first = btn_count;
     for (int i = 0; i < c->n; i++) {
         const OnscreenButton *b = &c->b[i];
         if (!b->style || b->icon != AND_ICON_STICK)
             continue;
-        btn_circle_outline(b->x + b->w * 0.5f, b->y + b->h * 0.5f, b->w * 0.5f, abw * 2.0f);
+        btn_circle_outline(b->x + b->w * 0.5f, b->y + b->h * 0.5f, b->w * 0.5f, abw);
     }
     int g6_n = btn_count - g6_first;
     int g8_first = btn_count;
@@ -2113,9 +2148,18 @@ void bk_buttons(const void *p)
         if (!b->style || b->icon != AND_ICON_STICK)
             continue;
         btn_circle_fill(b->x + b->w * 0.5f + b->kx, b->y + b->h * 0.5f + b->ky,
-                        b->w * 0.5f * 0.38f);
+                        b->w * 0.5f * (12.0f / 26.0f));
     }
     int g8_n = btn_count - g8_first;
+    int g8r_first = btn_count;
+    for (int i = 0; i < c->n; i++) {
+        const OnscreenButton *b = &c->b[i];
+        if (!b->style || b->icon != AND_ICON_STICK)
+            continue;
+        btn_circle_outline(b->x + b->w * 0.5f + b->kx, b->y + b->h * 0.5f + b->ky,
+                           b->w * 0.5f * (12.0f / 26.0f), abw);
+    }
+    int g8r_n = btn_count - g8r_first;
 
     glEnableClientState(GL_VERTEX_ARRAY);
     if (g1_n) {
@@ -2127,13 +2171,13 @@ void bk_buttons(const void *p)
     if (g2_n[0]) {
         glVertexPointer(2, GL_FLOAT, 0, &btn_verts[g2_first[0] * 2]);
         ptr_cache_reset();
-        glColor4f(0.9f, 0.9f, 0.9f, 0.6f);        /* idle: light grey */
+        glColor4f(0.9f, 0.9f, 0.9f, 0.6f);
         glDrawArrays(GL_TRIANGLES, 0, g2_n[0]);
     }
     if (g2_n[1]) {
         glVertexPointer(2, GL_FLOAT, 0, &btn_verts[g2_first[1] * 2]);
         ptr_cache_reset();
-        glColor4f(1.0f, 0.9f, 0.2f, 0.95f);       /* pressed: yellow */
+        glColor4f(1.0f, 0.9f, 0.2f, 0.95f);
         glDrawArrays(GL_TRIANGLES, 0, g2_n[1]);
     }
     if (g3_n) {
@@ -2142,47 +2186,94 @@ void bk_buttons(const void *p)
         glColor4f(1.0f, 1.0f, 1.0f, 0.95f);
         glDrawArrays(GL_TRIANGLES, 0, g3_n);
     }
+    /* PlayIGI button discs (#003c0038 idle, #00aa0066 lit, #00a00073 pressed) */
     if (g4d_n[0]) {
         glVertexPointer(2, GL_FLOAT, 0, &btn_verts[g4d_first[0] * 2]);
         ptr_cache_reset();
-        glColor4f(0.05f, 0.05f, 0.06f, 0.38f);   /* Android disc idle: dark translucent */
+        glColor4f(0.0f, 0.235f, 0.0f, 0.22f);
         glDrawArrays(GL_TRIANGLES, 0, g4d_n[0]);
     }
     if (g4d_n[1]) {
         glVertexPointer(2, GL_FLOAT, 0, &btn_verts[g4d_first[1] * 2]);
         ptr_cache_reset();
-        glColor4f(0.05f, 0.05f, 0.06f, 0.55f);   /* Android disc pressed: darker */
+        glColor4f(0.0f, 0.667f, 0.0f, 0.40f);
         glDrawArrays(GL_TRIANGLES, 0, g4d_n[1]);
     }
-    if (g4_n[0]) {
-        glVertexPointer(2, GL_FLOAT, 0, &btn_verts[g4_first[0] * 2]);
+    if (g4d_n[2]) {
+        glVertexPointer(2, GL_FLOAT, 0, &btn_verts[g4d_first[2] * 2]);
         ptr_cache_reset();
-        glColor4f(1.0f, 1.0f, 1.0f, 0.85f);       /* Android idle: solid white icons */
-        glDrawArrays(GL_TRIANGLES, 0, g4_n[0]);
+        glColor4f(0.0f, 0.627f, 0.0f, 0.45f);
+        glDrawArrays(GL_TRIANGLES, 0, g4d_n[2]);
     }
-    if (g4_n[1]) {
-        glVertexPointer(2, GL_FLOAT, 0, &btn_verts[g4_first[1] * 2]);
+    /* PlayIGI circle outlines (#00c8008c idle, #8cff8c lit, #78ff78e6 pressed) */
+    if (g4r_n[0]) {
+        glVertexPointer(2, GL_FLOAT, 0, &btn_verts[g4r_first[0] * 2]);
         ptr_cache_reset();
-        glColor4f(1.0f, 1.0f, 1.0f, 1.0f);        /* Android pressed: full white */
-        glDrawArrays(GL_TRIANGLES, 0, g4_n[1]);
+        glColor4f(0.0f, 0.784f, 0.0f, 0.55f);
+        glDrawArrays(GL_TRIANGLES, 0, g4r_n[0]);
     }
+    if (g4r_n[1]) {
+        glVertexPointer(2, GL_FLOAT, 0, &btn_verts[g4r_first[1] * 2]);
+        ptr_cache_reset();
+        glColor4f(0.549f, 1.0f, 0.549f, 0.95f);
+        glDrawArrays(GL_TRIANGLES, 0, g4r_n[1]);
+    }
+    if (g4r_n[2]) {
+        glVertexPointer(2, GL_FLOAT, 0, &btn_verts[g4r_first[2] * 2]);
+        ptr_cache_reset();
+        glColor4f(0.471f, 1.0f, 0.471f, 0.90f);
+        glDrawArrays(GL_TRIANGLES, 0, g4r_n[2]);
+    }
+    /* PlayIGI icons (#6eff6ed9 idle, #ffffff lit, #dfffdf pressed) */
+    if (g4i_n[0]) {
+        glVertexPointer(2, GL_FLOAT, 0, &btn_verts[g4i_first[0] * 2]);
+        ptr_cache_reset();
+        glColor4f(0.431f, 1.0f, 0.431f, 0.85f);
+        glDrawArrays(GL_TRIANGLES, 0, g4i_n[0]);
+    }
+    if (g4i_n[1]) {
+        glVertexPointer(2, GL_FLOAT, 0, &btn_verts[g4i_first[1] * 2]);
+        ptr_cache_reset();
+        glColor4f(1.0f, 1.0f, 1.0f, 1.0f);
+        glDrawArrays(GL_TRIANGLES, 0, g4i_n[1]);
+    }
+    if (g4i_n[2]) {
+        glVertexPointer(2, GL_FLOAT, 0, &btn_verts[g4i_first[2] * 2]);
+        ptr_cache_reset();
+        glColor4f(0.875f, 1.0f, 0.875f, 1.0f);
+        glDrawArrays(GL_TRIANGLES, 0, g4i_n[2]);
+    }
+    /* PlayIGI text labels (#6eff6ef2) */
     if (g5_n) {
         glVertexPointer(2, GL_FLOAT, 0, &btn_verts[g5_first * 2]);
         ptr_cache_reset();
-        glColor4f(1.0f, 1.0f, 1.0f, 0.85f);       /* Android text: plain white */
+        glColor4f(0.431f, 1.0f, 0.431f, 0.95f);
         glDrawArrays(GL_TRIANGLES, 0, g5_n);
+    }
+    /* PlayIGI stick (#003c001f disc, #00c80059 ring, #008c0059 knob + #6eff6ecc ring) */
+    if (g6d_n) {
+        glVertexPointer(2, GL_FLOAT, 0, &btn_verts[g6d_first * 2]);
+        ptr_cache_reset();
+        glColor4f(0.0f, 0.235f, 0.0f, 0.12f);
+        glDrawArrays(GL_TRIANGLES, 0, g6d_n);
     }
     if (g6_n) {
         glVertexPointer(2, GL_FLOAT, 0, &btn_verts[g6_first * 2]);
         ptr_cache_reset();
-        glColor4f(0.15f, 0.85f, 0.25f, 0.95f);   /* joystick ring: green */
+        glColor4f(0.0f, 0.784f, 0.0f, 0.45f);
         glDrawArrays(GL_TRIANGLES, 0, g6_n);
     }
     if (g8_n) {
         glVertexPointer(2, GL_FLOAT, 0, &btn_verts[g8_first * 2]);
         ptr_cache_reset();
-        glColor4f(0.78f, 0.78f, 0.78f, 0.95f);   /* joystick knob: grey */
+        glColor4f(0.0f, 0.549f, 0.0f, 0.35f);
         glDrawArrays(GL_TRIANGLES, 0, g8_n);
+    }
+    if (g8r_n) {
+        glVertexPointer(2, GL_FLOAT, 0, &btn_verts[g8r_first * 2]);
+        ptr_cache_reset();
+        glColor4f(0.431f, 1.0f, 0.431f, 0.80f);
+        glDrawArrays(GL_TRIANGLES, 0, g8r_n);
     }
     glDisable(GL_BLEND);   /* leave blend off, as every 2D path here expects on entry */
     glColor4f(1, 1, 1, 1);

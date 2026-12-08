@@ -31,7 +31,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define CUST_MAX_BUTTONS 16     /* covers AB_COUNT (11 now, 12 with AB_SKIP) */
+#define CUST_MAX_BUTTONS 20     /* matches BUTTONS_MAX / AT_MAX_BUTTONS */
 #define CUST_D_MIN 0.03f       /* pinch clamp: diameter, fraction of drawable height */
 #define CUST_D_MAX 0.30f
 #define CUST_TAP_MOVE_PX 12    /* down+up within this is a tap (Done on MENU) */

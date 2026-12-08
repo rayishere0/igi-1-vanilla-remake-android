@@ -45,6 +45,9 @@ int igi_computer_active(void);
  * against it. The front touch reads it and posts a relative delta to place it
  * exactly on the touched point, with no accumulated drift (platform_vita.c). */
 int igi_menu_cursor(int32_t *x, int32_t *y);
+/* Same cursor in render-target screen coords (0..screen_w-1, 0..screen_h-1),
+ * matching the coordinate space passed to igi_menu_place_cursor(). */
+int igi_menu_cursor_screen(int32_t *x, int32_t *y);
 
 /* One focusable widget of the current menu window, with its screen rectangle
  * (game-screen coordinates, the space of the menu cursor). */
@@ -110,5 +113,21 @@ void igi_menu_activate_widget(uint32_t widget);
  * widget, so a tap on a value row changes THAT row instead of the one in
  * focus. Out-of-range index or no live menu window: no-op. */
 void igi_menu_focus_widget(int index);
+
+/* Place the guest's menu mouse cursor directly at (x, y) in game screen
+ * coords (0..screen_w-1, 0..screen_h-1), bypassing DirectInput relative delta
+ * scaling (320/255) and per-tick clamp (+-255). */
+void igi_menu_place_cursor(int32_t x, int32_t y);
+
+/* Current map computer crosshair position ([comp+0x24], [comp+0x28]), or 0
+ * when the map computer is not active. */
+int igi_computer_cursor(int32_t *x, int32_t *y);
+
+/* Place the map computer crosshair directly at (x, y) in game screen coords
+ * (clamped to 0x46AC30 bounds and overriding relative mouse deltas). */
+void igi_computer_place_cursor(int32_t x, int32_t y);
+
+/* Game back-buffer size ([0xC28B44], [0xC28B48]), falling back to 640x480. */
+void igi_screen_size(int32_t *w, int32_t *h);
 
 #endif

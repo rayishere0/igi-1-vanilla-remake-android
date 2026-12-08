@@ -135,37 +135,40 @@ typedef struct OverlayCmd {
  * ring.
  * The Platform phase owns the layout (which button, where, in drawable
  * pixels); the backend only draws what it is given. */
-#define BUTTONS_MAX 12
-/* Android button icons (style 1 only), drawn as SOLID white filled shapes
- * (thick strokes / filled circles / filled triangles) inside the dark disc,
- * except AND_ICON_STICK, which bk_buttons draws in its own green/grey
- * colour groups (ring / knob) and btn_icon() leaves alone. New
- * values are appended after AND_ICON_STICK so the existing values never
- * renumber. AND_ICON_HAMBURGER / AND_ICON_GOGGLES are kept but currently
- * unused (menu is the "Menu" text button now; there is no binoculars button). */
+#define BUTTONS_MAX 20
+/* Android button icons (style 1 only), aligned with PlayIGI.com's green
+ * circular touch HUD (`AND_ICON_STICK` is drawn as the green ring + knob,
+ * and new values are appended after AND_ICON_CROUCH so existing numeric ids
+ * stay stable). */
 enum {
     AND_ICON_NONE,       /* no icon (text only) */
-    AND_ICON_BULLET,     /* fire: a solid diagonal rifle bullet */
-    AND_ICON_CROSSHAIR,  /* aim: ring + four ticks + centre dot, solid white */
+    AND_ICON_BULLET,     /* fire: a solid diagonal bullet */
+    AND_ICON_CROSSHAIR,  /* zoom/aim: crosshair ring + four ticks + centre dot */
     AND_ICON_RUN,        /* sprint: a running figure, solid */
     AND_ICON_JUMP,       /* jump: a leaping figure, solid */
-    AND_ICON_HAMBURGER,  /* three lines (unused: menu is the "Menu" text button now) */
-    AND_ICON_GOGGLES,    /* goggles/binoculars: two lens circles + bridge (unused) */
-    AND_ICON_RELOAD,     /* reload: two circular arrows, solid white */
-    AND_ICON_USE,        /* use/activate: a solid white hand */
-    AND_ICON_WEAPON,     /* next weapon: two opposing arrows, solid */
-    AND_ICON_STICK,      /* joystick: green ring + grey knob at (kx, ky) */
-    AND_ICON_CROUCH      /* crouch: a crouching person, solid */
+    AND_ICON_HAMBURGER,  /* three lines */
+    AND_ICON_GOGGLES,    /* binoculars: two lens barrels + bridge */
+    AND_ICON_RELOAD,     /* reload: circular refresh arrow + bullet */
+    AND_ICON_USE,        /* use/activate: open hand */
+    AND_ICON_WEAPON,     /* weapon switcher center fallback icon */
+    AND_ICON_STICK,      /* joystick: translucent green ring + knob at (kx, ky) */
+    AND_ICON_CROUCH,     /* crouch: a crouching person */
+    AND_ICON_GRENADE,    /* alt fire: grenade silhouette */
+    AND_ICON_PREV,       /* prev weapon: '<' chevron */
+    AND_ICON_NEXT,       /* next weapon: '>' chevron */
+    AND_ICON_MAP,        /* map computer: folded map icon */
+    AND_ICON_PAUSE       /* pause: '||' bars */
 };
 typedef struct OnscreenButton {
     float x, y, w, h;   /* drawable pixels, y down from the top-left */
     char label;         /* 'A'..'Z' / '0'..'9', 0 = none (Vita style only) */
     uint8_t pressed;    /* highlight while held */
-    uint8_t style;      /* 0 = Vita rect+letter, 1 = Android circle/icon/text */
+    uint8_t lit;        /* Android: glowing active state (PlayIGI .touch-use.lit) */
+    uint8_t style;      /* 0 = Vita rect+letter, 1 = Android green PlayIGI circle/icon/text */
     uint8_t icon;       /* Android icon (AND_ICON_*), 0 = none */
     uint8_t pill;       /* Android: draw a thin outline around the text rect */
-    uint8_t ring;       /* Android: draw the thin circle outline around the icon (0 = bare icon: hamburger, joystick) */
-    char text[32];      /* Android text label ("Map"), "" = none */
+    uint8_t ring;       /* Android: draw the circle outline/disc (0 = bare icon/text) */
+    char text[32];      /* Android text label ("17 / 49", "SKIP"), "" = none */
     float kx, ky;       /* Android joystick knob offset from the button centre, px */
 } OnscreenButton;
 typedef struct ButtonsCmd {

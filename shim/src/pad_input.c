@@ -74,6 +74,8 @@ void pad_key(uint8_t dik, int down)
 
 void pad_mouse_button(int b, int down)
 {
+    if (b < 0 || b >= 4)
+        return;
     if (down ? mouse_refs[b]++ != 0u : (!mouse_refs[b] || --mouse_refs[b] != 0u))
         return;
     g_mouse.buttons[b] = down ? 0x80 : 0;
