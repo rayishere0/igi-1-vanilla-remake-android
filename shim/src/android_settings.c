@@ -132,26 +132,115 @@ int android_settings_touch_mode(void)
     return v && strcmp(v, "split") == 0 ? PAD_TOUCH_SPLIT : PAD_TOUCH_DRAG;
 }
 
-float android_settings_stick_sensitivity(void)
+float android_settings_touch_sensitivity(void)
 {
-    const char *v = android_cfg_get("stick_sensitivity");
+    /* Old-port range 0.2..3.0, default 1.0. Legacy stick_sensitivity is
+     * the fallback (it was read by nothing before; reusing it avoids a
+     * second, competing key in an existing igi.cfg). */
+    const char *v = android_cfg_get("touch_sensitivity");
+    if (!v || !*v)
+        v = android_cfg_get("stick_sensitivity");
     if (!v || !*v)
         return 1.0f;
     float f = (float)strtod(v, NULL);
-    if (f < 0.25f)
-        f = 0.25f;
-    if (f > 4.0f)
-        f = 4.0f;
+    if (!(f >= 0.2f))
+        f = 0.2f;   /* also catches NaN */
+    if (f > 3.0f)
+        f = 3.0f;
     return f;
+}
+
+float android_settings_touch_opacity(void)
+{
+    const char *v = android_cfg_get("touch_opacity");
+    if (!v || !*v)
+        return 0.75f;
+    float f = (float)strtod(v, NULL);
+    if (!(f >= 0.2f))
+        f = 0.2f;
+    if (f > 1.0f)
+        f = 1.0f;
+    return f;
+}
+
+/* Persist one key=value into igi.cfg, preserving every other line.
+ * Used by the customiser's OPACITY cycle. Best-effort: a missing file is
+ * created with just this key; a write failure only logs. */
+static void cfg_set(const char *key, const char *value)
+{
+    const char *root = android_storage_path();
+    if (!root)
+        return;
+    char path[1100];
+    snprintf(path, sizeof(path), "%s/igi.cfg", root);
+    static char buf[8192];
+    size_t n = 0;
+    FILE *f = fopen(path, "r");
+    if (f) {
+        n = fread(buf, 1, sizeof(buf) - 1, f);
+        fclose(f);
+    }
+    buf[n] = 0;
+    size_t kn = strlen(key);
+    /* Find an existing "key=" line (same matching rule as android_cfg_get). */
+    char *hit = NULL;
+    for (char *p = buf; *p;) {
+        char *eol = strchr(p, '\n');
+        size_t len = eol ? (size_t)(eol - p) : strlen(p);
+        size_t i = 0;
+        while (i < len && (p[i] == ' ' || p[i] == '\t' || p[i] == '\r'))
+            i++;
+        if (i < len && p[i] != '#' && len - i > kn &&
+            memcmp(p + i, key, kn) == 0 && p[i + kn] == '=') {
+            hit = p;
+            break;
+        }
+        p = eol ? eol + 1 : p + len;
+    }
+    f = fopen(path, "w");
+    if (!f) {
+        rt_log("android: cannot write %s", path);
+        return;
+    }
+    if (hit) {
+        char *eol = strchr(hit, '\n');
+        fwrite(buf, 1, (size_t)(hit - buf), f);
+        fprintf(f, "%s=%s", key, value);
+        if (eol)
+            fputs(eol, f);
+        else
+            fputc('\n', f);
+    } else {
+        fwrite(buf, 1, n, f);
+        if (n > 0 && buf[n - 1] != '\n')
+            fputc('\n', f);
+        fprintf(f, "%s=%s\n", key, value);
+    }
+    fclose(f);
+    /* Refresh the in-memory copy so later reads see the new value. */
+    s_loaded = 0;
+    s_cfg[0] = 0;
+    android_settings_init();
+}
+
+void android_settings_set_touch_opacity(float opacity)
+{
+    if (!(opacity >= 0.2f))
+        opacity = 0.2f;
+    if (opacity > 1.0f)
+        opacity = 1.0f;
+    char val[32];
+    snprintf(val, sizeof(val), "%.2f", (double)opacity);
+    cfg_set("touch_opacity", val);
 }
 
 int android_settings_stick_floating(void)
 {
-    /* Floating stick (playigi "Fixed Stick" off): the stick appears where
-     * the thumb lands -- any left-half touch not on a button anchors it.
-     * igi.cfg stick_floating=0|1, default 0 (the fixed circle). */
+    /* Floating stick, the old-port default: the stick appears where the
+     * thumb lands (near its rest spot, or left 42% below 30% height).
+     * igi.cfg stick_floating=0 restores the fixed circle. */
     const char *v = android_cfg_get("stick_floating");
-    return v && v[0] == '1';
+    return !v || v[0] != '0';
 }
 
 int android_settings_front_touch(void)

@@ -13,14 +13,20 @@
  * and takes no input).
  *
  * Layout: one line per button in <storage>/controls_layout.cfg
- * ("FIRE 0.867 0.758 0.133"), the file android_settings.h already reserves
- * for this ("a layout save never clobbers the settings"). The platform's
- * android_buttons_layout() consults android_customize_override() per button
- * and falls back to the built-in 1:1 defaults when no saved value exists.
+ * ("FIRE 0.867 0.758 0.133 1.00 0": centre fractions, diameter fraction
+ * of drawable height, per-element alpha, hidden flag), plus one
+ * "OPACITY 0.75" line for the global touch opacity. Older 4/5-column
+ * files still load. The platform's android_buttons_layout() consults
+ * android_customize_override() per button and falls back to the built-in
+ * old-port defaults when no saved value exists.
  *
- * Exit: tap the menu (hamburger) button without dragging it, or press BACK /
- * Escape -- both save and leave. "Reset Controls" (the menu row next to the
- * entry) restores the defaults immediately and deletes the file.
+ * Toolbar (old-port customiser): SAVE & EXIT / RESET / SIZE+ / SIZE- /
+ * OPACITY (cycles 100/70/45/25%) / HIDE (per-element hide toggle).
+ * Tap an element to select it (labels are drawn under every element);
+ * drag to move, pinch to resize (0.4..2.5x its default size).
+ * Exit: SAVE & EXIT, a tap on the Menu button, or BACK / Escape -- all
+ * save and leave. "Reset Controls" (the menu row next to the entry)
+ * restores the defaults immediately and deletes the file.
  *
  * The accessors declared here are provided by shim/src/platform_android.c
  * (the button table lives there; this module only ever addresses buttons by
@@ -38,7 +44,7 @@ int android_button_count(void);
 const char *android_button_name(int id);
 /* Button index for a save-file name, or -1. */
 int android_button_id_by_name(const char *name);
-/* The built-in 1:1 defaults: centre fractions of drawable width/height and
+/* The built-in old-port defaults: centre fractions of drawable width/height and
  * the diameter fraction of drawable height (0 = text-sized, e.g. "Map"). */
 void android_button_default(int id, float *cx, float *cy, float *d);
 /* The button's currently laid-out rect (drawable pixels, y down). Recomputes
@@ -67,6 +73,19 @@ void android_customize_reset(void);
  * 0 when there is none and the caller should use the defaults. */
 int android_customize_override(int id, float *cx, float *cy, float *d, float *alpha);
 void android_customize_set_alpha(int id, float alpha);
+/* 1 when this element is hidden by the player (not drawn or hit-tested
+ * in gameplay; drawn dimmed in customise mode so it can be unhidden). */
+int android_customize_hidden(int id);
+/* Global touch opacity 0.2..1.0 (default 0.75): igi.cfg touch_opacity,
+ * overridden by the layout file's OPACITY line, cycled by the toolbar. */
+float android_customize_opacity(void);
+/* Toolbar geometry, shared by the drawing (platform_android.c) and the
+ * hit-test here so they cannot drift. k: 0 SAVE & EXIT, 1 RESET,
+ * 2 SIZE+, 3 SIZE-, 4 OPACITY, 5 HIDE. */
+#define ANDROID_CUSTOMIZE_TOOLBAR_N 6
+void android_customize_toolbar_rect(int k, int dw, int dh,
+                                    float *x, float *y, float *w, float *h);
+const char *android_customize_toolbar_label(int k);
 /* 1 while this button is the one being dragged (its pressed highlight). */
 int android_customize_is_grabbed(int id);
 /* One pump while customise mode is active: grab / drag / pinch-resize from

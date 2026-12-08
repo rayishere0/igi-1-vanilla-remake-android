@@ -1164,6 +1164,9 @@ static const char *button_action_name[IGI_BUTTON_COUNT] = {
     [IGI_BUTTON_BINOCULARS] = "Binoculars",
     [IGI_BUTTON_SPRINT] = "ToggleWalkRun",
     [IGI_BUTTON_PREV_WEAPON] = "PrevWeapon",
+    [IGI_BUTTON_PEEK] = "Peek",
+    [IGI_BUTTON_ZOOM_IN] = "ZoomIn",
+    [IGI_BUTTON_ZOOM_OUT] = "ZoomOut",
 };
 
 const char *igi_button_action_name(IgiButtonAction button)

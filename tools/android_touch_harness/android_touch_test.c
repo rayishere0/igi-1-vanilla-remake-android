@@ -13,7 +13,7 @@
  *   - 2400 mouse counts = one full turn at default sensitivity
  *     (bench.c TURN_UNITS), so a full-width drag must yield ~1276
  *     counts = 191 degrees (the old port's feel), NOT 5760.
- *   - Stick: engage 0.40 of radius, release under 0.22 (hysteresis).
+ *   - Stick: engage 0.35 of radius, release under 0.22 (hysteresis).
  *   - Tap: move <= max(8px, 0.05*dw), <= 60 polls.
  *   - Computer: 2*255/(640*0.4) = 1.992 counts per game pixel.
  */
@@ -37,7 +37,8 @@ static int failures, checks;
 
 /* Button ids, mirroring platform_android.c's AndroidButtonId enum. */
 enum { AB_MENU, AB_MAP, AB_STICK, AB_FIRE, AB_AIM, AB_SPRINT, AB_JUMP,
-       AB_RELOAD, AB_USE, AB_WEAPON, AB_CROUCH, AB_SKIP, AB_COUNT };
+       AB_RELOAD, AB_USE, AB_WEAPON, AB_CROUCH, AB_SKIP, AB_PREV, AB_BINO,
+       AB_FIRE_LEFT, AB_PEEK, AB_ZOOM_IN, AB_ZOOM_OUT, AB_COUNT };
 
 static AtButton mkbtn(int id, float cx, float cy, float d, int is_stick, int is_fire)
 {
@@ -52,6 +53,7 @@ static AtButton mkbtn(int id, float cx, float cy, float d, int is_stick, int is_
     b.visible = 1;
     b.is_stick = is_stick;
     b.is_fire = is_fire;
+    b.fire_aims = is_fire;   /* the harness FIRE is the right, aiming one */
     return b;
 }
 
@@ -310,10 +312,10 @@ static void test_look_never_fires(void)
     up(&f, &o, 1);
 }
 
-/* 5. Joystick: dead zone, engage 0.40, release 0.22, diagonal, knob clamp. */
+/* 5. Joystick: dead zone, engage 0.35, release 0.22, diagonal, knob clamp. */
 static void test_joystick(void)
 {
-    printf("joystick (dead zone, hysteresis 0.40/0.22, diagonal, knob clamp)\n");
+    printf("joystick (dead zone, hysteresis 0.35/0.22, diagonal, knob clamp)\n");
     AtFrame f;
     AtOut o;
     frame_gameplay(&f, 1, 0);
@@ -325,7 +327,7 @@ static void test_joystick(void)
     CHECK(o.stick_active == 0 || 1, ""); /* knob centred: no direction yet */
     CHECK(o.stick_want[0] == 0 && o.stick_want[1] == 0 && o.stick_want[2] == 0 && o.stick_want[3] == 0,
           "centred stick must want nothing");
-    /* Push up 0.30 of radius: below engage 0.40 -> nothing. */
+    /* Push up 0.30 of radius: below engage 0.35 -> nothing. */
     move(&f, &o, 1, cx / DW, (cy - 0.30f * r) / DH);
     CHECK(o.stick_want[0] == 0, "0.30r up must not engage (want up=%d)", o.stick_want[0]);
     /* Push up 0.50 of radius: engages. */
@@ -349,10 +351,10 @@ static void test_joystick(void)
           "stick release must clear wants and knob");
 }
 
-/* 6. SPLIT mode with buttons off: left half = anchored stick, right = aim. */
+/* 6. SPLIT mode with buttons off: stick zone = anchored stick, rest aims. */
 static void test_split_mode(void)
 {
-    printf("split mode (buttons off: left stick, right aim)\n");
+    printf("split mode (buttons off: stick zone, rest aims)\n");
     AtFrame f;
     AtOut o;
     frame_gameplay(&f, 0, 1);
@@ -425,7 +427,11 @@ static void test_menu_tap(void)
     at_reset();
     down(&f, &o, 1, 1125.0f / DW, 900.0f / DH);
     up(&f, &o, 1);
-    CHECK(o.n_events == 0, "tap on empty space must emit nothing (%d events)", o.n_events);
+    /* Empty-space tap: cursor-move seek only (HEAD behaviour), never a
+     * click or activation. This assertion was stale at HEAD (it expected
+     * 0 events and failed); the move-only seek is the preserved fix. */
+    CHECK(!has_mouse_button(&o, 1) && !has_activate(&o, 0x1234),
+          "tap on empty space must not click or activate (%d events)", o.n_events);
     /* A drag in a menu does nothing. */
     at_reset();
     down(&f, &o, 1, 450.0f / DW, 258.0f / DH);
@@ -624,6 +630,71 @@ static void test_fast_tap(void)
     CHECK(has_button(&o, AB_WEAPON, 0), "between-polls WEAPON tap must then emit up");
 }
 
+/* Old-port controls: left Fire (fire-only), button roles kept by id,
+ * floating stick zone (left 42% below 30% height), touch sensitivity. */
+static void test_old_port_controls(void)
+{
+    printf("old-port controls (left fire, roles, stick zone, sensitivity)\n");
+    AtFrame f;
+    AtOut o;
+    frame_gameplay(&f, 1, 0);
+    f.stick_floating = 1;
+    /* Left Fire at (250, 540) design -> screen (250, 540) at 2400x1080
+     * is x=250 (left edge anchor), y=1080-540=540. */
+    AtButton lf = mkbtn(AB_FIRE_LEFT, 250.0f / DW, 540.0f / DH, 136.0f / DH, 0, 1);
+    lf.fire_aims = 0;
+    f.buttons[f.n_buttons++] = lf;
+    at_reset();
+    down(&f, &o, 1, 250.0f / DW, 540.0f / DH);
+    CHECK(has_button(&o, AB_FIRE_LEFT, 1), "left FIRE must go down");
+    int mdx = 0;
+    for (int i = 0; i < 5; i++) {   /* drag: must NOT aim */
+        move(&f, &o, 1, (250.0f + 20.0f * (i + 1)) / DW, 540.0f / DH);
+        int dx, dy;
+        sum_move(&o, &dx, &dy);
+        mdx += dx;
+    }
+    CHECK(mdx == 0, "left FIRE drag must not aim (dx=%d)", mdx);
+    CHECK(!has_button(&o, AB_FIRE_LEFT, 0),
+          "left FIRE must stay held while dragged off the button (role by id)");
+    up(&f, &o, 1);
+    CHECK(has_button(&o, AB_FIRE_LEFT, 0), "left FIRE must release on lift");
+
+    /* Floating stick zone: (600, 800) is left of 42% (1008) and below
+     * 30% height (324): anchors there; push up engages. The harness
+     * stick ring r = 34 px, so 20 px up is past 0.35r. */
+    at_reset();
+    down(&f, &o, 2, 600.0f / DW, 800.0f / DH);
+    move(&f, &o, 2, 600.0f / DW, 780.0f / DH);
+    CHECK(o.stick_want[0] == 1, "stick-zone touch must anchor and engage up");
+    CHECK(o.stick_active && o.stick_fx == 600.0f && o.stick_fy == 800.0f,
+          "floating stick must anchor at the landing point");
+    up(&f, &o, 2);
+    /* Above the zone on the left (600, 200): aim, not stick. */
+    at_reset();
+    down(&f, &o, 3, 600.0f / DW, 200.0f / DH);
+    move(&f, &o, 3, 640.0f / DW, 200.0f / DH);
+    CHECK(o.stick_active == 0, "left touch above 30%% height must not be the stick");
+    up(&f, &o, 3);
+
+    /* Touch sensitivity 2.0 doubles look counts. */
+    AtFrame f2;
+    frame_gameplay(&f2, 1, 0);
+    f2.touch_sensitivity = 2.0f;
+    at_reset();
+    down(&f2, &o, 4, 1800.0f / DW, 540.0f / DH);
+    int sdx = 0;
+    for (int i = 0; i < 5; i++) {
+        move(&f2, &o, 4, (1800.0f + 20.0f * (i + 1)) / DW, 540.0f / DH);
+        int dx, dy;
+        sum_move(&o, &dx, &dy);
+        sdx += dx;
+    }
+    /* 100 px at 1276/2400 counts/px x2, smoothing ~0.9: ~95 counts. */
+    CHECK(sdx > 80, "sensitivity 2.0 must roughly double look (dx=%d)", sdx);
+    up(&f2, &o, 4);
+}
+
 int main(void)
 {
     test_look_scale();
@@ -639,6 +710,7 @@ int main(void)
     test_computer();
     test_reset();
     test_fast_tap();
+    test_old_port_controls();
     printf("%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }

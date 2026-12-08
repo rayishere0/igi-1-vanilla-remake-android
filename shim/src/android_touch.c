@@ -27,18 +27,19 @@
  * It is applied per aim source (aim finger, fire finger) separately.
  *
  * STICK. Per-direction hysteresis (old port TouchControls StickDeadZone
- * 0.35 / StickReleaseZone 0.22): engage at 0.40 of radius, release under
- * 0.22 -- the 0.40 engage is kept from the fresh tree (within 0.05 of the
- * old 0.35) and floored at the dead zone in pixels. Radius: the on-screen
+ * 0.35 / StickReleaseZone 0.22): engage at 0.35 of radius, release under
+ * 0.22, floored at the dead zone in pixels. Radius: the on-screen
  * joystick's ring radius from its laid-out rect; the SPLIT anchored stick
  * uses 0.094 of drawable width (the Vita's 90 px on its 960-wide panel,
  * carried over as the Android value) with a 0.038-width dead-zone floor.
  * The joystick knob is clamped to 0.70 of the ring radius (drawing only).
  *
- * FLOATING STICK (igi.cfg stick_floating=1, default 0 = the fixed circle).
- * With it on, a touch starting on the left half that is not on a button
- * anchors the stick where the thumb lands, exactly like the SPLIT anchored
- * stick -- same hysteresis, same latch -- except the radius is the
+ * FLOATING STICK (igi.cfg stick_floating, default ON -- the old port's
+ * design; =0 restores the fixed circle). A touch starting near the
+ * stick's rest spot (within 2.8x its reach) or in the left 42% of the
+ * screen below 30% height, not on a button, anchors the stick where the
+ * thumb lands, exactly like the SPLIT anchored stick -- same hysteresis,
+ * same latch -- except the radius is the
  * on-screen joystick's ring radius from its laid-out rect (engage floor 0,
  * like the fixed joystick), so the drawn ring matches the feel. The fixed
  * stick button is skipped by the hit-test while floating is on (it is only
@@ -86,7 +87,7 @@
 /* Joystick knob clamp, fraction of ring radius. */
 #define AT_KNOB_CLAMP 0.70f
 /* Stick hysteresis: engage / release, fractions of radius. */
-#define AT_STICK_ENGAGE 0.40f
+#define AT_STICK_ENGAGE 0.35f   /* old port StickDeadZone */
 #define AT_STICK_RELEASE 0.22f
 /* Menu tap: finger margin around a widget rect, game pixels. */
 #define AT_WIDGET_MARGIN 14
@@ -227,9 +228,33 @@ static void emit(AtOut *out, AtEventKind kind, int a, int b, uint32_t w)
     out->n_events++;
 }
 
+static float touch_sensitivity(const AtFrame *in)
+{
+    float s = in->touch_sensitivity;
+    if (!(s >= 0.2f))
+        s = (s > 0.0f) ? 0.2f : 1.0f;   /* 0/unset = 1.0 */
+    if (s > 3.0f)
+        s = 3.0f;
+    return s;
+}
+
 static float look_scale(const AtFrame *in)
 {
-    return in->dw > 0 ? AT_LOOK_COUNTS_PER_FULL_WIDTH / (float)in->dw : 0.5f;
+    /* 1276 counts per full-width drag (the old port's 4.5 counts/px at
+     * its 720p tier, converted -- see the header), times the touch
+     * sensitivity setting (old port: look = 4.5 * sensitivity). */
+    return (in->dw > 0 ? AT_LOOK_COUNTS_PER_FULL_WIDTH / (float)in->dw : 0.5f)
+           * touch_sensitivity(in);
+}
+
+/* Stick reach shrinks as sensitivity rises (old port: reach /
+ * clamp(sensitivity, 0.5, 2.0)). */
+static float stick_reach_scale(const AtFrame *in)
+{
+    float s = touch_sensitivity(in);
+    if (s < 0.5f) s = 0.5f;
+    if (s > 2.0f) s = 2.0f;
+    return 1.0f / s;
 }
 
 /* Drawable pixels -> game coords, through the menu transform the backend
@@ -269,6 +294,12 @@ static int gp_aim_x, gp_aim_y, gp_fire_x, gp_fire_y, gp_stick_ax, gp_stick_ay;
 static float gp_acc_x, gp_acc_y, gp_prev_dx, gp_prev_dy, gp_fire_prev_dx, gp_fire_prev_dy;
 static uint8_t gp_stick_held[4];   /* latched per-direction state */
 static uint8_t gp_btn_held[AT_MAX_BUTTONS];
+/* Generic button fingers (every button except the right Fire and the
+ * stick, which have their own roles): finger id -> button id, decided
+ * once at finger-down and kept by id, so dragging off a button neither
+ * releases it nor presses whatever is underneath (old-port roles). */
+static int64_t gp_btn_finger[AT_MAX_FINGERS] = { -1, -1, -1, -1, -1, -1, -1, -1 };
+static int gp_btn_finger_btn[AT_MAX_FINGERS] = { -1, -1, -1, -1, -1, -1, -1, -1 };
 
 /* Menu / computer state. */
 static int tap_click;               /* polls left holding a tap click */
@@ -298,6 +329,10 @@ void at_reset(void)
     gp_fire_prev_dx = gp_fire_prev_dy = 0.0f;
     memset(gp_stick_held, 0, sizeof(gp_stick_held));
     memset(gp_btn_held, 0, sizeof(gp_btn_held));
+    for (int i = 0; i < AT_MAX_FINGERS; i++) {
+        gp_btn_finger[i] = -1;
+        gp_btn_finger_btn[i] = -1;
+    }
     tap_click = 0;
     arrow_key_held = 0;
     arrow_key_frames = 0;
@@ -404,11 +439,12 @@ static const AtButton *button_by_id(const AtFrame *in, int id)
     return NULL;
 }
 
-/* Nearest-centre hit test over the visible buttons (15% pad on the
- * rect, 25% for the stick: fingers are wide and the stick's ring is the
- * grab target; the nearest-centre rule settles any overlap the pads
- * create). A drawn button is always hittable and vice versa, because
- * both go through android_button_visible. */
+/* Nearest-centre hit test over the visible buttons. Round buttons use
+ * the old port's generous thumb rule: a finger within 1.15x the radius
+ * of the centre hits. Text buttons (w != h) expand their rect by 15%.
+ * The nearest-centre rule settles any overlap the generosity creates.
+ * A drawn button is always hittable and vice versa, because both go
+ * through android_button_visible. */
 static int button_hit(const AtFrame *in, float x, float y)
 {
     int best = -1;
@@ -419,17 +455,22 @@ static int button_hit(const AtFrame *in, float x, float y)
             continue;
         /* Floating stick: the fixed stick button is not a button while
          * floating is on (it is only a visual hint) -- a touch on it, or
-         * anywhere else on the left half, anchors the floating stick
+         * anywhere else in the stick zone, anchors the floating stick
          * instead. Every other button still wins over the stick zone. */
         if (in->stick_floating && b->is_stick)
             continue;
-        float padf = b->is_stick ? 0.25f : 0.15f;
-        float padx = b->w * padf, pady = b->h * padf;
-        if (x < b->x - padx || x >= b->x + b->w + padx ||
-            y < b->y - pady || y >= b->y + b->h + pady)
-            continue;
         float dx = x - b->cx, dy = y - b->cy;
         float d2 = dx * dx + dy * dy;
+        if (b->w == b->h) {                 /* round: 1.15x radius */
+            float reach = b->w * 0.5f * 1.15f;
+            if (d2 > reach * reach)
+                continue;
+        } else {                            /* text: rect + 15% */
+            float padx = b->w * 0.15f, pady = b->h * 0.15f;
+            if (x < b->x - padx || x >= b->x + b->w + padx ||
+                y < b->y - pady || y >= b->y + b->h + pady)
+                continue;
+        }
         if (d2 < best_d2) {
             best_d2 = d2;
             best = b->id;
@@ -507,36 +548,87 @@ static void gameplay_poll(const AtFrame *in, AtOut *out)
             joy_y = (float)py;
             continue;
         }
+        /* A generic button finger keeps its button by id (see
+         * gp_btn_finger): dragging off it neither releases it nor
+         * presses what is underneath. */
+        int btn_role = -1;
+        for (int k = 0; k < AT_MAX_FINGERS; k++)
+            if (gp_btn_finger[k] == id && gp_btn_finger_btn[k] >= 0)
+                btn_role = gp_btn_finger_btn[k];
+        if (btn_role >= 0) {
+            if (btn_role < AT_MAX_BUTTONS)
+                want[btn_role] = 1;
+            continue;
+        }
+        /* A new finger is classified by where it LANDS (down_x/down_y),
+         * never by where it has dragged to by the first poll. */
+        float lx = fingers[i].down_x, ly = fingers[i].down_y;
         if (in->buttons_on) {
-            int hit = button_hit(in, (float)px, (float)py);
+            int hit = button_hit(in, lx, ly);
             if (hit >= 0) {
                 const AtButton *b = button_by_id(in, hit);
-                if (b && b->is_stick) {
+                if (b && b->is_stick && !in->stick_floating) {
                     joy_id = (int)id;
                     joy_x = (float)px;
                     joy_y = (float)py;
-                } else if (b && b->is_fire) {
+                } else if (b && b->is_fire && b->fire_aims) {
+                    /* Right Fire: fires AND its drag aims. */
                     new_fire_id = (int)id;
                     new_fire_x = px;
                     new_fire_y = py;
+                } else {
+                    /* Every other button -- left Fire included (fire
+                     * only, its drag never aims) -- takes a button role. */
+                    for (int k = 0; k < AT_MAX_FINGERS; k++)
+                        if (gp_btn_finger_btn[k] < 0) {
+                            gp_btn_finger[k] = id;
+                            gp_btn_finger_btn[k] = hit;
+                            break;
+                        }
                 }
                 want[hit] = 1;
                 continue;
             }
         }
-        /* Left half, not on a button: the movement stick. SPLIT (buttons
-         * off) anchors it there; with the floating stick on (buttons on)
-         * the same rule applies -- any left-half touch becomes the stick
-         * centre. The right half is aim instead. */
-        int left = px < in->dw / 2 &&
-                   ((!in->buttons_on && in->split_mode) ||
-                    (in->buttons_on && in->stick_floating));
-        if (left) {
+        /* Not on a button: the movement stick or aim. Old-port stick
+         * zone: near the stick's rest spot (within 2.8x its reach) OR
+         * the left 42% of the screen below 30% height. The stick
+         * anchors where the thumb lands (floating, the default; SPLIT
+         * with buttons off uses the same zone). Everywhere else aims.
+         * With the fixed stick (stick_floating=0, buttons on) there is
+         * no zone: only the stick button itself moves. */
+        int stick_zone = 0;
+        if ((!in->buttons_on && in->split_mode) ||
+            (in->buttons_on && in->stick_floating)) {
+            stick_zone = lx < (float)in->dw * 0.42f &&
+                         ly > (float)in->dh * 0.30f;
+            if (!stick_zone && in->buttons_on) {
+                for (int k = 0; k < in->n_buttons; k++) {
+                    const AtButton *b = &in->buttons[k];
+                    if (!b->is_stick)
+                        continue;
+                    float dx = lx - b->cx, dy = ly - b->cy;
+                    float near = b->w * 0.5f * 2.8f;   /* 2.8x reach */
+                    if (dx * dx + dy * dy <= near * near)
+                        stick_zone = 1;
+                }
+            }
+        }
+        if (stick_zone) {
             if (new_stick_id < 0) {
                 new_stick_id = (int)id;
                 stick_x = px;
                 stick_y = py;
                 have_stick = 1;
+                /* Anchor at the landing point, not the first poll's
+                 * position (gp_stick_ax is set from stick_x below on a
+                 * new stick, so hand it the landing point now and let
+                 * the deflection use the current position). */
+                if (id != gp_stick_id) {
+                    gp_stick_ax = (int)lx;
+                    gp_stick_ay = (int)ly;
+                    gp_stick_id = id;   /* marks the anchor as set */
+                }
             }
         } else {
             if (new_aim_id < 0) {
@@ -546,11 +638,29 @@ static void gameplay_poll(const AtFrame *in, AtOut *out)
             }
         }
     }
-    /* The FIRE finger keeps firing while down (its want is set here, not
-     * by hit-testing: it was classified by id above). */
+    /* Retire button-role slots whose finger is gone (lifted and polled,
+     * or never seen): the want loop above already left them unset, so
+     * button_set below emits the release. A between-polls fast tap
+     * (frames == 0, released) was counted above and retires next poll. */
+    for (int k = 0; k < AT_MAX_FINGERS; k++) {
+        if (gp_btn_finger_btn[k] < 0)
+            continue;
+        int alive = 0;
+        for (int i = 0; i < AT_MAX_FINGERS; i++)
+            if (fingers[i].active && fingers[i].id == gp_btn_finger[k] &&
+                !(fingers[i].released && fingers[i].frames > 0))
+                alive = 1;
+        if (!alive) {
+            gp_btn_finger[k] = -1;
+            gp_btn_finger_btn[k] = -1;
+        }
+    }
+    /* The right-FIRE finger keeps firing while down (its want is set
+     * here, not by hit-testing: it was classified by id above). Left
+     * Fire is a button role and is already in want[]. */
     if (new_fire_id >= 0) {
         for (int i = 0; i < in->n_buttons; i++)
-            if (in->buttons[i].is_fire)
+            if (in->buttons[i].is_fire && in->buttons[i].fire_aims)
                 want[in->buttons[i].id] = 1;
     }
     if (joy_id >= 0) {
@@ -607,27 +717,25 @@ static void gameplay_poll(const AtFrame *in, AtOut *out)
     gp_fire_x = new_fire_x;
     gp_fire_y = new_fire_y;
 
-    /* Virtual movement stick (SPLIT left half, or the floating stick with
+    /* Virtual movement stick (SPLIT, or the floating stick with
      * the buttons on): anchored where it landed. */
     if (have_stick) {
-        if (new_stick_id != (int)gp_stick_id) {
-            gp_stick_ax = stick_x;
-            gp_stick_ay = stick_y;
-        }
+        /* The anchor was set to the landing point at classification. */
         gp_stick_id = new_stick_id;
         /* Radius: the SPLIT stick is width-based (see above); the floating
          * stick uses the on-screen joystick's ring radius from its laid-out
          * rect, engage floor 0 -- the same geometry the adapter draws the
          * ring with, so the ring and the feel agree. Without a laid-out
          * stick button, fall back to the SPLIT radius. */
-        float st_radius = (float)stick_radius, st_dead = (float)stick_dead;
+        float st_radius = (float)stick_radius * stick_reach_scale(in);
+        float st_dead = (float)stick_dead * stick_reach_scale(in);
         if (in->buttons_on && in->stick_floating) {
             const AtButton *stick_btn = NULL;
             for (int i = 0; i < in->n_buttons; i++)
                 if (in->buttons[i].is_stick)
                     stick_btn = &in->buttons[i];
             if (stick_btn && stick_btn->w > 0.0f) {
-                st_radius = stick_btn->w * 0.5f;
+                st_radius = stick_btn->w * 0.5f * stick_reach_scale(in);
                 st_dead = 0.0f;
             }
         }
@@ -667,7 +775,8 @@ static void gameplay_poll(const AtFrame *in, AtOut *out)
                 if (in->buttons[i].is_stick)
                     stick = &in->buttons[i];
             if (stick) {
-                float r = stick->w * 0.5f;
+                float r = stick->w * 0.5f;              /* ring (drawing) */
+                float er = r * stick_reach_scale(in);   /* effective reach */
                 float dx = joy_x - stick->cx, dy = joy_y - stick->cy;
                 float len = sqrtf(dx * dx + dy * dy);
                 float cl = len > r * AT_KNOB_CLAMP ? r * AT_KNOB_CLAMP : len;
@@ -676,7 +785,7 @@ static void gameplay_poll(const AtFrame *in, AtOut *out)
                     out->stick_ky = dy / len * cl;
                 }
                 out->stick_active = 1;
-                /* Engage floor 0: the engage point is purely 0.40 of the
+                /* Engage floor 0: the engage point is purely 0.35 of the
                  * ring radius. The old code passed the width-based dead
                  * zone here (0.038 * drawable width = 91 px on a 2400-wide
                  * screen) against a ring radius of 0.063 * height / 2 =
@@ -686,10 +795,10 @@ static void gameplay_poll(const AtFrame *in, AtOut *out)
                  * in height px). The width floor is kept only for the
                  * SPLIT stick below, whose radius IS width-based (there
                  * 0.038*dw = 0.40 of radius, so it changes nothing). */
-                out->stick_want[0] = (uint8_t)at_stick_dir_hold(&gp_stick_held[0], -dy, r, 0.0f);
-                out->stick_want[1] = (uint8_t)at_stick_dir_hold(&gp_stick_held[1], dy, r, 0.0f);
-                out->stick_want[2] = (uint8_t)at_stick_dir_hold(&gp_stick_held[2], -dx, r, 0.0f);
-                out->stick_want[3] = (uint8_t)at_stick_dir_hold(&gp_stick_held[3], dx, r, 0.0f);
+                out->stick_want[0] = (uint8_t)at_stick_dir_hold(&gp_stick_held[0], -dy, er, 0.0f);
+                out->stick_want[1] = (uint8_t)at_stick_dir_hold(&gp_stick_held[1], dy, er, 0.0f);
+                out->stick_want[2] = (uint8_t)at_stick_dir_hold(&gp_stick_held[2], -dx, er, 0.0f);
+                out->stick_want[3] = (uint8_t)at_stick_dir_hold(&gp_stick_held[3], dx, er, 0.0f);
             }
             gp_joy_id = joy_id;
         } else {
