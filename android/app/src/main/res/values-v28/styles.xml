@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Draw into the display cutout area on the short edges: in
+         sensorLandscape the cutout sits on the left or right edge, and
+         the default mode letterboxes the window away from it (a black
+         bar down one side, drawable narrower than the panel). -->
+    <style name="AppTheme" parent="android:Theme.NoTitleBar.Fullscreen">
+        <item name="android:windowLayoutInDisplayCutoutMode">shortEdges</item>
+    </style>
+</resources>

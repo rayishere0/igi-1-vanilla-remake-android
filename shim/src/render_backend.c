@@ -609,14 +609,108 @@ void bk_bars(const void *unused)
 /* Menu side fill, the guarantee behind the two-layer menu: if no
  * full-target backdrop covered the viewport this frame, extend the
  * 640x480 menu art's edge strips over the sides (mirrored, so the seam
- * is continuous) instead of leaving the black clear showing. Covers
- * both shapes: a 4:3 guest mode fitted in a wide viewport, and a wide
- * guest mode with the 640x480 art centred in it. Pause menus keep the
- * 3D scene at their sides (menu_over_gameplay) and the map computer
- * never sets menu_fit, so neither is touched. Touch is untouched: the
- * UI still draws in its rect and the published transform is unchanged.
+ * is continuous) instead of leaving the clear showing. Covers both
+ * shapes: a 4:3 guest mode fitted in a wide viewport, and a wide guest
+ * mode with the 640x480 art centred in it. Pause menus keep the 3D
+ * scene at their sides (menu_over_gameplay) and the map computer never
+ * sets menu_fit, so neither is touched. Touch is untouched: the UI
+ * still draws in its rect and the published transform is unchanged.
  * Queued once per present from render_present, which is also the reset
- * point for frame_backdrop_seen. */
+ * point for frame_backdrop_seen.
+ *
+ * Two failure modes from the first version are handled here:
+ *  - glCopyTexImage2D of an NPOT strip under gl4es/GLES2 silently left
+ *    an incomplete texture, which sampled as pure white bands. The
+ *    strip now goes through glReadPixels + glTexImage2D (the upload
+ *    path blits and the overlay font already prove), downsampled to a
+ *    power-of-two size.
+ *  - A side the guest already drew into (wide-mode background/logo
+ *    extending past the centred art window) must not be painted over:
+ *    each side is sampled first and only a uniform (clear-colour) side
+ *    is filled. */
+static void ptr_cache_reset(void);
+static unsigned char *fill_src, *fill_dst;
+static size_t fill_src_cap, fill_dst_cap;
+
+static int fill_reserve(unsigned char **buf, size_t *cap, size_t need)
+{
+    if (*cap >= need)
+        return 1;
+    unsigned char *p = realloc(*buf, need);
+    if (!p)
+        return 0;
+    *buf = p;
+    *cap = need;
+    return 1;
+}
+
+/* 1 when the rect already holds varied guest content (not a uniform
+ * clear): samples three lines across it and looks at luminance range. */
+static int fill_side_has_content(int x0, int y0, int x1, int y1, int vertical)
+{
+    int w = x1 - x0, h = y1 - y0;
+    if (w <= 0 || h <= 0)
+        return 0;
+    int lines = vertical ? h : w;
+    if (!fill_reserve(&fill_src, &fill_src_cap, (size_t)lines * 4u))
+        return 0;
+    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    for (int i = 0; i < 3; i++) {
+        int lo = 255, hi = 0;
+        if (vertical) {
+            int x = x0 + (w - 1) * i / 2;
+            glReadPixels(x, y0, 1, h, GL_RGBA, GL_UNSIGNED_BYTE, fill_src);
+        } else {
+            int y = y0 + (h - 1) * i / 2;
+            glReadPixels(x0, y, w, 1, GL_RGBA, GL_UNSIGNED_BYTE, fill_src);
+        }
+        for (int j = 0; j < lines; j++) {
+            const unsigned char *p = fill_src + (size_t)j * 4u;
+            int lum = (p[0] * 3 + p[1] * 6 + p[2]) / 10;
+            if (lum < lo) lo = lum;
+            if (lum > hi) hi = lum;
+        }
+        if (hi - lo > 32)
+            return 1;
+    }
+    return 0;
+}
+
+/* Read the source strip back and upload it as a power-of-two texture
+ * (nearest-sampled down; an edge strip stretched over a side does not
+ * need full resolution). Returns 0 on allocation failure. */
+static int fill_upload_strip(int sx, int sy, int sw, int sh)
+{
+    int dw = 1, dh = 1;
+    while (dw * 2 <= sw && dw < 1024) dw *= 2;
+    while (dh * 2 <= sh && dh < 1024) dh *= 2;
+    if (!fill_reserve(&fill_src, &fill_src_cap, (size_t)sw * (size_t)sh * 4u) ||
+        !fill_reserve(&fill_dst, &fill_dst_cap, (size_t)dw * (size_t)dh * 4u))
+        return 0;
+    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    glReadPixels(sx, sy, sw, sh, GL_RGBA, GL_UNSIGNED_BYTE, fill_src);
+    for (int y = 0; y < dh; y++) {
+        const unsigned char *srow = fill_src + (size_t)(y * sh / dh) * (size_t)sw * 4u;
+        unsigned char *drow = fill_dst + (size_t)y * (size_t)dw * 4u;
+        for (int x = 0; x < dw; x++)
+            memcpy(drow + (size_t)x * 4u, srow + (size_t)(x * sw / dw) * 4u, 4);
+    }
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, dw, dh, 0, GL_RGBA,
+                 GL_UNSIGNED_BYTE, fill_dst);
+    return 1;
+}
+
+static void fill_quad(float x0, float y0, float x1, float y1,
+                      float u0, float v0, float u1, float v1)
+{
+    glBegin(GL_QUADS);
+    glTexCoord2f(u0, v0); glVertex2f(x0, y0);
+    glTexCoord2f(u1, v0); glVertex2f(x1, y0);
+    glTexCoord2f(u1, v1); glVertex2f(x1, y1);
+    glTexCoord2f(u0, v1); glVertex2f(x0, y1);
+    glEnd();
+}
+
 void bk_menu_fill(const void *unused)
 {
     (void)unused;
@@ -649,6 +743,33 @@ void bk_menu_fill(const void *unused)
     int top_h = (B.vp_y + B.vp_h) - (art_y + art_h);
     if (left_w <= 0 && right_w <= 0 && bottom_h <= 0 && top_h <= 0)
         return;
+    /* Only uniform sides are filled; guest content already there (the
+     * wide-mode background and logo reach past the art window) stays. */
+    int fill_left = left_w > 0 &&
+        !fill_side_has_content(B.vp_x, B.vp_y, art_x, B.vp_y + B.vp_h, 1);
+    int fill_right = right_w > 0 &&
+        !fill_side_has_content(art_x + art_w, B.vp_y, B.vp_x + B.vp_w,
+                               B.vp_y + B.vp_h, 1);
+    int fill_bottom = bottom_h > 0 &&
+        !fill_side_has_content(art_x, B.vp_y, art_x + art_w, art_y, 0);
+    int fill_top = top_h > 0 &&
+        !fill_side_has_content(art_x, art_y + art_h, art_x + art_w,
+                               B.vp_y + B.vp_h, 0);
+    static int logged_key;
+    int key = (B.fb_w << 8) ^ B.fb_h ^ (art_x << 4) ^ art_w ^
+              (fill_left << 1) ^ (fill_right << 2) ^
+              (fill_bottom << 3) ^ (fill_top << 4);
+    if (key != logged_key) {
+        logged_key = key;
+        rt_log("menu fill: fb=%dx%d vp=%d,%d %dx%d art=%d,%d %dx%d "
+               "fill L%d R%d B%d T%d glerr=%u",
+               B.fb_w, B.fb_h, B.vp_x, B.vp_y, B.vp_w, B.vp_h,
+               art_x, art_y, art_w, art_h,
+               fill_left, fill_right, fill_bottom, fill_top,
+               (unsigned)glGetError());
+    }
+    if (!fill_left && !fill_right && !fill_bottom && !fill_top)
+        return;
     if (!menu_fill_tex)
         glGenTextures(1, &menu_fill_tex);
     glDisable(GL_SCISSOR_TEST);
@@ -668,70 +789,65 @@ void bk_menu_fill(const void *unused)
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_REPLACE);
+#if defined(GL_RGB_SCALE)
+    glTexEnvi(GL_TEXTURE_ENV, GL_RGB_SCALE, 1);
+#endif
+#if defined(GL_ALPHA_SCALE)
+    glTexEnvi(GL_TEXTURE_ENV, GL_ALPHA_SCALE, 1);
+#endif
+    glDisableClientState(GL_COLOR_ARRAY);
+    glDisableClientState(GL_NORMAL_ARRAY);
+    glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+    glDisableClientState(GL_VERTEX_ARRAY);
+    ptr_cache_reset();
     c_viewport(0, 0, B.fb_w, B.fb_h);
     float m[16];
     ortho_matrix(0, B.fb_w, 0, B.fb_h, -1, 1, m);
     c_load_matrix(GL_PROJECTION, m);
     c_load_matrix(GL_MODELVIEW, identity_matrix);
     c_color(1, 1, 1, 1);
-    const int strip = 8;
-    /* Each side: copy the art's edge strip, draw it stretched over the
-     * side rect with u/v mirrored at the seam. */
-    if (left_w > 0) {
+    const int strip = 64;
+    /* Each side: read the art's edge strip, draw it stretched over the
+     * side rect with u/v mirrored at the seam. A wider strip than the
+     * first version's 8px, so the extension reads as background rather
+     * than a smeared column. */
+    if (fill_left) {
         int sx = art_x + 1;
-        if (sx + strip > B.fb_w)
-            sx = B.fb_w - strip;
-        glCopyTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, sx, art_y, strip, art_h, 0);
-        float x0 = (float)B.vp_x, x1 = (float)art_x;
-        float y0 = (float)B.vp_y, y1 = (float)(B.vp_y + B.vp_h);
-        glBegin(GL_QUADS);
-        glTexCoord2f(1, 0); glVertex2f(x0, y0);
-        glTexCoord2f(0, 0); glVertex2f(x1, y0);
-        glTexCoord2f(0, 1); glVertex2f(x1, y1);
-        glTexCoord2f(1, 1); glVertex2f(x0, y1);
-        glEnd();
+        int sw = strip;
+        if (sx + sw > B.fb_w) sw = B.fb_w - sx;
+        if (sw > 0 && fill_upload_strip(sx, art_y, sw, art_h))
+            fill_quad((float)B.vp_x, (float)B.vp_y,
+                      (float)art_x, (float)(B.vp_y + B.vp_h),
+                      1, 0, 0, 1);
     }
-    if (right_w > 0) {
+    if (fill_right) {
         int sx = art_x + art_w - strip - 1;
-        if (sx < 0)
-            sx = 0;
-        glCopyTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, sx, art_y, strip, art_h, 0);
-        float x0 = (float)(art_x + art_w), x1 = (float)(B.vp_x + B.vp_w);
-        float y0 = (float)B.vp_y, y1 = (float)(B.vp_y + B.vp_h);
-        glBegin(GL_QUADS);
-        glTexCoord2f(1, 0); glVertex2f(x0, y0);
-        glTexCoord2f(0, 0); glVertex2f(x1, y0);
-        glTexCoord2f(0, 1); glVertex2f(x1, y1);
-        glTexCoord2f(1, 1); glVertex2f(x0, y1);
-        glEnd();
+        if (sx < 0) sx = 0;
+        int sw = strip;
+        if (sx + sw > B.fb_w) sw = B.fb_w - sx;
+        if (sw > 0 && fill_upload_strip(sx, art_y, sw, art_h))
+            fill_quad((float)(art_x + art_w), (float)B.vp_y,
+                      (float)(B.vp_x + B.vp_w), (float)(B.vp_y + B.vp_h),
+                      1, 0, 0, 1);
     }
-    if (bottom_h > 0) {
+    if (fill_bottom) {
         int sy = art_y + 1;
-        if (sy + strip > B.fb_h)
-            sy = B.fb_h - strip;
-        glCopyTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, art_x, sy, art_w, strip, 0);
-        float x0 = (float)art_x, x1 = (float)(art_x + art_w);
-        float y0 = (float)B.vp_y, y1 = (float)art_y;
-        glBegin(GL_QUADS);
-        glTexCoord2f(0, 1); glVertex2f(x0, y0);
-        glTexCoord2f(1, 1); glVertex2f(x1, y0);
-        glTexCoord2f(1, 0); glVertex2f(x1, y1);
-        glTexCoord2f(0, 0); glVertex2f(x0, y1);
-        glEnd();
+        int sh = strip;
+        if (sy + sh > B.fb_h) sh = B.fb_h - sy;
+        if (sh > 0 && fill_upload_strip(art_x, sy, art_w, sh))
+            fill_quad((float)art_x, (float)B.vp_y,
+                      (float)(art_x + art_w), (float)art_y,
+                      0, 1, 1, 0);
     }
-    if (top_h > 0) {
+    if (fill_top) {
         int sy = art_y + art_h - strip - 1;
-        if (sy < 0)
-            sy = 0;
-        glCopyTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, art_x, sy, art_w, strip, 0);
-        float x0 = (float)art_x, x1 = (float)(art_x + art_w);
-        float y0 = (float)(art_y + art_h), y1 = (float)(B.vp_y + B.vp_h);
-        glBegin(GL_QUADS);
-        glTexCoord2f(0, 1); glVertex2f(x0, y0);
-        glTexCoord2f(1, 1); glVertex2f(x1, y0);
-        glTexCoord2f(1, 0); glVertex2f(x1, y1);
-        glTexCoord2f(0, 0); glVertex2f(x0, y1);
-        glEnd();
+        if (sy < 0) sy = 0;
+        int sh = strip;
+        if (sy + sh > B.fb_h) sh = B.fb_h - sy;
+        if (sh > 0 && fill_upload_strip(art_x, sy, art_w, sh))
+            fill_quad((float)art_x, (float)(art_y + art_h),
+                      (float)(art_x + art_w), (float)(B.vp_y + B.vp_h),
+                      0, 1, 1, 0);
     }
 #endif
 }
@@ -862,11 +978,29 @@ static void load_screen_ortho_mode(int texel_snap, int full)
      * while the background behind it still fills the screen. The ortho stays
      * over the whole render target in both cases, so only the viewport
      * changes. 3D draws never come through here. */
-    if (B.menu_fit && !full && menu_w > 0 && menu_h > 0)
+    int ew = B.vp_w, eh = B.vp_h;
+    if (B.menu_fit && !full && menu_w > 0 && menu_h > 0) {
         c_viewport(menu_x, menu_y, menu_w, menu_h);
-    else
+        ew = menu_w;
+        eh = menu_h;
+    } else {
         c_viewport(B.vp_x, B.vp_y, B.vp_w, B.vp_h);
-    double off = texel_snap && (B.vp_w != B.rt_w || B.vp_h != B.rt_h) ? 0.0 : 0.5;
+    }
+    /* The half-pixel offset is in guest pixels: at a scaled viewport it
+     * shifts pre-transformed draws right/down by more than a window
+     * pixel (0.5 x 2.25 = 1.13), leaving the clear colour showing as a
+     * pale line along the top and left edges. Only exact 1:1 keeps it;
+     * scaled draws (texel_snap or not) use no offset, matching the
+     * blit/overlay paths and the published touch transform. */
+    (void)texel_snap;
+    double off = (ew != B.rt_w || eh != B.rt_h) ? 0.0 : 0.5;
+    static int logged_off_key;
+    int off_key = (B.rt_w << 16) ^ B.rt_h ^ (ew << 4) ^ eh ^ (off != 0.0);
+    if (off_key != logged_off_key) {
+        logged_off_key = off_key;
+        rt_log("ortho: rt=%dx%d effvp=%dx%d off=%.3f menu_fit=%d full=%d",
+               B.rt_w, B.rt_h, ew, eh, off, B.menu_fit, full);
+    }
     float m[16];
     ortho_matrix(-off, B.rt_w - off, B.rt_h - off, -off, 0.0, -1.0, m);
     if (use_z_remap()) {
@@ -925,9 +1059,9 @@ void bk_quad(const void *p)
 {
     const QuadCmd *q = p;
     const int w = q->w, h = q->h;
-    if (B.menu_fit && q->dr.l <= 2 && q->dr.t <= 2 &&
+    if (B.menu_fit && !q->blend && q->dr.l <= 2 && q->dr.t <= 2 &&
         q->dr.r >= B.rt_w - 2 && q->dr.b >= B.rt_h - 2)
-        frame_backdrop_seen = 1;   /* full-target blit already fills */
+        frame_backdrop_seen = 1;   /* opaque full-target blit already fills */
     glBindTexture(GL_TEXTURE_2D, rq_tex_name(q->tex));
 #if defined(__vita__)
     /* vitaGL's glTexSubImage2D writes in place while earlier draws of this frame are
@@ -1445,7 +1579,10 @@ static void apply_transforms(const DrawCmd *d)
         /* Front-end classification first; the lone-quad heuristic stays
          * as a fallback for paths that do not classify (dynvb). */
         int full = d->L.full_target || draw_is_full_target(d);
-        if (B.menu_fit && full)
+        /* Only an opaque textured backdrop counts as covering the
+         * sides: a transparent dim or untextured quad must not
+         * suppress the side fill. */
+        if (B.menu_fit && full && d->stage[0].tex && !d->blend)
             frame_backdrop_seen = 1;
         load_screen_ortho_mode(d->stage[0].tex && d->stage[0].magf == GL_NEAREST, full);
         return;
