@@ -55,9 +55,11 @@ typedef struct FrameParams {
                                    close together and are tappable. The 3D scene behind
                                    a pause menu still fills the whole screen (its draws
                                    use the full viewport); a full-target backdrop draw
-                                   fills it too, and bk_menu_fill extends the menu art
-                                   over any side the backdrop did not cover, so no
-                                   black borders remain. 0 everywhere else (gameplay
+                                   fills it too. On a standalone menu in a wide guest
+                                   mode the 640-authored art is centred in the target
+                                   and bk_menu_fill extends its edges over the sides
+                                   (replacing the guest's tiled wall repeat), so no
+                                   black borders or tiling remain. 0 everywhere else (gameplay
                                    HUD and the map computer included). */
     int menu_over_gameplay;     /* 1: the menu sits over the 3D scene (pause):
                                    its sides show the scene, never the side fill */

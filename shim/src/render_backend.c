@@ -40,6 +40,23 @@ static int menu_x, menu_y, menu_w, menu_h;
  * at present. */
 static int frame_backdrop_seen;
 static GLuint menu_fill_tex;
+
+/* Guest menu art is authored in a 640x480 window. In a wide guest mode
+ * (1068x480 on Ray's phone) the guest still submits that art anchored at
+ * x=0 and fills the exposed right side with a tiled wall texture, so the
+ * logo/panel sit left-of-centre. For a standalone menu, shift the
+ * non-full-target menu draws right by half the extra guest width: the
+ * 640-wide art window is then centred in the render target. Pause menus
+ * are excluded -- their HUD/scene draws share the pre-transformed path
+ * and their sides must keep showing the scene. The published touch
+ * transform adds the same shift, so taps stay on the drawn items. */
+static float menu_art_shift(void)
+{
+    if (!B.menu_fit || B.menu_over_gameplay || B.rt_w <= 0 || B.rt_h <= 0)
+        return 0.0f;
+    float art_w = (float)B.rt_h * 640.0f / 480.0f;
+    return (float)B.rt_w > art_w ? ((float)B.rt_w - art_w) * 0.5f : 0.0f;
+}
 static void fit_2d_rect(int vx, int vy, int vw, int vh, int *ox, int *oy, int *ow, int *oh);
 
 /* The menu transform snapshot the touch layer reads. bk_params runs on
@@ -59,7 +76,7 @@ static void publish_menu_transform(void)
         if (B.menu_fit && menu_w > 0 && menu_h > 0) {
             sx = (float)menu_w / (float)B.rt_w;
             sy = (float)menu_h / (float)B.rt_h;
-            ox = (float)menu_x;
+            ox = (float)menu_x + menu_art_shift() * sx;
             oy = (float)(B.fb_h - (menu_y + menu_h));
         } else {
             sx = (float)B.vp_w / (float)B.rt_w;
@@ -618,7 +635,13 @@ void bk_bars(const void *unused)
  * Queued once per present from render_present, which is also the reset
  * point for frame_backdrop_seen.
  *
- * Two failure modes from the first version are handled here:
+ * In a wide guest mode the sides hold the guest's tiled wall texture
+ * (non-uniform, so the uniform-side test alone would leave the grid):
+ * left/right are therefore always covered on a standalone wide menu,
+ * unless a lone opaque backdrop already filled the viewport. The
+ * mirrored edge strip replaces the tiling with a smooth continuation
+ * of the centred art. Two failure modes from the first version are
+ * handled here:
  *  - glCopyTexImage2D of an NPOT strip under gl4es/GLES2 silently left
  *    an incomplete texture, which sampled as pure white bands. The
  *    strip now goes through glReadPixels + glTexImage2D (the upload
@@ -743,13 +766,18 @@ void bk_menu_fill(const void *unused)
     int top_h = (B.vp_y + B.vp_h) - (art_y + art_h);
     if (left_w <= 0 && right_w <= 0 && bottom_h <= 0 && top_h <= 0)
         return;
-    /* Only uniform sides are filled; guest content already there (the
-     * wide-mode background and logo reach past the art window) stays. */
+    /* Wide standalone menus: the sides are the guest's tiled wall
+     * repeat, so cover them even though they are non-uniform. Narrower
+     * targets keep the old rule -- only uniform sides are filled, and
+     * guest content already there stays. */
+    int wide_menu = (int64_t)B.rt_w * 480 > (int64_t)B.rt_h * 640;
     int fill_left = left_w > 0 &&
-        !fill_side_has_content(B.vp_x, B.vp_y, art_x, B.vp_y + B.vp_h, 1);
+        (wide_menu ||
+         !fill_side_has_content(B.vp_x, B.vp_y, art_x, B.vp_y + B.vp_h, 1));
     int fill_right = right_w > 0 &&
-        !fill_side_has_content(art_x + art_w, B.vp_y, B.vp_x + B.vp_w,
-                               B.vp_y + B.vp_h, 1);
+        (wide_menu ||
+         !fill_side_has_content(art_x + art_w, B.vp_y, B.vp_x + B.vp_w,
+                                B.vp_y + B.vp_h, 1));
     int fill_bottom = bottom_h > 0 &&
         !fill_side_has_content(art_x, B.vp_y, art_x + art_w, art_y, 0);
     int fill_top = top_h > 0 &&
@@ -758,14 +786,15 @@ void bk_menu_fill(const void *unused)
     static int logged_key;
     int key = (B.fb_w << 8) ^ B.fb_h ^ (art_x << 4) ^ art_w ^
               (fill_left << 1) ^ (fill_right << 2) ^
-              (fill_bottom << 3) ^ (fill_top << 4);
+              (fill_bottom << 3) ^ (fill_top << 4) ^ (wide_menu << 5);
     if (key != logged_key) {
         logged_key = key;
         rt_log("menu fill: fb=%dx%d vp=%d,%d %dx%d art=%d,%d %dx%d "
-               "fill L%d R%d B%d T%d glerr=%u",
+               "fill L%d R%d B%d T%d wide=%d shift=%.1f glerr=%u",
                B.fb_w, B.fb_h, B.vp_x, B.vp_y, B.vp_w, B.vp_h,
                art_x, art_y, art_w, art_h,
                fill_left, fill_right, fill_bottom, fill_top,
+               wide_menu, (double)menu_art_shift(),
                (unsigned)glGetError());
     }
     if (!fill_left && !fill_right && !fill_bottom && !fill_top)
@@ -816,8 +845,9 @@ void bk_menu_fill(const void *unused)
         int sw = strip;
         if (sx + sw > B.fb_w) sw = B.fb_w - sx;
         if (sw > 0 && fill_upload_strip(sx, art_y, sw, art_h))
+            /* Overlap the art edge by a pixel: no pale seam column. */
             fill_quad((float)B.vp_x, (float)B.vp_y,
-                      (float)art_x, (float)(B.vp_y + B.vp_h),
+                      (float)(art_x + 1), (float)(B.vp_y + B.vp_h),
                       1, 0, 0, 1);
     }
     if (fill_right) {
@@ -826,7 +856,7 @@ void bk_menu_fill(const void *unused)
         int sw = strip;
         if (sx + sw > B.fb_w) sw = B.fb_w - sx;
         if (sw > 0 && fill_upload_strip(sx, art_y, sw, art_h))
-            fill_quad((float)(art_x + art_w), (float)B.vp_y,
+            fill_quad((float)(art_x + art_w - 1), (float)B.vp_y,
                       (float)(B.vp_x + B.vp_w), (float)(B.vp_y + B.vp_h),
                       1, 0, 0, 1);
     }
@@ -962,6 +992,27 @@ static int draw_is_full_target(const DrawCmd *d)
     return 1;
 }
 
+/* 1 when a draw's stage-0 UVs span more than one texture repeat: a
+ * single full-target quad can still be the guest's tiled wall (UVs
+ * running past 1), not a composed backdrop image. Client arrays only;
+ * buffer-object draws keep the old behaviour. */
+static int draw_uv_repeats(const DrawCmd *d)
+{
+    if (!d->A.uv[0] || d->A.vbo || d->nv == 0)
+        return 0;
+    int stride = d->A.stride > 0 ? d->A.stride : 8;
+    const char *base = (const char *)d->A.uv[0];
+    float min_u = 1e9f, max_u = -1e9f, min_v = 1e9f, max_v = -1e9f;
+    for (uint32_t i = 0; i < d->nv; i++) {
+        const float *uv = (const float *)(base + (size_t)i * (size_t)stride);
+        if (uv[0] < min_u) min_u = uv[0];
+        if (uv[0] > max_u) max_u = uv[0];
+        if (uv[1] < min_v) min_v = uv[1];
+        if (uv[1] > max_v) max_v = uv[1];
+    }
+    return max_u - min_u > 1.02f || max_v - min_v > 1.02f;
+}
+
 /* Orthographic projection over the whole render target in D3D pixel coordinates.
  * D3D samples pixel centers at integer coordinates, GL at +0.5, so the image is
  * moved by half a pixel. When the game image is scaled up, though, every window
@@ -994,15 +1045,20 @@ static void load_screen_ortho_mode(int texel_snap, int full)
      * blit/overlay paths and the published touch transform. */
     (void)texel_snap;
     double off = (ew != B.rt_w || eh != B.rt_h) ? 0.0 : 0.5;
+    /* Standalone wide menu: centre the 640-authored art window (see
+     * menu_art_shift). Full-target backdrop/dim draws stay unshifted
+     * and fill the viewport; bk_menu_fill covers tiled sides. */
+    double shift = full ? 0.0 : (double)menu_art_shift();
     static int logged_off_key;
-    int off_key = (B.rt_w << 16) ^ B.rt_h ^ (ew << 4) ^ eh ^ (off != 0.0);
+    int off_key = (B.rt_w << 16) ^ B.rt_h ^ (ew << 4) ^ eh ^ (off != 0.0) ^
+                  ((int)shift << 8) ^ (full << 1);
     if (off_key != logged_off_key) {
         logged_off_key = off_key;
-        rt_log("ortho: rt=%dx%d effvp=%dx%d off=%.3f menu_fit=%d full=%d",
-               B.rt_w, B.rt_h, ew, eh, off, B.menu_fit, full);
+        rt_log("ortho: rt=%dx%d effvp=%dx%d off=%.3f shift=%.1f menu_fit=%d full=%d",
+               B.rt_w, B.rt_h, ew, eh, off, shift, B.menu_fit, full);
     }
     float m[16];
-    ortho_matrix(-off, B.rt_w - off, B.rt_h - off, -off, 0.0, -1.0, m);
+    ortho_matrix(-shift - off, B.rt_w - shift - off, B.rt_h - off, -off, 0.0, -1.0, m);
     if (use_z_remap()) {
         c_depthrange(0.0f, 1.0f);
     } else {
@@ -1101,12 +1157,20 @@ void bk_quad(const void *p)
     }
     glDisable(GL_BLEND);
     load_screen_ortho(0);
-    /* A blit covers the whole render target (loading screens, video): never
-     * the fitted menu rect, even if one happened to be live. */
-    c_viewport(B.vp_x, B.vp_y, B.vp_w, B.vp_h);
-    float m[16];
-    ortho_matrix(0, B.rt_w, B.rt_h, 0, -1, 1, m);
-    c_load_matrix(GL_PROJECTION, m);
+    /* A whole-target blit (loading screens, video) never uses the fitted
+     * menu rect. A blit inside the 640-authored menu art window is menu
+     * art, though: keep load_screen_ortho's centred transform so it moves
+     * with the panel/text instead of staying anchored left. */
+    float art_w = B.rt_h > 0 ? (float)B.rt_h * 640.0f / 480.0f : 0.0f;
+    int menu_art_blit = menu_art_shift() > 0.0f && q->dr.l >= -2 &&
+                        (float)q->dr.r <= art_w + 2.0f && q->dr.t >= -2 &&
+                        q->dr.b <= B.rt_h + 2;
+    if (!menu_art_blit) {
+        c_viewport(B.vp_x, B.vp_y, B.vp_w, B.vp_h);
+        float m[16];
+        ortho_matrix(0, B.rt_w, B.rt_h, 0, -1, 1, m);
+        c_load_matrix(GL_PROJECTION, m);
+    }
     const Rect *sr = &q->sr, *dr = &q->dr;
     float u0 = (float)sr->l / (float)w, u1 = (float)sr->r / (float)w;
     float v0 = (float)sr->t / (float)h, v1 = (float)sr->b / (float)h;
@@ -1579,10 +1643,13 @@ static void apply_transforms(const DrawCmd *d)
         /* Front-end classification first; the lone-quad heuristic stays
          * as a fallback for paths that do not classify (dynvb). */
         int full = d->L.full_target || draw_is_full_target(d);
-        /* Only an opaque textured backdrop counts as covering the
-         * sides: a transparent dim or untextured quad must not
-         * suppress the side fill. */
-        if (B.menu_fit && full && d->stage[0].tex && !d->blend)
+        /* Only a lone opaque textured backdrop counts as covering the
+         * sides: a transparent dim, an untextured quad, or the guest's
+         * tiled wall background (full bounds, interior vertices) must
+         * not suppress the side fill that replaces the tiling. */
+        if (B.menu_fit && full && d->stage[0].tex && !d->blend &&
+            !frame_backdrop_seen && draw_is_full_target(d) &&
+            !draw_uv_repeats(d))
             frame_backdrop_seen = 1;
         load_screen_ortho_mode(d->stage[0].tex && d->stage[0].magf == GL_NEAREST, full);
         return;
