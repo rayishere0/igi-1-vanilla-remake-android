@@ -26,13 +26,20 @@ public class MainActivity extends SDLActivity {
 
     private void copyAssetFolder(String srcFolder, File destDir) {
         try {
+            try (InputStream in = getAssets().open(srcFolder)) {
+                copyInputStreamToFile(in, destDir);
+                return;
+            } catch (Exception isNotFile) {
+                // Directory
+            }
+
             String[] files = getAssets().list(srcFolder);
-            if (files == null || files.length == 0) {
-                copyAssetFile(srcFolder, destDir);
-            } else {
+            if (files != null && files.length > 0) {
                 if (!destDir.exists()) destDir.mkdirs();
                 for (String file : files) {
-                    copyAssetFolder(srcFolder + "/" + file, new File(destDir, file));
+                    String childSrc = srcFolder.isEmpty() ? file : srcFolder + "/" + file;
+                    File childDest = new File(destDir, file);
+                    copyAssetFolder(childSrc, childDest);
                 }
             }
         } catch (Exception e) {
@@ -40,11 +47,13 @@ public class MainActivity extends SDLActivity {
         }
     }
 
-    private void copyAssetFile(String srcPath, File destFile) {
+    private void copyInputStreamToFile(InputStream in, File destFile) {
         if (destFile.exists() && destFile.length() > 0) return;
-        try (InputStream in = getAssets().open(srcPath);
-             OutputStream out = new FileOutputStream(destFile)) {
-            byte[] buffer = new byte[8192];
+        if (destFile.getParentFile() != null && !destFile.getParentFile().exists()) {
+            destFile.getParentFile().mkdirs();
+        }
+        try (OutputStream out = new FileOutputStream(destFile)) {
+            byte[] buffer = new byte[16384];
             int read;
             while ((read = in.read(buffer)) != -1) {
                 out.write(buffer, 0, read);

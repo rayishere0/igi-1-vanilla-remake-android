@@ -2130,8 +2130,9 @@ static GLuint g_splash_tex = 0;
 static uint32_t g_splash_start_ms = 0;
 static int g_splash_done = 0;
 
-void bk_splash(void)
+void bk_splash(const void *unused)
 {
+    (void)unused;
     if (g_splash_done)
         return;
 
