@@ -386,7 +386,7 @@ int main(int argc, char **argv)
     snprintf(exe, sizeof(exe), "%s/IGI.exe", g_game_dir);
     uint32_t entry = load_exe(exe);
     tick_rate_init();
-    igi_menu_patch_init();   /* first run: add the Vita screen to the on-disk menus */
+    igi_menu_patch_init();   /* Cheats/Customise entries in, Vita entry out (on-disk menus) */
     igi_controls_init();
     rt_log("loaded %s, entry %08X, %u functions, %u imports", exe, entry, g_guest_func_count, g_guest_import_count);
 

@@ -2,13 +2,16 @@
  *
  * This mirrors tools/vita_menu/build_menu.py and tools/qvm/qvm.py in C: it
  * decodes a "LOOP" version-8 compiled menu script into a small node tree, adds
- * the Vita options screen (id 980) and the "Vita" entry, and re-encodes it. The
+ * the Cheats screen (id 979) and the Cheats/Customise Controls/Reset Controls
+ * entries, strips any legacy "Vita" entry/screen 980 an earlier build left,
+ * and re-encodes it. The
  * encoding reproduces qvm.py's _Encoder byte for byte (same identifier/string
  * table order with new entries appended, same sized opcodes), so the patched
  * file is identical to the one the Python tool produces. A parse failure or an
- * unexpected layout leaves the file untouched; the original is kept as
- * <file>.orig the first time, so a second run rebuilds from it and is a no-op
- * once the screen is present (idempotent), like igi_controls.c's backup_config.
+ * unexpected layout leaves the file untouched; the pre-patch bytes are kept as
+ * <file>.orig the first time. The live file is migrated in place and checked
+ * against the wanted end state first, so retail data, Vita-era data and
+ * current data all converge and a current file is never rewritten.
  *
  * The menu scripts use only a tiny declarative subset of the byte code: every
  * statement is a call Name(arg, ...) followed by POP; the program ends with
@@ -766,25 +769,28 @@ static uint8_t *script_build(Ctxp *x, const Script *s, uint32_t *outlen)
 
 /* ---- the menu edit (mirrors build_menu.py) ------------------------------- */
 
-/* The rows of the Vita screen, in order. kind 0 = list, 1 = toggle. */
-static const struct { int toggle; const char *key; const char *fn; } ROWS[] = {
-    { 0, "Aspect", "Aspect" },
-    { 0, "TouchAim", "TouchAim" },
-    { 1, "Buttons", "Buttons" },
-    { 0, "Rear", "Rear" },
-    { 1, "FrontTouch", "FrontTouch" },
-    { 0, "Sensitivity", "Sensitivity" },
-    { 1, "Overlay", "Overlay" },
-    { 1, "UpdateCheck", "UpdateCheck" },
+/* The Cheats rows, in order (all toggles). Their Get/Set scripts are the
+ * Cheat_* functions runtime/src/vita_menu.c registers; their titles come
+ * from the menu-text hook there, so no menusystem.res edit is needed. */
+static const struct { const char *key; const char *fn; } CHEAT_ROWS[] = {
+    { "Health", "Health" },
+    { "Ammo", "Ammo" },
+    { "NoReload", "NoReload" },
+    { "Weapons", "Weapons" },
 };
-#define N_ROWS ((int)(sizeof(ROWS) / sizeof(ROWS[0])))
-#define VITA_SCREEN 980
+#define N_CHEAT_ROWS ((int)(sizeof(CHEAT_ROWS) / sizeof(CHEAT_ROWS[0])))
+#define CHEATS_SCREEN 979
+/* Legacy: earlier builds added a "Vita" entry opening screen 980 (and a
+ * "Vita Settings" row inside Cheats). Ray removed that entry, so the patch
+ * now strips any such row and the screen itself from already-patched data
+ * instead of treating screen 980 as "already done". */
+#define LEGACY_VITA_SCREEN 980
 /* The menu VM drops the SET/MODIFY data script of the FIRST value widget on a
  * screen, so the screen opens with one throwaway off-screen widget that takes
- * that hit and the real rows (FIRST_WIDGET and up) all behave normally. Mirrors
- * build_menu.py's SACRIFICE_WIDGET / FIRST_WIDGET. */
-#define SACRIFICE_WIDGET 980
-#define FIRST_WIDGET 981
+ * that hit and the real rows (CHEAT_FIRST_WIDGET and up) all behave normally.
+ * Mirrors build_menu.py's CHEAT_SACRIFICE_WIDGET / CHEAT_FIRST_WIDGET. */
+#define CHEAT_SACRIFICE_WIDGET 970
+#define CHEAT_FIRST_WIDGET 971
 
 static Node *str_(Ctxp *x, const char *s) { return node_str(x, s); }
 static Node *int_(Ctxp *x, int64_t v) { return node_int(x, v); }
@@ -834,52 +840,39 @@ static Node *menutext(Ctxp *x, const char *internal, const char *key, const char
                      (Node *)NULL);
 }
 
-/* A label + widget row, matching build_menu.py's row(). title_key already has
- * the "Vita_" prefix. */
-static Node *row(Ctxp *x, int toggle, const char *title_key, const char *fn, int wid, int y)
+/* A label + ToggleBox row, matching build_menu.py's row() for a cheat.
+ * title_key already has the "Cheat_" prefix. */
+static Node *cheat_row(Ctxp *x, const char *title_key, const char *fn, int wid, int y)
 {
     Node *label = menutext(x, "", title_key, "font3.fnt", 2, "", "");
-    Node *widget;
-    if (toggle) {
-        widget = node_call(x, "Task_New",
-                           int_(x, wid), str_(x, "ToggleBox"), str_(x, ""),
-                           str_(x, afmt(x, "Vita_Get%s()", fn)),
-                           str_(x, afmt(x, "Vita_Set%s(this.isOn)", fn)), (Node *)NULL);
-    } else {
-        widget = node_call(x, "Task_New",
-                           int_(x, wid), str_(x, "ListBox"), str_(x, ""), str_(x, "slide"),
-                           str_(x, "font1.fnt"), int_(x, 150),
-                           str_(x, afmt(x, "Vita_Fill%s()", fn)),
-                           str_(x, afmt(x, "Vita_Get%s()", fn)),
-                           str_(x, ""),
-                           str_(x, afmt(x, "Vita_Set%s(this.nActiveID)", fn)), (Node *)NULL);
-    }
+    Node *widget = node_call(x, "Task_New",
+                             int_(x, wid), str_(x, "ToggleBox"), str_(x, ""),
+                             str_(x, afmt(x, "Cheat_Get%s()", fn)),
+                             str_(x, afmt(x, "Cheat_Set%s(this.isOn)", fn)), (Node *)NULL);
     Node *kids[2] = { label, widget };
     return menuframe(x, title_key, 95, y, 454, 25, 8, 40, 4, 1, kids, 2);
 }
 
 /* The screen's Set Data Script (the commit slot, arg index 10), run when the
  * screen is left with the TRUE transition (its OK button and On-Press-Escape):
- * call every row's Vita_Set with the widget's current value (a ListBox's
- * nActiveID / a ToggleBox's isOn, referenced by the widget id like the stock
- * "ListBox_951.nActiveID"), chained with && like the stock
- * "...RequestScreen(904, FALSE) && Game_UpdateVolume()". Vita_Set returns a
- * truthy value (runtime/src/vita_menu.c) so the && does not short-circuit, so
- * leaving the screen re-applies and persists every row even if a row's per-change
- * Modify script was skipped. It references only the real rows (FIRST_WIDGET and
- * up); referencing the cursed SACRIFICE_WIDGET here would abort the transition.
- * Mirrors build_menu.py commit_script(). */
+ * call every row's Cheat_Set with the widget's current value (a ToggleBox's
+ * isOn, referenced by the widget id like the stock "ToggleBox_951.isOn"),
+ * chained with && like the stock "...RequestScreen(904, FALSE) &&
+ * Game_UpdateVolume()". Cheat_Set returns a truthy value
+ * (runtime/src/vita_menu.c) so the && does not short-circuit, so leaving the
+ * screen re-applies and persists every row even if a row's own Set script was
+ * skipped. It references only the real rows (CHEAT_FIRST_WIDGET and up);
+ * referencing the cursed CHEAT_SACRIFICE_WIDGET here would abort the
+ * transition. Mirrors build_menu.py commit_script(). */
 static const char *commit_script(Ctxp *x)
 {
     char buf[512];
     size_t pos = 0;
-    int wid = FIRST_WIDGET;
-    for (int i = 0; i < N_ROWS; i++) {
+    int wid = CHEAT_FIRST_WIDGET;
+    for (int i = 0; i < N_CHEAT_ROWS; i++) {
         const char *sep = i ? " && " : "";
-        const char *widget = ROWS[i].toggle ? "ToggleBox" : "ListBox";
-        const char *member = ROWS[i].toggle ? "isOn" : "nActiveID";
-        int n = snprintf(buf + pos, sizeof(buf) - pos, "%sVita_Set%s(%s_%d.%s)",
-                         sep, ROWS[i].fn, widget, wid, member);
+        int n = snprintf(buf + pos, sizeof(buf) - pos, "%sCheat_Set%s(ToggleBox_%d.isOn)",
+                         sep, CHEAT_ROWS[i].fn, wid);
         if (n < 0 || (size_t)n >= sizeof(buf) - pos) {
             fail(x);
             return "";
@@ -895,42 +888,46 @@ static const char *commit_script(Ctxp *x)
     return s;
 }
 
-/* A throwaway off-screen ListBox (SACRIFICE_WIDGET) placed as the screen's first
- * value widget, so the VM's first-widget data-script drop lands on it and the
- * real rows keep working. A direct screen child at an off-screen position so it
- * is laid out absolutely (not stacked with the rows) and never drawn; its scripts
- * are empty. Mirrors build_menu.py sacrifice_frame(). */
+/* A throwaway off-screen ListBox (CHEAT_SACRIFICE_WIDGET) placed as the
+ * screen's first value widget, so the VM's first-widget data-script drop
+ * lands on it and the real rows keep working. A direct screen child at an
+ * off-screen position so it is laid out absolutely (not stacked with the
+ * rows) and never drawn; its scripts are empty. Mirrors build_menu.py
+ * sacrifice_frame(). */
 static Node *sacrifice_frame(Ctxp *x)
 {
     Node *widget = node_call(x, "Task_New",
-                             int_(x, SACRIFICE_WIDGET), str_(x, "ListBox"), str_(x, ""), str_(x, "slide"),
-                             str_(x, "font1.fnt"), int_(x, 150), str_(x, ""), str_(x, ""), str_(x, ""),
-                             str_(x, ""), (Node *)NULL);
+                             int_(x, CHEAT_SACRIFICE_WIDGET), str_(x, "ListBox"), str_(x, ""),
+                             str_(x, "slide"), str_(x, "font1.fnt"), int_(x, 150),
+                             str_(x, ""), str_(x, ""), str_(x, ""), str_(x, ""),
+                             (Node *)NULL);
     return menuframe(x, "", 900, 900, 10, 10, 0, 4, 4, 0, &widget, 1);
 }
 
-/* The MenuScreen 980 with every setting row (build_menu.py vita_screen()). */
-static Node *vita_screen(Ctxp *x, const char *commit_action)
+/* The Cheats MenuScreen 979 with the four cheat toggles
+ * (build_menu.py cheats_screen()). */
+static Node *cheats_screen(Ctxp *x, const char *commit_action)
 {
     Node *sacrifice = sacrifice_frame(x);
 
-    Node *tkid = menutext(x, "", "Vita Settings", "font3.fnt", 1, "", "");
+    Node *tkid = menutext(x, "", "Cheats", "font3.fnt", 1, "", "");
     Node *title = menuframe(x, "", 95, 161, 455, 26, 0, 4, 4, 0, &tkid, 1);
 
-    Node *rows[N_ROWS];
-    int y = 189, wid = FIRST_WIDGET;
-    for (int i = 0; i < N_ROWS; i++) {
-        rows[i] = row(x, ROWS[i].toggle, afmt(x, "Vita_%s", ROWS[i].key), ROWS[i].fn, wid, y);
+    Node *rows[N_CHEAT_ROWS];
+    int y = 189, wid = CHEAT_FIRST_WIDGET;
+    for (int i = 0; i < N_CHEAT_ROWS; i++) {
+        rows[i] = cheat_row(x, afmt(x, "Cheat_%s", CHEAT_ROWS[i].key),
+                            CHEAT_ROWS[i].fn, wid, y);
         y += 27;
         wid += 1;
     }
-    Node *rows_frame = menuframe(x, "", 95, 185, 455, 26, 1, 4, 2, 0, rows, N_ROWS);
+    Node *rows_frame = menuframe(x, "", 95, 185, 455, 26, 1, 4, 2, 0, rows, N_CHEAT_ROWS);
 
     Node *okkid = menutext(x, "", "OK", "font3.fnt", 2, commit_action, "menu_ok");
     Node *okcancel = menuframe(x, "OK/Cancel", 555, 400, 80, 80, 1, 4, 4, 0, &okkid, 1);
 
     Node *screen = node_call(x, "Task_New",
-                             int_(x, VITA_SCREEN), str_(x, "MenuScreen"), str_(x, "Vita Settings"),
+                             int_(x, CHEATS_SCREEN), str_(x, "MenuScreen"), str_(x, "Cheats"),
                              str_(x, "mainmenu.pic"), int_(x, 100), int_(x, 163), int_(x, 540),
                              int_(x, 470), str_(x, commit_action), str_(x, ""),
                              str_(x, commit_script(x)),
@@ -957,12 +954,45 @@ static int arg_is_int(const Node *n, int i, int64_t v)
     return n && i < n->nargs && n->args[i]->kind == N_INT && n->args[i]->ival == v;
 }
 
+static int is_screen(const Node *n, int sid)
+{
+    return node_is_call(n, "Task_New") && arg_is_int(n, 0, sid) &&
+           arg_is_str(n, 1, "MenuScreen");
+}
+
+static int is_menu_text(const Node *n)
+{
+    return node_is_call(n, "Task_New") && n->nargs > 1 && n->args[1]->kind == N_STR &&
+           (strcmp(n->args[1]->text, "MenuText") == 0 ||
+            strcmp(n->args[1]->text, "MenuTextConditional") == 0);
+}
+
+/* A leftover row from an earlier build: labelled/keyed "Vita" or
+ * "Vita Settings", or opening the legacy Vita screen 980 by either
+ * transition. MenuText args: 2 internal name, 3 text key, 6 click script
+ * (MenuTextConditional keeps the click at 6 in the layouts the port writes;
+ * the label checks catch the rest). */
+static int is_legacy_vita_entry(const Node *n)
+{
+    if (!is_menu_text(n))
+        return 0;
+    if (arg_is_str(n, 2, "Vita") || arg_is_str(n, 3, "Vita") ||
+        arg_is_str(n, 2, "Vita Settings") || arg_is_str(n, 3, "Vita Settings"))
+        return 1;
+    if (n->nargs > 6 && n->args[6]->kind == N_STR) {
+        const char *click = n->args[6]->text;
+        if (strstr(click, "RequestScreen(980") || strstr(click, "PushScreen(980"))
+            return 1;
+    }
+    return 0;
+}
+
 /* Walk every call in a tree looking for a MenuScreen Task_New with id == sid. */
 static const Node *find_screen(const Node *n, int sid)
 {
     if (!n || n->kind != N_CALL)
         return NULL;
-    if (node_is_call(n, "Task_New") && arg_is_int(n, 0, sid) && arg_is_str(n, 1, "MenuScreen"))
+    if (is_screen(n, sid))
         return n;
     for (int i = 0; i < n->nargs; i++) {
         const Node *r = find_screen(n->args[i], sid);
@@ -980,6 +1010,62 @@ static const Node *script_find_screen(const Script *s, int sid)
             return r;
     }
     return NULL;
+}
+
+/* Count legacy Vita entries anywhere in a tree. */
+static int count_legacy_vita(const Node *n)
+{
+    if (!n || n->kind != N_CALL)
+        return 0;
+    int total = is_legacy_vita_entry(n) ? 1 : 0;
+    for (int i = 0; i < n->nargs; i++)
+        total += count_legacy_vita(n->args[i]);
+    return total;
+}
+
+static int script_count_legacy_vita(const Script *s)
+{
+    int total = 0;
+    for (int i = 0; i < s->nstmts; i++)
+        total += count_legacy_vita(s->stmts[i]);
+    return total;
+}
+
+/* Drop arg i from a call, freeing the removed subtree's args arrays (node
+ * bodies stay in the arena). */
+static void node_remove_arg(Node *call, int i)
+{
+    node_free_args(call->args[i]);
+    for (int k = i + 1; k < call->nargs; k++)
+        call->args[k - 1] = call->args[k];
+    call->nargs--;
+}
+
+/* Remove every legacy Vita entry and the legacy Vita screen (980) from a
+ * tree, wherever an earlier build put them. Returns how many nodes went. */
+static int strip_legacy_vita(Node *n)
+{
+    if (!n || n->kind != N_CALL)
+        return 0;
+    int removed = 0;
+    for (int i = n->nargs - 1; i >= 0; i--) {
+        Node *kid = n->args[i];
+        if (is_legacy_vita_entry(kid) || is_screen(kid, LEGACY_VITA_SCREEN)) {
+            node_remove_arg(n, i);
+            removed++;
+        } else {
+            removed += strip_legacy_vita(kid);
+        }
+    }
+    return removed;
+}
+
+static int script_strip_legacy_vita(Script *s)
+{
+    int removed = 0;
+    for (int i = 0; i < s->nstmts; i++)
+        removed += strip_legacy_vita(s->stmts[i]);
+    return removed;
 }
 
 /* The top-level MenuManager call (build_menu.py manager_of()). */
@@ -1001,58 +1087,150 @@ static Node *rows_frame_of(const Node *screen)
         if (!node_is_call(a, "Task_New") || !arg_is_str(a, 1, "MenuFrame"))
             continue;
         int texts = 0;
-        for (int k = 0; k < a->nargs; k++) {
-            Node *kid = a->args[k];
-            if (node_is_call(kid, "Task_New") && kid->nargs > 1 && kid->args[1]->kind == N_STR &&
-                (strcmp(kid->args[1]->text, "MenuText") == 0 ||
-                 strcmp(kid->args[1]->text, "MenuTextConditional") == 0))
+        for (int k = 0; k < a->nargs; k++)
+            if (is_menu_text(a->args[k]))
                 texts++;
-        }
         if (texts >= 2)
             best = a;
     }
     return best;
 }
 
-/* Add a 'Vita' MenuText entry to a row frame if not already present (keyed on
- * the Click script at arg index 6), build_menu.py add_entry(). */
-static void add_entry(Ctxp *x, Node *rows_frame, const char *click)
+/* How many rows in a frame carry exactly this Click script (arg index 6). */
+static int count_entry(const Node *rows_frame, const char *click)
 {
+    int total = 0;
     for (int i = 0; i < rows_frame->nargs; i++) {
         Node *kid = rows_frame->args[i];
         if (node_is_call(kid, "Task_New") && kid->nargs > 6 && arg_is_str(kid, 6, click))
-            return;   /* already there */
+            total++;
     }
-    Node *entry = menutext(x, "Vita", "Vita", "font3.fnt", 2, click, "");
+    return total;
+}
+
+/* Add a MenuText entry to a row frame if not already present (keyed on the
+ * Click script at arg index 6), build_menu.py add_entry(). `label` is both
+ * the internal name and the text key; the menu-text hook
+ * (runtime/src/vita_menu.c) serves its text. Duplicate rows with the same
+ * click (left by a double-patched file) are collapsed to the first. */
+static void add_entry(Ctxp *x, Node *rows_frame, const char *label, const char *click)
+{
+    int seen = 0;
+    for (int i = rows_frame->nargs - 1; i >= 0; i--) {
+        Node *kid = rows_frame->args[i];
+        if (node_is_call(kid, "Task_New") && kid->nargs > 6 && arg_is_str(kid, 6, click)) {
+            if (seen)
+                node_remove_arg(rows_frame, i);
+            seen = 1;
+        }
+    }
+    if (seen)
+        return;
+    Node *entry = menutext(x, label, label, "font3.fnt", 2, click, "");
     node_add(x, rows_frame, entry);
 }
 
-/* Patch a parsed script. is_main selects the main-menu vs pause-menu wording.
+/* The entries each file must carry, mirroring build_menu.py:
+ *   mainmenu.qvm:   900 Main Menu -> Cheats; 904 Configuration -> Cheats,
+ *                   Customise Controls, Reset Controls; screen 979.
+ *   ingamemenu.qvm: 900 pause -> Cheats, Customise Controls, Reset
+ *                   Controls; screen 979.
+ * Customise_Open/Customise_Reset are the native functions vita_menu.c
+ * registers (no new screen: the customiser opens over the menu). */
+#define CHEATS_PUSH_CLICK    "MenuManager_PushScreen(979)\n"
+#define CHEATS_REQUEST_CLICK "MenuManager_RequestScreen(979, FALSE)"
+#define CUSTOMISE_CLICK      "Customise_Open()"
+#define RESET_CLICK          "Customise_Reset()"
+
+/* Is this parsed script already in the wanted end state? Used both to skip
+ * rewriting a good file on every launch and to verify a patched file
+ * before it replaces the live one. */
+static int script_is_current(const Script *s, int is_main)
+{
+    if (!script_find_screen(s, CHEATS_SCREEN))
+        return 0;
+    if (script_find_screen(s, LEGACY_VITA_SCREEN) || script_count_legacy_vita(s))
+        return 0;
+    if (is_main) {
+        const Node *main_screen = script_find_screen(s, 900);
+        const Node *conf = script_find_screen(s, 904);
+        if (!conf)
+            return 0;
+        const Node *conf_frame = rows_frame_of(conf);
+        if (!conf_frame || count_entry(conf_frame, CHEATS_REQUEST_CLICK) != 1 ||
+            count_entry(conf_frame, CUSTOMISE_CLICK) != 1 ||
+            count_entry(conf_frame, RESET_CLICK) != 1)
+            return 0;
+        if (main_screen) {
+            const Node *main_frame = rows_frame_of(main_screen);
+            if (!main_frame || count_entry(main_frame, CHEATS_PUSH_CLICK) != 1)
+                return 0;
+        }
+    } else {
+        const Node *pause = script_find_screen(s, 900);
+        if (!pause)
+            return 0;
+        const Node *frame = rows_frame_of(pause);
+        if (!frame || count_entry(frame, CHEATS_PUSH_CLICK) != 1 ||
+            count_entry(frame, CUSTOMISE_CLICK) != 1 ||
+            count_entry(frame, RESET_CLICK) != 1)
+            return 0;
+        /* Room for the added rows (build_menu.py pause heights). */
+        if (arg_is_int(pause, 7, 410) || arg_is_int(frame, 7, 200))
+            return 0;
+    }
+    return 1;
+}
+
+/* Patch a parsed script in place: strip the legacy Vita entry/screen, add
+ * the Cheats/Customise/Reset entries and the Cheats screen. Safe on retail
+ * data and on data patched by any earlier build (idempotent migration).
  * Returns 0 if the expected layout is absent (leave the file untouched). */
 static int patch_script(Ctxp *x, Script *s, int is_main)
 {
-    int opt_id = is_main ? 904 : 900;
-    const Node *opt = script_find_screen(s, opt_id);
-    if (!opt)
-        return 0;
-    Node *frame = rows_frame_of(opt);
-    if (!frame)
-        return 0;
     Node *mgr = script_manager(s);
     if (!mgr)
         return 0;
 
-    const char *entry_click = is_main ? afmt(x, "MenuManager_RequestScreen(%d, FALSE)", VITA_SCREEN)
-                                      : afmt(x, "MenuManager_PushScreen(%d)\n", VITA_SCREEN);
-    add_entry(x, frame, entry_click);
-
-    if (!script_find_screen(s, VITA_SCREEN)) {
-        const char *commit = is_main ? "MenuManager_RequestScreen(904, TRUE)"
-                                     : "MenuManager_PopScreen(TRUE)";
-        Node *screen = vita_screen(x, commit);
-        node_add(x, mgr, screen);
+    if (is_main) {
+        const Node *conf = script_find_screen(s, 904);
+        if (!conf)
+            return 0;
+        Node *conf_frame = rows_frame_of(conf);
+        if (!conf_frame)
+            return 0;
+        script_strip_legacy_vita(s);
+        const Node *main_screen = script_find_screen(s, 900);
+        if (main_screen) {
+            Node *main_frame = rows_frame_of(main_screen);
+            if (main_frame)
+                add_entry(x, main_frame, "Cheats", CHEATS_PUSH_CLICK);
+        }
+        add_entry(x, conf_frame, "Cheats", CHEATS_REQUEST_CLICK);
+        add_entry(x, conf_frame, "Customise Controls", CUSTOMISE_CLICK);
+        add_entry(x, conf_frame, "Reset Controls", RESET_CLICK);
+        if (!script_find_screen(s, CHEATS_SCREEN))
+            node_add(x, mgr, cheats_screen(x, "MenuManager_RequestScreen(904, TRUE)"));
+    } else {
+        const Node *pause = script_find_screen(s, 900);
+        if (!pause)
+            return 0;
+        Node *frame = rows_frame_of(pause);
+        if (!frame)
+            return 0;
+        script_strip_legacy_vita(s);
+        /* Room for the added rows (build_menu.py pause heights). */
+        if (arg_is_int(pause, 7, 410))
+            ((Node *)pause)->args[7]->ival = 450;
+        if (arg_is_int(frame, 7, 200))
+            frame->args[7]->ival = 250;
+        add_entry(x, frame, "Cheats", CHEATS_PUSH_CLICK);
+        add_entry(x, frame, "Customise Controls", CUSTOMISE_CLICK);
+        add_entry(x, frame, "Reset Controls", RESET_CLICK);
+        if (!script_find_screen(s, CHEATS_SCREEN))
+            node_add(x, mgr, cheats_screen(x, "MenuManager_PopScreen(TRUE)"));
     }
-    return !x->failed;
+    return !x->failed && script_is_current(s, is_main);
 }
 
 /* ---- file driver --------------------------------------------------------- */
@@ -1106,8 +1284,14 @@ static void script_dispose(Script *s)
     s->stmts = NULL;
 }
 
-/* Patch one menu file in place, keeping <file>.orig the first time, from its
- * unmodified original; idempotent once screen 980 is present. */
+/* Patch one menu file in place, keeping <file>.orig the first time.
+ *
+ * The LIVE file is patched (not rebuilt from .orig): earlier builds left
+ * data carrying a "Vita" entry and screen 980, and a .orig taken from such
+ * data would reintroduce them. patch_script() migrates any of those states
+ * -- retail, Vita-patched, Cheats-patched -- to the current menu and is a
+ * no-op on a file that is already current, so a good file is not rewritten
+ * on every launch. */
 static void patch_file(const char *name, int is_main)
 {
     char path[1200], orig[1216];
@@ -1116,38 +1300,10 @@ static void patch_file(const char *name, int is_main)
     if ((size_t)snprintf(orig, sizeof(orig), "%s.orig", path) >= sizeof(orig))
         return;
 
-    /* The live file: if it already carries the Vita screen the patch is done,
-     * so leave it (and its backup) untouched -- the menu file is written at most
-     * once, like igi_controls.c's backup_config, not on every launch. */
-    uint32_t live_len = 0;
-    uint8_t *live = read_file(path, &live_len);
-    if (!live)
-        return;   /* no such menu file */
-    {
-        Arena a0 = { 0 };
-        Ctxp x0 = { &a0, 0 };
-        Script s0;
-        int done_already = script_parse(&x0, live, live_len, &s0) && !x0.failed &&
-                           script_find_screen(&s0, VITA_SCREEN);
-        script_dispose(&s0);
-        arena_free(&a0);
-        if (done_already) {
-            free(live);
-            return;
-        }
-    }
-
-    /* Patch from the kept unmodified original if present, else the live file
-     * (first run); the live bytes become the backup below. */
     uint32_t len = 0;
-    uint8_t *blob = read_file(orig, &len);
-    int have_orig = blob != NULL;
-    if (!blob) {
-        blob = live;
-        len = live_len;
-        live = NULL;
-    }
-    free(live);
+    uint8_t *blob = read_file(path, &len);
+    if (!blob)
+        return;   /* no such menu file */
 
     Arena arena = { 0 };
     Ctxp x = { &arena, 0 };
@@ -1162,13 +1318,11 @@ static void patch_file(const char *name, int is_main)
         return;
     }
 
-    /* The source still carries the screen (a patched file with no .orig): keep
-     * it as-is and do not create a late backup. */
-    if (script_find_screen(&s, VITA_SCREEN)) {
+    if (script_is_current(&s, is_main)) {
         script_dispose(&s);
         arena_free(&arena);
         free(blob);
-        return;
+        return;   /* already carries Cheats/Customise and no Vita entry */
     }
 
     if (!patch_script(&x, &s, is_main) || x.failed) {
@@ -1177,6 +1331,27 @@ static void patch_file(const char *name, int is_main)
         arena_free(&arena);
         free(blob);
         return;
+    }
+
+    /* Prune legacy Vita strings from the seeded string table too, so the
+     * shipped bytes carry no Vita text at all. Safe: the encoder re-interns
+     * any string a surviving node still references. */
+    {
+        int keep = 0;
+        for (int i = 0; i < s.nstrs; i++) {
+            const char *text = s.strs[i];
+            int legacy = strcmp(text, "Vita") == 0 ||
+                         strcmp(text, "Vita Settings") == 0 ||
+                         strncmp(text, "Vita_", 5) == 0 ||
+                         strncmp(text, "Vita_Get", 8) == 0 ||
+                         strncmp(text, "Vita_Set", 8) == 0 ||
+                         strncmp(text, "Vita_Fill", 9) == 0 ||
+                         strstr(text, "RequestScreen(980") != NULL ||
+                         strstr(text, "PushScreen(980") != NULL;
+            if (!legacy)
+                s.strs[keep++] = s.strs[i];
+        }
+        s.nstrs = keep;
     }
 
     uint32_t outlen = 0;
@@ -1190,8 +1365,30 @@ static void patch_file(const char *name, int is_main)
         return;
     }
 
-    /* Keep the unmodified original the first time (from the live bytes we read). */
-    if (!have_orig && !write_file(orig, blob, len)) {
+    /* Verify the encoded bytes decode back to the wanted menu before they
+     * replace the live file. */
+    {
+        Arena a2 = { 0 };
+        Ctxp x2 = { &a2, 0 };
+        Script s2;
+        int ok = script_parse(&x2, out, outlen, &s2) && !x2.failed &&
+                 script_is_current(&s2, is_main);
+        script_dispose(&s2);
+        arena_free(&a2);
+        if (!ok) {
+            rt_log("menu patch: %s: patched menu failed verification, left untouched", name);
+            free(out);
+            free(blob);
+            return;
+        }
+    }
+
+    /* Keep the pre-patch bytes as <file>.orig the first time only; an
+     * existing backup (the retail original) is never overwritten. */
+    FILE *have_orig = fopen(orig, "rb");
+    if (have_orig) {
+        fclose(have_orig);
+    } else if (!write_file(orig, blob, len)) {
         rt_log("menu patch: %s: cannot write backup, left untouched", name);
         free(out);
         free(blob);
@@ -1202,7 +1399,7 @@ static void patch_file(const char *name, int is_main)
     if (!write_file(path, out, outlen))
         rt_log("menu patch: %s: cannot write patched menu", name);
     else
-        rt_log("menu patch: %s: added the Vita options screen", name);
+        rt_log("menu patch: %s: Cheats/Customise entries in, Vita entry out", name);
     free(out);
 }
 
