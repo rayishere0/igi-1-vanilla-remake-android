@@ -1615,6 +1615,13 @@ static void draw_standard_text(const char *s, float x, float baseline,
     glEnable(GL_TEXTURE_2D);
     glBindTexture(GL_TEXTURE_2D, overlay_font_tex);
     glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+#if defined(GL_RGB_SCALE)
+    glTexEnvi(GL_TEXTURE_ENV, GL_RGB_SCALE, 1);
+#endif
+#if defined(GL_ALPHA_SCALE)
+    glTexEnvi(GL_TEXTURE_ENV, GL_ALPHA_SCALE, 1);
+#endif
+    glClientActiveTexture(GL_TEXTURE0);
     glDisableClientState(GL_COLOR_ARRAY);
     glDisableClientState(GL_NORMAL_ARRAY);
     glEnableClientState(GL_VERTEX_ARRAY);
