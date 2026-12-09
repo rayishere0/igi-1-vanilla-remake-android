@@ -47,16 +47,23 @@
  *   = the record's clip size. Grant-missing-every-step handles mission
  *   reloads without inflating reserve (an owned weapon is never re-granted).
  *
- *   Invisibility -- TEMPORARILY INERT. The first version (6a77ed4c) wrote
- *   unverified offsets: player Human+0x2F4 bits 0x14000, player byte
- *   Human+0xCF6, and zeroed soldier Human+0xD04..0xD24. On device it crashed
- *   ~0.3-0.6 s after gameplay resumed with the cheat on, twice, same shape.
- *   No evidence in this repo supports those offsets (0x2F4 is the verified
- *   dead-flag word, 0xCF6 sits next to the verified dead byte 0xCF5, and
- *   0xD04..0xD24 may hold pointers the AI dereferences). All three writes
- *   are removed; the toggle now only logs a read-only snapshot of the
- *   candidate fields so a safe lever can be identified from device data
- *   instead of guessed. Guards WILL still see the player until then.
+ *   Invisibility -- puts the player on the soldiers' own side. The
+ *   detection scan (0x489750) registers a human as an enemy only when it is
+ *   on the other side and alive (same side + dead = fallen friend, anything
+ *   else is unregistered), and the AI event admission (0x450110) rejects
+ *   own-side records under filter bit 0x40, so gunfire/footstep noise from
+ *   the player is not heard either. Side is eTeam, the int at Human+252 --
+ *   script-writable in retail (Human ExportVars sub_460850 binds isDead to
+ *   Human+3317 and eTeam to Human+252). The applier reads the first live
+ *   soldier's eTeam through the same probe, saves the player's original
+ *   team, writes the soldier team while the cheat is on, and restores the
+ *   original on toggle-off. Cameras scan for the guards' side (0x4415C0),
+ *   so a live player on that side counts as their own. The first version
+ *   (6a77ed4c) instead wrote unverified offsets (Human+0x2F4 bits 0x14000,
+ *   byte Human+3318 -- the in-world/active byte, cleared only by the
+ *   deactivate handler 0x4609A0 which also removes the body from the
+ *   world's cubes -- and zeroed soldier Human+0xD04..0xD24) and crashed on
+ *   device twice; none of those writes remain.
  */
 #include "igi_cheats.h"
 
@@ -74,6 +81,7 @@
 #define HUMAN_MAX_HEALTH 0x258u   /* Human+600: maximum health, float (player 3.0) */
 #define HUMAN_DEAD_FLAG  0x2F4u   /* Human+756: bit 0x20000 set when Damage >= Max */
 #define HUMAN_DEAD_BYTE  0xCF5u   /* Human+3317: 1 once dead */
+#define HUMAN_TEAM       252u     /* Human+252: eTeam, int (script-writable) */
 #define HUMAN_CHILDREN   0x08u    /* Human+8: first child node */
 #define GUN_CLIP         0x144u   /* Gun+324: rounds in clip, int (-2 = unloaded) */
 #define GUN_RECORD       0x128u   /* Gun+296: weapon-type record pointer */
@@ -163,6 +171,19 @@ static int is_gun(uint32_t child)
     return 0;
 }
 
+/* ---- invisibility state -------------------------------------------------- */
+/* Soldier team seen through the probe (first live soldier while the cheat
+ * is on); the player's original team, saved before the swap so toggle-off
+ * restores it exactly. Reset when the player node changes (mission load). */
+static int32_t invis_soldier_team;
+static int invis_soldier_team_known;
+static int32_t invis_player_team_saved;
+static uint32_t invis_player_node;
+static int invis_applied;
+static int invis_waiting_logged;
+static int32_t invis_player_team_current;
+static int invis_player_team_seen;
+
 /* ---- the applier --------------------------------------------------------- */
 
 static void apply_cheats(Ctx *c, uint32_t sp, uint32_t player)
@@ -188,17 +209,45 @@ static void apply_cheats(Ctx *c, uint32_t sp, uint32_t player)
     }
 
     static int prev_invisibility;
-    extern int igi_invisibility_snapshot_logged;
+    if (player != invis_player_node) {
+        /* New mission / new player node: forget the previous swap. The old
+         * node is gone with the old mission, so nothing needs restoring. */
+        invis_player_node = player;
+        invis_applied = 0;
+        invis_soldier_team_known = 0;
+        invis_waiting_logged = 0;
+    }
     if (invisibility != prev_invisibility) {
-        rt_log("cheat: invisibility %s (inert: unsafe writes removed)",
-               invisibility ? "on" : "off");
-        if (invisibility)
-            rt_log("cheat: invisibility snapshot player=%08x flags2f4=%08x "
-                   "cf5=%u cf6=%u",
-                   player, RD32(player + HUMAN_DEAD_FLAG),
-                   RD8(player + HUMAN_DEAD_BYTE), RD8(player + 0xCF6u));
+        rt_log("cheat: invisibility %s", invisibility ? "on" : "off");
         prev_invisibility = invisibility;
-        igi_invisibility_snapshot_logged = 0;
+        if (!invisibility)
+            invis_soldier_team_known = 0;
+    }
+    if (!invis_applied) {
+        invis_player_team_current = (int32_t)RD32(player + HUMAN_TEAM);
+        invis_player_team_seen = 1;
+    }
+    if (invisibility) {
+        if (invis_soldier_team_known) {
+            if (!invis_applied) {
+                invis_player_team_saved = (int32_t)RD32(player + HUMAN_TEAM);
+                invis_applied = 1;
+                rt_log("cheat: invisibility applied player team %d -> %d "
+                       "(soldiers' side)",
+                       invis_player_team_saved, invis_soldier_team);
+            }
+            /* Refresh every step: a script may rewrite eTeam. */
+            WR32(player + HUMAN_TEAM, (uint32_t)invis_soldier_team);
+        } else if (!invis_waiting_logged) {
+            invis_waiting_logged = 1;
+            rt_log("cheat: invisibility waiting for first soldier team");
+        }
+    } else if (invis_applied) {
+        WR32(player + HUMAN_TEAM, (uint32_t)invis_player_team_saved);
+        invis_applied = 0;
+        invis_waiting_logged = 0;
+        rt_log("cheat: invisibility restored player team %d",
+               invis_player_team_saved);
     }
 
     if (health) {
@@ -285,26 +334,22 @@ static void apply_cheats(Ctx *c, uint32_t sp, uint32_t player)
     }
 }
 
-int igi_invisibility_snapshot_logged;
-
-static void apply_invisibility_to_soldier(Ctx *c, uint32_t soldier)
+static void note_soldier_team(uint32_t soldier)
 {
-    (void)c;
-    /* Read-only diagnostic: snapshot the first live soldier seen after the
-     * cheat is toggled on. The previous version zeroed +0xD04..+0xD24 here
-     * and crashed on device; nothing is written until these fields are
-     * identified. */
-    if (igi_invisibility_snapshot_logged ||
+    /* First live soldier while the cheat is on defines the side to join.
+     * Read-only on the soldier; the only write is to the player's eTeam. */
+    if (invis_soldier_team_known ||
         RD8(soldier + HUMAN_DEAD_BYTE) != 0u)
         return;
-    igi_invisibility_snapshot_logged = 1;
-    rt_log("cheat: invisibility snapshot soldier=%08x d04=%08x d08=%08x "
-           "d0c=%08x d10=%08x d14=%08x d18=%08x d1c=%08x d20=%08x d24=%08x",
-           soldier, RD32(soldier + 0xD04u), RD32(soldier + 0xD08u),
-           RD32(soldier + 0xD0Cu), RD32(soldier + 0xD10u),
-           RD32(soldier + 0xD14u), RD32(soldier + 0xD18u),
-           RD32(soldier + 0xD1Cu), RD32(soldier + 0xD20u),
-           RD32(soldier + 0xD24u));
+    /* Skip same-side soldiers (friendly patrols): joining their side would
+     * change nothing. The first other-side soldier defines the enemy side. */
+    if (invis_player_team_seen &&
+        (int32_t)RD32(soldier + HUMAN_TEAM) == invis_player_team_current)
+        return;
+    invis_soldier_team = (int32_t)RD32(soldier + HUMAN_TEAM);
+    invis_soldier_team_known = 1;
+    rt_log("cheat: invisibility soldier team %d (soldier=%08x)",
+           invis_soldier_team, soldier);
 }
 
 void igi_cheats_probe(Ctx *c, uint32_t func, uint32_t sp)
@@ -330,6 +375,6 @@ void igi_cheats_probe(Ctx *c, uint32_t func, uint32_t sp)
     if (is_player(node)) {
         apply_cheats(c, sp, node);
     } else if (invisibility) {
-        apply_invisibility_to_soldier(c, node);
+        note_soldier_team(node);
     }
 }
