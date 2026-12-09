@@ -905,7 +905,7 @@ static Node *sacrifice_frame(Ctxp *x)
     return menuframe(x, "", 900, 900, 10, 10, 0, 4, 4, 0, &widget, 1);
 }
 
-/* The Cheats MenuScreen 979 with the four cheat toggles
+/* The Cheats MenuScreen 979 with the cheat toggles
  * (build_menu.py cheats_screen()). */
 static Node *cheats_screen(Ctxp *x, const char *commit_action)
 {
@@ -1011,6 +1011,53 @@ static const Node *script_find_screen(const Script *s, int sid)
             return r;
     }
     return NULL;
+}
+
+
+/* Does any string arg in this tree equal val? Used to tell a current
+ * Cheats screen (every row present) from one written by an earlier build
+ * with fewer rows -- such a screen must be rebuilt, not kept, or new
+ * cheat rows never appear on existing installs. */
+static int node_has_str(const Node *n, const char *val)
+{
+    if (!n)
+        return 0;
+    if (n->kind == N_STR)
+        return strcmp(n->text, val) == 0;
+    if (n->kind != N_CALL)
+        return 0;
+    for (int i = 0; i < n->nargs; i++)
+        if (node_has_str(n->args[i], val))
+            return 1;
+    return 0;
+}
+
+static int cheats_screen_current(const Node *screen)
+{
+    if (!screen)
+        return 0;
+    for (int i = 0; i < N_CHEAT_ROWS; i++) {
+        char get_fn[64];
+        snprintf(get_fn, sizeof(get_fn), "Cheat_Get%s()", CHEAT_ROWS[i].fn);
+        if (!node_has_str(screen, get_fn))
+            return 0;
+    }
+    return 1;
+}
+
+/* Add the Cheats screen, replacing a stale one (fewer rows) in place. */
+static void ensure_cheats_screen(Ctxp *x, Node *mgr, const char *commit_action)
+{
+    for (int i = 0; i < mgr->nargs; i++) {
+        if (is_screen(mgr->args[i], CHEATS_SCREEN)) {
+            if (cheats_screen_current(mgr->args[i]))
+                return;
+            node_free_args(mgr->args[i]);
+            mgr->args[i] = cheats_screen(x, commit_action);
+            return;
+        }
+    }
+    node_add(x, mgr, cheats_screen(x, commit_action));
 }
 
 /* Count legacy Vita entries anywhere in a tree. */
@@ -1148,7 +1195,7 @@ static void add_entry(Ctxp *x, Node *rows_frame, const char *label, const char *
  * before it replaces the live one. */
 static int script_is_current(const Script *s, int is_main)
 {
-    if (!script_find_screen(s, CHEATS_SCREEN))
+    if (!cheats_screen_current(script_find_screen(s, CHEATS_SCREEN)))
         return 0;
     if (script_find_screen(s, LEGACY_VITA_SCREEN) || script_count_legacy_vita(s))
         return 0;
@@ -1210,8 +1257,7 @@ static int patch_script(Ctxp *x, Script *s, int is_main)
         add_entry(x, conf_frame, "Cheats", CHEATS_REQUEST_CLICK);
         add_entry(x, conf_frame, "Customise Controls", CUSTOMISE_CLICK);
         add_entry(x, conf_frame, "Reset Controls", RESET_CLICK);
-        if (!script_find_screen(s, CHEATS_SCREEN))
-            node_add(x, mgr, cheats_screen(x, "MenuManager_RequestScreen(904, TRUE)"));
+        ensure_cheats_screen(x, mgr, "MenuManager_RequestScreen(904, TRUE)");
     } else {
         const Node *pause = script_find_screen(s, 900);
         if (!pause)
@@ -1228,8 +1274,7 @@ static int patch_script(Ctxp *x, Script *s, int is_main)
         add_entry(x, frame, "Cheats", CHEATS_PUSH_CLICK);
         add_entry(x, frame, "Customise Controls", CUSTOMISE_CLICK);
         add_entry(x, frame, "Reset Controls", RESET_CLICK);
-        if (!script_find_screen(s, CHEATS_SCREEN))
-            node_add(x, mgr, cheats_screen(x, "MenuManager_PopScreen(TRUE)"));
+        ensure_cheats_screen(x, mgr, "MenuManager_PopScreen(TRUE)");
     }
     return !x->failed && script_is_current(s, is_main);
 }

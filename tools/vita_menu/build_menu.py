@@ -61,7 +61,7 @@ LEGACY_VITA_SCREEN = 980   # old Vita screen: stripped, never added
 # off-screen widget (CHEAT_SACRIFICE_WIDGET) that takes that hit; the real rows
 # start at CHEAT_FIRST_WIDGET and are all "non-first", so their scripts behave normally.
 CHEAT_SACRIFICE_WIDGET = 970
-CHEAT_FIRST_WIDGET = 971  # cheat rows 971-974
+CHEAT_FIRST_WIDGET = 971  # cheat rows 971-975
 
 # The Cheats rows (toggles only, and their script
 # functions are Cheat_* -- runtime/src/vita_menu.c registers them from the
@@ -172,7 +172,7 @@ def sacrifice_frame(sacrifice_widget=CHEAT_SACRIFICE_WIDGET):
 
 
 def cheats_screen(commit_action):
-    """The Cheats MenuScreen (id 979): the four cheat toggles."""
+    """The Cheats MenuScreen (id 979): the cheat toggles."""
     sacrifice = sacrifice_frame(CHEAT_SACRIFICE_WIDGET)
     title = menuframe("", 95, 161, 455, 26, 0, 4, 4, False,
                       menutext("Cheats", "", "font3.fnt", 1))
@@ -273,8 +273,8 @@ RESET_CLICK = "Customise_Reset()"
 
 def verify(script, is_main, where):
     """Assert the wanted end state; raise Error naming the first gap."""
-    if not screen_of(script, CHEATS_SCREEN):
-        raise Error("%s: Cheats screen %d missing after patch" % (where, CHEATS_SCREEN))
+    if not cheats_screen_current(screen_of(script, CHEATS_SCREEN)):
+        raise Error("%s: Cheats screen %d missing/stale after patch" % (where, CHEATS_SCREEN))
     if screen_of(script, LEGACY_VITA_SCREEN):
         raise Error("%s: legacy Vita screen %d still present" % (where, LEGACY_VITA_SCREEN))
     for st in script.statements:
@@ -327,6 +327,35 @@ def rows_frame_of(screen):
     return best
 
 
+
+def _node_has_str(call, val):
+    if isinstance(call, str):
+        return call == val
+    if not isinstance(call, qvm.Call):
+        return False
+    return any(_node_has_str(a, val) for a in call.args)
+
+
+def cheats_screen_current(screen):
+    """True if the Cheats screen carries every current row. A screen from
+    an earlier build with fewer rows must be rebuilt, not kept, or new
+    cheat rows never appear on existing installs (mirrors the C patcher)."""
+    if screen is None:
+        return False
+    return all(_node_has_str(screen, "Cheat_Get%s()" % fn)
+               for _kind, _key, fn, _en in CHEAT_ROWS)
+
+
+def ensure_cheats_screen(script, commit_action):
+    mgr = manager_of(script)
+    for i, a in enumerate(mgr.args):
+        if _is_screen(a, CHEATS_SCREEN):
+            if not cheats_screen_current(a):
+                mgr.args[i] = cheats_screen(commit_action)
+            return
+    mgr.args.append(cheats_screen(commit_action))
+
+
 def patch_main_menu(script):
     """mainmenu.qvm: screen 900 Main Menu & screen 904 Configuration -> add Cheats, Customise Controls
     and Reset Controls; append screen 979."""
@@ -340,10 +369,8 @@ def patch_main_menu(script):
     add_entry(rows_frame_of(conf), CHEATS_REQUEST_CLICK, "Cheats")
     add_entry(rows_frame_of(conf), CUSTOMISE_CLICK, "Customise Controls")
     add_entry(rows_frame_of(conf), RESET_CLICK, "Reset Controls")
-    mgr = manager_of(script)
-    if not screen_of(script, CHEATS_SCREEN):
-        # TRUE: commit the widgets on leaving, so a ToggleBox's Set runs.
-        mgr.args.append(cheats_screen("MenuManager_RequestScreen(904, TRUE)"))
+    # TRUE: commit the widgets on leaving, so a ToggleBox's Set runs.
+    ensure_cheats_screen(script, "MenuManager_RequestScreen(904, TRUE)")
 
 
 def patch_ingame_menu(script):
@@ -363,10 +390,8 @@ def patch_ingame_menu(script):
     add_entry(rows_frame, CHEATS_PUSH_CLICK, "Cheats")
     add_entry(rows_frame, CUSTOMISE_CLICK, "Customise Controls")
     add_entry(rows_frame, RESET_CLICK, "Reset Controls")
-    mgr = manager_of(script)
-    if not screen_of(script, CHEATS_SCREEN):
-        # TRUE: commit the widgets on leaving, so a ToggleBox's Set runs.
-        mgr.args.append(cheats_screen("MenuManager_PopScreen(TRUE)"))
+    # TRUE: commit the widgets on leaving, so a ToggleBox's Set runs.
+    ensure_cheats_screen(script, "MenuManager_PopScreen(TRUE)")
 
 
 # ---- .res helpers (row titles) ---------------------------------------------
