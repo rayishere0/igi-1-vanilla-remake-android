@@ -180,10 +180,18 @@ static void apply_cheats(Ctx *c, uint32_t sp, uint32_t player)
         prev_weapons = 0;
     }
 
+    static int prev_invisibility;
+    if (invisibility != prev_invisibility) {
+        rt_log("cheat: invisibility %s", invisibility ? "on" : "off");
+        prev_invisibility = invisibility;
+    }
     if (invisibility) {
         /* Set player stealth / invisibility flags and zero visibility factor */
         WR32(player + 0x2F4u, RD32(player + 0x2F4u) | 0x14000u);
         WR8(player + 0xCF6u, 0u);
+    } else {
+        /* Restore retail behaviour: clear only the bits set above. */
+        WR32(player + 0x2F4u, RD32(player + 0x2F4u) & ~0x14000u);
     }
 
     if (health) {
@@ -293,11 +301,16 @@ void igi_cheats_probe(Ctx *c, uint32_t func, uint32_t sp)
     uint32_t node;
     if (func != CHEAT_HUMAN_UPDATE)
         return;
-    /* Cheap gate first: with every cheat off there is nothing to do */
+    /* Cheap gate first: with every cheat off there is nothing to do --
+     * except the first player pass after invisibility is toggled off,
+     * which clears the player flags and logs the transition. */
+    static int invisibility_was_on;
+    int invisibility = vita_setting_get(VS_CHEAT_INVISIBILITY);
     if (!vita_setting_get(VS_CHEAT_HEALTH) && !vita_setting_get(VS_CHEAT_AMMO) &&
         !vita_setting_get(VS_CHEAT_NORELOAD) && !vita_setting_get(VS_CHEAT_WEAPONS) &&
-        !vita_setting_get(VS_CHEAT_INVISIBILITY))
+        !invisibility && !invisibility_was_on)
         return;
+    invisibility_was_on = invisibility;
 
     node = RD32(sp + 4u);
     if (!node)
