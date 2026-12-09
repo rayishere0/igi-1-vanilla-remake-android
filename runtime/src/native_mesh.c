@@ -26,6 +26,7 @@
  * Assumed (the guest data always satisfies it): the global vertex arrays do not
  * overlap the meshes, the object or the camera. */
 #include "native.h"
+#include "freecam.h"
 #include "recomp_gen.h"
 
 #if defined(__clang__)
@@ -285,6 +286,9 @@ static void geometry(Call *k, uint32_t mesh, double nearz, int type3)
 
 int rt_native_mesh_draw(Ctx *c, uint32_t esp, uint32_t ecx, uint32_t eax, uint64_t *ret)
 {
+    freecam_apply(1);   /* free-cam debug: override camera globals
+                           pre-transform (before NATIVE_ENTRY so the
+                           recompiled fallback sees it too) */
     NATIVE_ENTRY(FN_MESH_DRAW);
     Call k;
     const uint32_t S = esp - FRAME_SIZE;

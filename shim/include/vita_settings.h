@@ -34,6 +34,7 @@ typedef enum VitaSetting {
     VS_CHEAT_NORELOAD,    /* 0 off, 1 on */
     VS_CHEAT_WEAPONS,     /* 0 off, 1 on */
     VS_CHEAT_INVISIBILITY,/* 0 off, 1 on */
+    VS_CHEAT_FREECAM,     /* 0 off, 1 on (free-cam debug; shim/src/freecam.c) */
     VS_COUNT
 } VitaSetting;
 

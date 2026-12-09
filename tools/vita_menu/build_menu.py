@@ -61,7 +61,7 @@ LEGACY_VITA_SCREEN = 980   # old Vita screen: stripped, never added
 # off-screen widget (CHEAT_SACRIFICE_WIDGET) that takes that hit; the real rows
 # start at CHEAT_FIRST_WIDGET and are all "non-first", so their scripts behave normally.
 CHEAT_SACRIFICE_WIDGET = 970
-CHEAT_FIRST_WIDGET = 971  # cheat rows 971-975
+CHEAT_FIRST_WIDGET = 971  # cheat rows 971-976
 
 # The Cheats rows (toggles only, and their script
 # functions are Cheat_* -- runtime/src/vita_menu.c registers them from the
@@ -73,6 +73,7 @@ CHEAT_ROWS = [
     ("toggle", "NoReload",     "NoReload",     "Infinite ammo (no reload)"),
     ("toggle", "Weapons",      "Weapons",      "All weapons"),
     ("toggle", "Invisibility", "Invisibility", "Invisibility"),
+    ("toggle", "FreeCam",      "FreeCam",      "Free Cam"),
 ]
 
 CHEAT_TITLES = {
@@ -81,6 +82,7 @@ CHEAT_TITLES = {
     "NoReload":     {"english": "Infinite ammo (no reload)", "portuguese": "Muni\xe7\xE3o infinita (sem recarregar)"},
     "Weapons":      {"english": "All weapons",               "portuguese": "Todas as armas"},
     "Invisibility": {"english": "Invisibility",              "portuguese": "Invisibilidade"},
+    "FreeCam":      {"english": "Free Cam",                 "portuguese": "C\xe2mera livre"},
 }
 # The Cheats screen's own title (and its entry label on the Options screens);
 # kept as "Cheats" in every language.
