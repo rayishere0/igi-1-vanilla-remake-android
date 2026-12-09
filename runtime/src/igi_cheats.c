@@ -47,9 +47,16 @@
  *   = the record's clip size. Grant-missing-every-step handles mission
  *   reloads without inflating reserve (an owned weapon is never re-granted).
  *
- *   Invisibility -- when active, sets stealth/invisibility flags on the player
- *   and clears AI target pointers and alert states on guards every step so they
- *   never spot, target, or attack the player.
+ *   Invisibility -- TEMPORARILY INERT. The first version (6a77ed4c) wrote
+ *   unverified offsets: player Human+0x2F4 bits 0x14000, player byte
+ *   Human+0xCF6, and zeroed soldier Human+0xD04..0xD24. On device it crashed
+ *   ~0.3-0.6 s after gameplay resumed with the cheat on, twice, same shape.
+ *   No evidence in this repo supports those offsets (0x2F4 is the verified
+ *   dead-flag word, 0xCF6 sits next to the verified dead byte 0xCF5, and
+ *   0xD04..0xD24 may hold pointers the AI dereferences). All three writes
+ *   are removed; the toggle now only logs a read-only snapshot of the
+ *   candidate fields so a safe lever can be identified from device data
+ *   instead of guessed. Guards WILL still see the player until then.
  */
 #include "igi_cheats.h"
 
@@ -181,17 +188,17 @@ static void apply_cheats(Ctx *c, uint32_t sp, uint32_t player)
     }
 
     static int prev_invisibility;
+    extern int igi_invisibility_snapshot_logged;
     if (invisibility != prev_invisibility) {
-        rt_log("cheat: invisibility %s", invisibility ? "on" : "off");
+        rt_log("cheat: invisibility %s (inert: unsafe writes removed)",
+               invisibility ? "on" : "off");
+        if (invisibility)
+            rt_log("cheat: invisibility snapshot player=%08x flags2f4=%08x "
+                   "cf5=%u cf6=%u",
+                   player, RD32(player + HUMAN_DEAD_FLAG),
+                   RD8(player + HUMAN_DEAD_BYTE), RD8(player + 0xCF6u));
         prev_invisibility = invisibility;
-    }
-    if (invisibility) {
-        /* Set player stealth / invisibility flags and zero visibility factor */
-        WR32(player + 0x2F4u, RD32(player + 0x2F4u) | 0x14000u);
-        WR8(player + 0xCF6u, 0u);
-    } else {
-        /* Restore retail behaviour: clear only the bits set above. */
-        WR32(player + 0x2F4u, RD32(player + 0x2F4u) & ~0x14000u);
+        igi_invisibility_snapshot_logged = 0;
     }
 
     if (health) {
@@ -278,22 +285,26 @@ static void apply_cheats(Ctx *c, uint32_t sp, uint32_t player)
     }
 }
 
+int igi_invisibility_snapshot_logged;
+
 static void apply_invisibility_to_soldier(Ctx *c, uint32_t soldier)
 {
     (void)c;
-    /* Don't modify dead soldiers */
-    if (RD8(soldier + HUMAN_DEAD_BYTE) != 0u)
+    /* Read-only diagnostic: snapshot the first live soldier seen after the
+     * cheat is toggled on. The previous version zeroed +0xD04..+0xD24 here
+     * and crashed on device; nothing is written until these fields are
+     * identified. */
+    if (igi_invisibility_snapshot_logged ||
+        RD8(soldier + HUMAN_DEAD_BYTE) != 0u)
         return;
-
-    /* Clear target pointers, spotted flags, and alert levels so guards never see/target the player */
-    WR32(soldier + 0xD04u, 0u);
-    WR32(soldier + 0xD08u, 0u);
-    WR32(soldier + 0xD0Cu, 0u);
-    WR32(soldier + 0xD10u, 0u);
-    WR32(soldier + 0xD18u, 0u);
-    WR32(soldier + 0xD1Cu, 0u);
-    WR32(soldier + 0xD20u, 0u);
-    WR32(soldier + 0xD24u, 0u);
+    igi_invisibility_snapshot_logged = 1;
+    rt_log("cheat: invisibility snapshot soldier=%08x d04=%08x d08=%08x "
+           "d0c=%08x d10=%08x d14=%08x d18=%08x d1c=%08x d20=%08x d24=%08x",
+           soldier, RD32(soldier + 0xD04u), RD32(soldier + 0xD08u),
+           RD32(soldier + 0xD0Cu), RD32(soldier + 0xD10u),
+           RD32(soldier + 0xD14u), RD32(soldier + 0xD18u),
+           RD32(soldier + 0xD1Cu), RD32(soldier + 0xD20u),
+           RD32(soldier + 0xD24u));
 }
 
 void igi_cheats_probe(Ctx *c, uint32_t func, uint32_t sp)
@@ -303,7 +314,7 @@ void igi_cheats_probe(Ctx *c, uint32_t func, uint32_t sp)
         return;
     /* Cheap gate first: with every cheat off there is nothing to do --
      * except the first player pass after invisibility is toggled off,
-     * which clears the player flags and logs the transition. */
+     * which logs the transition. */
     static int invisibility_was_on;
     int invisibility = vita_setting_get(VS_CHEAT_INVISIBILITY);
     if (!vita_setting_get(VS_CHEAT_HEALTH) && !vita_setting_get(VS_CHEAT_AMMO) &&
@@ -318,7 +329,7 @@ void igi_cheats_probe(Ctx *c, uint32_t func, uint32_t sp)
 
     if (is_player(node)) {
         apply_cheats(c, sp, node);
-    } else if (vita_setting_get(VS_CHEAT_INVISIBILITY)) {
+    } else if (invisibility) {
         apply_invisibility_to_soldier(c, node);
     }
 }
