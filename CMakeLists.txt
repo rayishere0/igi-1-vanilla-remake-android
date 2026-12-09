@@ -62,8 +62,8 @@ if(ANDROID)
             "(https://github.com/ptitSeb/gl4es/archive/8b1a3da5d2331d0f88b70be25963182d46eed857.tar.gz) "
             "and extract it to ${IGI_GL4ES_DIR} (see ANDROID_PLAN.md).")
     endif()
-    if(NOT ANDROID_ABI STREQUAL "arm64-v8a")
-        message(WARNING "Android ABI is ${ANDROID_ABI}; this port targets arm64-v8a only")
+    if(NOT ANDROID_ABI STREQUAL "arm64-v8a" AND NOT ANDROID_ABI STREQUAL "armeabi-v7a")
+        message(WARNING "Android ABI is ${ANDROID_ABI}; this port targets arm64-v8a and armeabi-v7a")
     endif()
 endif()
 
@@ -120,6 +120,12 @@ endif()
 target_include_directories(${IGI_TARGET} PRIVATE runtime/include shim/include "${GEN_DIR}")
 target_compile_options(${IGI_TARGET} PRIVATE -Wall -Wextra -fwrapv -fno-strict-aliasing -fsigned-char)
 target_compile_definitions(${IGI_TARGET} PRIVATE IGI_PORT_VERSION="${IGI_PORT_VERSION}")
+if(ANDROID AND ANDROID_ABI STREQUAL "armeabi-v7a")
+    # NEON paths in recomp.h/native code are guarded, but enable them: every
+    # armeabi-v7a device with OpenGL ES 3 (required by the manifest) has NEON.
+    target_compile_options(igi_recomp PRIVATE -mfpu=neon)
+    target_compile_options(${IGI_TARGET} PRIVATE -mfpu=neon)
+endif()
 # Sampling profiler (runtime/src/profile.c): hooks in the generated code and a
 # sampling thread; writes profile.txt / igi_profile.txt. No cost when OFF.
 option(IGI_PROFILE "Build with the sampling profiler" OFF)
