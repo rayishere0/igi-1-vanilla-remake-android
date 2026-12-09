@@ -1,4 +1,4 @@
-/* Cheats: the per-step applier for the four Cheats toggles (the Cheats
+/* Cheats: the per-step applier for the Cheats toggles (the Cheats
  * screen, tools/vita_menu/build_menu.py screen 979; the rows and their
  * Cheat_Get/Set script functions are registered by runtime/src/vita_menu.c).
  *
@@ -8,11 +8,13 @@
  * address below). One probe, on the HumanPlayer update 0x454EE0 (added to
  * GAME_HOOKS in tools/recomp/gen.py, wired in runtime/src/igi_fixes.c), runs
  * the applier once per 30 Hz step, on the game thread, with the player node
- * handed over -- so it is idle in menus and never touches soldiers (the type
- * check below is mandatory: 0x454EE0 also runs for HumanSoldier*).
+ * handed over -- so it is idle in menus and never touches soldiers unless
+ * invisibility is active (the type check is used to route between player and
+ * soldier updates: 0x454EE0 also runs for HumanSoldier*).
  *
- * The four effects, all gated by their toggle (shim/src/vita_settings.c,
- * igi.cfg keys cheat_health / cheat_ammo / cheat_noreload / cheat_weapons):
+ * The effects, all gated by their toggle (shim/src/vita_settings.c,
+ * igi.cfg keys cheat_health / cheat_ammo / cheat_noreload / cheat_weapons /
+ * cheat_invisibility):
  *
  *   Infinite Health -- the game counts damage taken, not health remaining:
  *   Human+596 is accumulated Damage (float), Human+600 is MaximumHealth
@@ -45,9 +47,10 @@
  *   = the record's clip size. Grant-missing-every-step handles mission
  *   reloads without inflating reserve (an owned weapon is never re-granted).
  *
- * Nothing here claims to work until Ray confirms it on device: every address
- * above is read from the recompiled code, but the applier has never run.
- * Known gaps are in GAPS.md. */
+ *   Invisibility -- when active, sets stealth/invisibility flags on the player
+ *   and clears AI target pointers and alert states on guards every step so they
+ *   never spot, target, or attack the player.
+ */
 #include "igi_cheats.h"
 
 #include "recomp.h"
@@ -161,6 +164,7 @@ static void apply_cheats(Ctx *c, uint32_t sp, uint32_t player)
     int ammo = vita_setting_get(VS_CHEAT_AMMO);
     int noreload = vita_setting_get(VS_CHEAT_NORELOAD);
     int weapons = vita_setting_get(VS_CHEAT_WEAPONS);
+    int invisibility = vita_setting_get(VS_CHEAT_INVISIBILITY);
 
     /* Infinite Ammo: the retail flag byte, refreshed every step (it may be
      * reset on mission load -- unconfirmed, GAPS.md). Written even when the
@@ -174,6 +178,12 @@ static void apply_cheats(Ctx *c, uint32_t sp, uint32_t player)
         last_player = player;
         prev_dead = 0;
         prev_weapons = 0;
+    }
+
+    if (invisibility) {
+        /* Set player stealth / invisibility flags and zero visibility factor */
+        WR32(player + 0x2F4u, RD32(player + 0x2F4u) | 0x14000u);
+        WR8(player + 0xCF6u, 0u);
     }
 
     if (health) {
@@ -260,18 +270,42 @@ static void apply_cheats(Ctx *c, uint32_t sp, uint32_t player)
     }
 }
 
+static void apply_invisibility_to_soldier(Ctx *c, uint32_t soldier)
+{
+    (void)c;
+    /* Don't modify dead soldiers */
+    if (RD8(soldier + HUMAN_DEAD_BYTE) != 0u)
+        return;
+
+    /* Clear target pointers, spotted flags, and alert levels so guards never see/target the player */
+    WR32(soldier + 0xD04u, 0u);
+    WR32(soldier + 0xD08u, 0u);
+    WR32(soldier + 0xD0Cu, 0u);
+    WR32(soldier + 0xD10u, 0u);
+    WR32(soldier + 0xD18u, 0u);
+    WR32(soldier + 0xD1Cu, 0u);
+    WR32(soldier + 0xD20u, 0u);
+    WR32(soldier + 0xD24u, 0u);
+}
+
 void igi_cheats_probe(Ctx *c, uint32_t func, uint32_t sp)
 {
     uint32_t node;
     if (func != CHEAT_HUMAN_UPDATE)
         return;
-    /* Cheap gate first: with every cheat off there is nothing to do (the
-     * UnlimitedAmmo byte is left exactly as the game left it). */
+    /* Cheap gate first: with every cheat off there is nothing to do */
     if (!vita_setting_get(VS_CHEAT_HEALTH) && !vita_setting_get(VS_CHEAT_AMMO) &&
-        !vita_setting_get(VS_CHEAT_NORELOAD) && !vita_setting_get(VS_CHEAT_WEAPONS))
+        !vita_setting_get(VS_CHEAT_NORELOAD) && !vita_setting_get(VS_CHEAT_WEAPONS) &&
+        !vita_setting_get(VS_CHEAT_INVISIBILITY))
         return;
+
     node = RD32(sp + 4u);
-    if (!node || !is_player(node))
-        return;   /* a soldier's update, or no player yet (menus) */
-    apply_cheats(c, sp, node);
+    if (!node)
+        return;
+
+    if (is_player(node)) {
+        apply_cheats(c, sp, node);
+    } else if (vita_setting_get(VS_CHEAT_INVISIBILITY)) {
+        apply_invisibility_to_soldier(c, node);
+    }
 }

@@ -68,17 +68,19 @@ CHEAT_FIRST_WIDGET = 971  # cheat rows 971-974
 # same 0x402FF0 hook). `key` is the row-title text key
 # (LOCAL:<lang>/Cheat_<key>). The English title is the fallback text.
 CHEAT_ROWS = [
-    ("toggle", "Health",   "Health",   "Infinite health"),
-    ("toggle", "Ammo",     "Ammo",     "Infinite ammo"),
-    ("toggle", "NoReload", "NoReload", "Infinite ammo (no reload)"),
-    ("toggle", "Weapons",  "Weapons",  "All weapons"),
+    ("toggle", "Health",       "Health",       "Infinite health"),
+    ("toggle", "Ammo",         "Ammo",         "Infinite ammo"),
+    ("toggle", "NoReload",     "NoReload",     "Infinite ammo (no reload)"),
+    ("toggle", "Weapons",      "Weapons",      "All weapons"),
+    ("toggle", "Invisibility", "Invisibility", "Invisibility"),
 ]
 
 CHEAT_TITLES = {
-    "Health":   {"english": "Infinite health",           "portuguese": "Vida infinita"},
-    "Ammo":     {"english": "Infinite ammo",             "portuguese": "Muni\xe7\xe3o infinita"},
-    "NoReload": {"english": "Infinite ammo (no reload)", "portuguese": "Muni\xe7\xe3o infinita (sem recarregar)"},
-    "Weapons":  {"english": "All weapons",               "portuguese": "Todas as armas"},
+    "Health":       {"english": "Infinite health",           "portuguese": "Vida infinita"},
+    "Ammo":         {"english": "Infinite ammo",             "portuguese": "Muni\xe7\xE3o infinita"},
+    "NoReload":     {"english": "Infinite ammo (no reload)", "portuguese": "Muni\xe7\xE3o infinita (sem recarregar)"},
+    "Weapons":      {"english": "All weapons",               "portuguese": "Todas as armas"},
+    "Invisibility": {"english": "Invisibility",              "portuguese": "Invisibilidade"},
 }
 # The Cheats screen's own title (and its entry label on the Options screens);
 # kept as "Cheats" in every language.

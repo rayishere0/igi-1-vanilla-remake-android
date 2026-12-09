@@ -777,6 +777,7 @@ static const struct { const char *key; const char *fn; } CHEAT_ROWS[] = {
     { "Ammo", "Ammo" },
     { "NoReload", "NoReload" },
     { "Weapons", "Weapons" },
+    { "Invisibility", "Invisibility" },
 };
 #define N_CHEAT_ROWS ((int)(sizeof(CHEAT_ROWS) / sizeof(CHEAT_ROWS[0])))
 #define CHEATS_SCREEN 979

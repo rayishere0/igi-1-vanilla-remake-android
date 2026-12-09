@@ -33,6 +33,7 @@ typedef enum VitaSetting {
     VS_CHEAT_AMMO,        /* 0 off, 1 on */
     VS_CHEAT_NORELOAD,    /* 0 off, 1 on */
     VS_CHEAT_WEAPONS,     /* 0 off, 1 on */
+    VS_CHEAT_INVISIBILITY,/* 0 off, 1 on */
     VS_COUNT
 } VitaSetting;
 

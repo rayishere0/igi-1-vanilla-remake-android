@@ -8,9 +8,9 @@
         android:name="android.hardware.touchscreen"
         android:required="true" />
 
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.VIBRATE" />
-    <!-- No storage permissions: the game folder is picked through the
-         system folder picker (SAF) and copied into app-specific storage. -->
 
     <application
         android:label="Project I.G.I."
@@ -19,7 +19,7 @@
         android:theme="@style/AppTheme"
         android:hardwareAccelerated="true" >
 
-        <!-- Launcher: picks/validates the game folder, then starts the game. -->
+        <!-- Launcher: downloads game data from Google Drive on first open and starts the game. -->
         <activity
             android:name="com.ray.igi.GameFolderActivity"
             android:label="Project I.G.I."
@@ -30,9 +30,6 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
-            <meta-data
-                android:name="android.app.shortcuts"
-                android:resource="@xml/shortcuts" />
         </activity>
 
         <activity
