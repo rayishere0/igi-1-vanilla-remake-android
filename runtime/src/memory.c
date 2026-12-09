@@ -25,8 +25,17 @@ void mem_init(void)
     }
     memset(g_mem, 0, GUEST_HEAP_BASE);
 #else
+#if defined(__LP64__)
     g_guest_mem_size = 0x40000000u;   /* 1 GiB, committed lazily by the OS */
-    void *p = mmap(NULL, 0x100000000ull, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    const size_t reserve = 0x100000000ull;   /* whole 32-bit guest space */
+#else
+    /* 32-bit host (armeabi-v7a): the whole 4 GiB guest space cannot be
+     * reserved, so reserve only the usable window. 256 MiB total leaves a
+     * 224 MiB guest heap, above the Vita build's proven 128 MiB. */
+    g_guest_mem_size = 0x10000000u;
+    const size_t reserve = g_guest_mem_size;
+#endif
+    void *p = mmap(NULL, reserve, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (p == MAP_FAILED) {
         perror("mmap guest space");
         exit(1);
