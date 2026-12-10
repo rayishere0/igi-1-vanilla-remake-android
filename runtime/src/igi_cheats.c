@@ -78,6 +78,7 @@
 #include "runtime.h"
 #include "vita_settings.h"
 
+#include <stdio.h>
 #include <string.h>
 
 /* ---- the probe: the HumanPlayer/HumanSoldier* update ------------------- */
@@ -130,6 +131,20 @@ static int is_player(uint32_t node)
     if (!player_type || player_type == 0xFFFFu)
         player_type = task_type("HumanPlayer");
     return player_type != 0xFFFFu && RD16(node + 0x1Cu) == player_type;
+}
+
+/* Name of a task type id from the TASK_TYPES table, or "?" if the entry
+ * does not hold a readable name pointer. */
+static const char *type_name(uint32_t type)
+{
+    uint32_t e, n;
+    if (type >= TASK_TYPE_COUNT)
+        return "?";
+    e = TASK_TYPES + type * 0x30u;
+    n = RD32(e);
+    if (!RD8(e + 0x25u) || n < GUEST_IMAGE_BASE || n >= g_guest_mem_size)
+        return "?";
+    return (const char *)g_mem + n;
 }
 
 static int is_soldier(uint32_t node)
@@ -205,6 +220,12 @@ static int invis_player_team_seen;
 static unsigned invis_steps;        /* player steps while on (diagnostics) */
 static unsigned invis_writes;       /* eTeam writes applied */
 static int invis_fight_logged;      /* script-fighting warning sent */
+static unsigned invis_wait_steps;   /* player steps waiting for a soldier */
+static unsigned census_nodes, census_players, census_soldiers, census_others;
+static int32_t census_teams[8];     /* distinct non-player eTeam values */
+static int census_n_teams;
+static uint32_t census_types[8];    /* first-seen non-player type ids */
+static int census_n_types;
 
 /* ---- the applier --------------------------------------------------------- */
 
@@ -242,11 +263,13 @@ static void apply_cheats(Ctx *c, uint32_t sp, uint32_t player)
         invis_steps = 0;
         invis_writes = 0;
         invis_fight_logged = 0;
+        invis_wait_steps = 0;
         prev_invisibility = 0;
     }
     if (invisibility != prev_invisibility) {
         rt_log("cheat: invisibility %s", invisibility ? "on" : "off");
         prev_invisibility = invisibility;
+        invis_wait_steps = 0;
         if (!invisibility)
             invis_soldier_team_known = 0;
     }
@@ -294,10 +317,53 @@ static void apply_cheats(Ctx *c, uint32_t sp, uint32_t player)
                        (int32_t)RD32(player + HUMAN_TEAM),
                        invis_soldier_team, invis_player_team_saved,
                        invis_writes);
-        } else if (!invis_waiting_logged) {
-            invis_waiting_logged = 1;
-            rt_log("cheat: invisibility waiting for first soldier team "
-                   "(player team %d)", invis_player_team_current);
+        } else {
+            if (!invis_waiting_logged) {
+                invis_waiting_logged = 1;
+                rt_log("cheat: invisibility waiting for first soldier team "
+                       "(player team %d)", invis_player_team_current);
+            }
+            invis_wait_steps++;
+            if (invis_wait_steps % 30u == 0u) {
+                /* Census of what the probe actually saw while waiting:
+                 * nodes=players only means soldier updates never reach
+                 * this probe; soldiers>0 with teams equal to the player's
+                 * means the eTeam offset/classification is wrong. */
+                char teams[96], types[192];
+                int off = 0;
+                teams[0] = '\0';
+                for (int i = 0; i < census_n_teams && off < 80; i++)
+                    off += snprintf(teams + off, sizeof(teams) - off,
+                                    "%s%d", i ? "," : "", census_teams[i]);
+                off = 0;
+                types[0] = '\0';
+                for (int i = 0; i < census_n_types && off < 160; i++)
+                    off += snprintf(types + off, sizeof(types) - off,
+                                    "%s%u:%s", i ? "," : "",
+                                    census_types[i],
+                                    type_name(census_types[i]));
+                rt_log("cheat: invisibility census nodes=%u players=%u "
+                       "soldiers=%u others=%u teams=[%s] types=[%s]",
+                       census_nodes, census_players, census_soldiers,
+                       census_others, teams, types);
+                census_nodes = census_players = 0;
+                census_soldiers = census_others = 0;
+                census_n_teams = 0;
+            }
+            if (invis_wait_steps >= 90u) {
+                /* No differing soldier team seen in 3 s: soldier updates
+                 * may never reach this probe (it is the HumanPlayer
+                 * update), so discovery cannot be a hard requirement.
+                 * Retail sides are small ints with the player on 0 and
+                 * guards on the next side; assume that side rather than
+                 * staying visible forever. The census line above shows
+                 * what was actually seen if this assumption is wrong. */
+                invis_soldier_team = invis_player_team_current + 1;
+                invis_soldier_team_known = 1;
+                rt_log("cheat: invisibility no soldier node seen, "
+                       "assuming soldiers' side team %d",
+                       invis_soldier_team);
+            }
         }
     } else if (invis_applied) {
         WR32(player + HUMAN_TEAM, (uint32_t)invis_player_team_saved);
@@ -406,12 +472,18 @@ static void note_soldier_team(uint32_t soldier)
         return;
     /* Skip same-side soldiers (friendly patrols): joining their side would
      * change nothing. The first other-side soldier defines the enemy side. */
-    if ((int32_t)RD32(soldier + HUMAN_TEAM) == invis_player_team_current)
-        return;
-    invis_soldier_team = (int32_t)RD32(soldier + HUMAN_TEAM);
+    {
+        int32_t team = (int32_t)RD32(soldier + HUMAN_TEAM);
+        /* Sanity bounds: retail sides are small ints. A wild value means
+         * this node is not a Human with eTeam at +252; do not latch it. */
+        if (team == invis_player_team_current || team < -8 || team > 64)
+            return;
+        invis_soldier_team = team;
+    }
     invis_soldier_team_known = 1;
-    rt_log("cheat: invisibility soldier team %d (soldier=%08x)",
-           invis_soldier_team, soldier);
+    rt_log("cheat: invisibility soldier team %d (soldier=%08x type=%u:%s)",
+           invis_soldier_team, soldier, RD16(soldier + 0x1Cu),
+           type_name(RD16(soldier + 0x1Cu)));
 }
 
 void igi_cheats_probe(Ctx *c, uint32_t func, uint32_t sp)
@@ -445,13 +517,44 @@ void igi_cheats_probe(Ctx *c, uint32_t func, uint32_t sp)
                node, is_player(node), is_soldier(node));
     }
 
+    if (invisibility && !invis_soldier_team_known) {
+        census_nodes++;
+        if (is_player(node)) {
+            census_players++;
+        } else {
+            uint32_t type = RD16(node + 0x1Cu);
+            int32_t team = (int32_t)RD32(node + HUMAN_TEAM);
+            int seen = 0;
+            if (is_soldier(node))
+                census_soldiers++;
+            else
+                census_others++;
+            for (int i = 0; i < census_n_teams; i++)
+                if (census_teams[i] == team)
+                    seen = 1;
+            if (!seen && census_n_teams < 8)
+                census_teams[census_n_teams++] = team;
+            seen = 0;
+            for (int i = 0; i < census_n_types; i++)
+                if (census_types[i] == type)
+                    seen = 1;
+            if (!seen && census_n_types < 8)
+                census_types[census_n_types++] = type;
+        }
+    }
+
     if (is_player(node)) {
         apply_cheats(c, sp, node);
         /* Only a player pass may clear the toggle-off latch: if a soldier
          * update ran first after toggle-off, clearing it here would gate
          * out the player pass that restores the original team. */
         invisibility_was_on = invisibility;
-    } else if (invisibility && is_soldier(node)) {
+    } else if (invisibility) {
+        /* Any live non-player Human node with a differing, sane eTeam
+         * qualifies as the soldiers' side. The HumanSoldier type check
+         * is only a census preference now, not a hard gate: if the
+         * guards' task type is named differently, gating on it meant
+         * the team never latched and the cheat silently never applied. */
         note_soldier_team(node);
     }
 }
