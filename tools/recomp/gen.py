@@ -66,7 +66,13 @@ GAME_HOOKS = [
     0x004ED5E0,   # input: bind the player's key bindings for play
     0x0046AC30,   # map computer screen: per-frame update (its own mouse cursor)
     0x00402FF0,   # DefineGameOptions: register the Vita options script functions
-    0x00454EE0,   # HumanPlayer/HumanSoldier* update: cheat applier probe (runtime/src/igi_cheats.c)
+    0x00454EE0,   # HumanPlayer update: cheat applier probe (runtime/src/igi_cheats.c)
+                  # + cigarette scheduler player seam (runtime/src/igi_cigarette.c)
+    0x0045CF90,   # HumanSoldier update: cigarette scheduler soldier seam
+                  # (0x454EE0 never delivered a soldier node on device --
+                  # invisibility census; soldiers enumerate from here)
+    0x0044F410,   # HumanAI update: cigarette scheduler alert seam
+                  # (combat record ai+15016 = guard registered Jones)
 ]
 
 # MSVC CRT setjmp/longjmp: setjmp call sites become host setjmp, and the

@@ -1,12 +1,13 @@
 /* Cigarette prop + ember + smoke. See shim/include/cigprop.h.
  *
- * Clip 96 timeline (36.8 s, nine drags; authored in
- * igi-anim-bridge/make_cigarette_guard001.py, FK-verified): drag holds,
+ * Clip 96 timeline constants live in shim/include/cig_timing.h
+ * (shared with the scheduler; update there for clip v2): drag holds,
  * exhale gaps and the throw beat below drive ember brightening, smoke
  * emission and the ballistic throw, keyed off a host-side clip clock
  * started at detection. The prop itself follows the live hand bone, so
  * small clock error only shifts ember/smoke phase, never the mesh. */
 #include "cigprop.h"
+#include "cig_timing.h"
 
 #if defined(__APPLE__)
 #define GL_SILENCE_DEPRECATION
@@ -24,6 +25,7 @@
 #include "vita_settings.h"
 
 #include <math.h>
+#include <stdio.h>
 #include <string.h>
 #include <time.h>
 
@@ -52,15 +54,8 @@
 #define MAX_PARTICLES 256
 #define MAX_VERTS 2048
 
-/* {raise_start, hold_start, hold_end, lower_end} seconds, clip 96. */
-static const float CIG_DRAG[9][4] = {
-    {1.00f,2.10f,2.95f,3.80f},{4.50f,5.50f,6.25f,7.05f},
-    {7.65f,8.85f,9.85f,10.75f},{11.80f,12.75f,13.45f,14.20f},
-    {14.75f,15.90f,16.85f,17.75f},{18.55f,19.55f,20.35f,21.15f},
-    {21.80f,23.05f,24.10f,25.05f},{26.15f,27.10f,27.85f,28.60f},
-    {29.20f,30.30f,31.40f,32.30f}};
-#define CIG_RELEASE 33.44f  /* discard segment midpoint (authored gone 33.63) */
-#define CIG_END     36.80f
+/* Clip timing constants (drag table, throw, appear, length):
+ * shim/include/cig_timing.h -- the one place clip v2 updates. */
 
 typedef struct SkinTrack {
     uint32_t skel, obj;
@@ -431,7 +426,7 @@ void cigprop_skin_capture(uint32_t obj, uint32_t skel)
         float elapsed = (float)(t.seen - p->clip_start);
         /* Alert without a probe signal: hand snaps to the rifle focus
          * pose (FK: x~0.05 y~0.38 z~0.97) mid-break -> throw. */
-        if (elapsed > 1.0f && elapsed < 32.8f &&
+        if (elapsed > 1.0f && elapsed < CIG_THROW_T - 0.64f &&
             t.hand_clip[1] > 0.32f && t.hand_clip[0] < 0.12f &&
             t.hand_clip[2] > 0.88f && t.hand_clip[2] < 1.08f) {
             vcopy(p->hand, t.hand); vcopy(p->axis, t.axis);
@@ -479,6 +474,8 @@ void cigprop_skin_capture(uint32_t obj, uint32_t skel)
 
 /* ---- probe seam -------------------------------------------------------- */
 
+static void attach_for_node(uint32_t node, const char *how);
+
 void cigprop_probe_node(uint32_t node, int is_player)
 {
     if (!cigprop_enabled() || !guest_ok(node, 0x320u))
@@ -512,53 +509,86 @@ void cigprop_probe_node(uint32_t node, int is_player)
         if (props[i].active && props[i].node == node)
             mine = &props[i];
     if (clip96 && !mine) {
-        /* Match the nearest skin track to the node position. */
-        double np[3];
-        for (int i = 0; i < 3; i++)
-            np[i] = RDF64(node + OBJ_POS + 8u * (uint32_t)i) / UNITS_PER_METRE;
-        SkinTrack *best = NULL;
-        float best_d = 3.0f;
-        double t = now_s();
-        for (int i = 0; i < MAX_TRACKS; i++) {
-            if (!tracks[i].skel || t - tracks[i].seen > 1.0)
-                continue;
-            float d[3] = { tracks[i].root[0] - (float)np[0],
-                           tracks[i].root[1] - (float)np[1],
-                           tracks[i].root[2] - (float)np[2] };
-            float dl = vlen(d);
-            if (dl < best_d) { best_d = dl; best = &tracks[i]; }
-        }
-        Prop *p = prop_alloc();
-        if (p) {
-            p->node = node;
-            if (best && !prop_for_skel(best->skel)) {
-                prop_attach(p, best, t, "slot23=96");
-            } else {
-                /* No skin track yet: FK fallback from node pos/facing
-                 * until the skin seam claims this skeleton. */
-                float rot[9];
-                for (int i = 0; i < 9; i++)
-                    rot[i] = (float)RDF32(node + OBJ_ROT + 4u * (uint32_t)i);
-                SkinTrack ft; memset(&ft, 0, sizeof(ft));
-                ft.root[0] = (float)np[0]; ft.root[1] = (float)np[1];
-                ft.root[2] = (float)np[2];
-                ft.right[0] = rot[0]; ft.right[1] = rot[3]; ft.right[2] = rot[6];
-                ft.facing[0] = rot[1]; ft.facing[1] = rot[4]; ft.facing[2] = rot[7];
-                vnorm(ft.right); vnorm(ft.facing);
-                vcopy(ft.hand, ft.root); ft.hand[2] += 0.83f;
-                vcopy(ft.mouth, ft.root); ft.mouth[2] += 1.58f;
-                vcopy(ft.axis, ft.facing);
-                prop_attach(p, &ft, t, "slot23=96 (FK fallback)");
-            }
-        }
+        attach_for_node(node, "slot23=96");
     } else if (clip97 && mine && !mine->thrown) {
         prop_throw(mine, "alert clip 97");
     } else if (mine && !mine->thrown && !clip96 && !clip97 && state != 35 &&
                now_s() - mine->clip_start > 1.0 &&
-               now_s() - mine->clip_start < (double)CIG_RELEASE - 1.0) {
+               now_s() - mine->clip_start < (double)CIG_THROW_T - 1.0) {
         /* Break interrupted (alert/movement cancel): throw it away. */
         prop_throw(mine, "break interrupted");
     }
+}
+
+/* Attach a prop to a soldier node starting clip 96 now: nearest skin
+ * track to the node position, else FK fallback from node pos/facing
+ * until the skin seam claims the skeleton. Shared by the probe seam
+ * (slot23=96) and the scheduler seam (forced clip). The prop stays
+ * invisible until CIG_PROP_APPEAR_T (retrieve phase, cig_timing.h). */
+static void attach_for_node(uint32_t node, const char *how)
+{
+    double np[3];
+    for (int i = 0; i < 3; i++)
+        np[i] = RDF64(node + OBJ_POS + 8u * (uint32_t)i) / UNITS_PER_METRE;
+    SkinTrack *best = NULL;
+    float best_d = 3.0f;
+    double t = now_s();
+    for (int i = 0; i < MAX_TRACKS; i++) {
+        if (!tracks[i].skel || t - tracks[i].seen > 1.0)
+            continue;
+        float d[3] = { tracks[i].root[0] - (float)np[0],
+                       tracks[i].root[1] - (float)np[1],
+                       tracks[i].root[2] - (float)np[2] };
+        float dl = vlen(d);
+        if (dl < best_d) { best_d = dl; best = &tracks[i]; }
+    }
+    Prop *p = prop_alloc();
+    if (!p)
+        return;
+    p->node = node;
+    if (best && !prop_for_skel(best->skel)) {
+        prop_attach(p, best, t, how);
+    } else {
+        float rot[9];
+        for (int i = 0; i < 9; i++)
+            rot[i] = (float)RDF32(node + OBJ_ROT + 4u * (uint32_t)i);
+        SkinTrack ft; memset(&ft, 0, sizeof(ft));
+        ft.root[0] = (float)np[0]; ft.root[1] = (float)np[1];
+        ft.root[2] = (float)np[2];
+        ft.right[0] = rot[0]; ft.right[1] = rot[3]; ft.right[2] = rot[6];
+        ft.facing[0] = rot[1]; ft.facing[1] = rot[4]; ft.facing[2] = rot[7];
+        vnorm(ft.right); vnorm(ft.facing);
+        vcopy(ft.hand, ft.root); ft.hand[2] += 0.83f;
+        vcopy(ft.mouth, ft.root); ft.mouth[2] += 1.58f;
+        vcopy(ft.axis, ft.facing);
+        char how_fk[64];
+        snprintf(how_fk, sizeof(how_fk), "%s (FK fallback)", how);
+        prop_attach(p, &ft, t, how_fk);
+    }
+}
+
+void cigprop_scheduler_start(uint32_t node)
+{
+    if (!cigprop_enabled() || !guest_ok(node, 0x320u))
+        return;
+    for (int i = 0; i < MAX_PROPS; i++)
+        if (props[i].active && props[i].node == node && !props[i].thrown)
+            return;   /* already attached (probe seam beat us) */
+    attach_for_node(node, "scheduler");
+}
+
+void cigprop_scheduler_alert(uint32_t node)
+{
+    if (!cigprop_enabled())
+        return;
+    for (int i = 0; i < MAX_PROPS; i++)
+        if (props[i].active && props[i].node == node && !props[i].thrown) {
+            /* Before the retrieve phase there is no cigarette to throw. */
+            if (now_s() - props[i].clip_start < (double)CIG_PROP_APPEAR_T)
+                props[i].active = 0;
+            else
+                prop_throw(&props[i], "scheduler alert/cancel");
+        }
 }
 
 /* FK fallback hand pose by clip time (clip-space constants, FK table):
@@ -805,9 +835,12 @@ void cigprop_frame(void)
                 vcopy(p->prev_hand, p->hand);
             }
             p->last_frame = t;
-            if (elapsed >= CIG_RELEASE)
+            if (elapsed >= CIG_THROW_T)
                 prop_throw(p, "clip throw beat");
         }
+        /* Retrieve phase: no cigarette in hand yet (cig_timing.h). */
+        if (!p->thrown && elapsed < CIG_PROP_APPEAR_T)
+            continue;
         int drag_idx;
         float ember = ember_level(elapsed, &drag_idx);
         if (!p->thrown) {
@@ -877,7 +910,7 @@ void cigprop_frame(void)
             push_cigarette(p->throw_pos, p->axis, 0.35f * fade);
             any = 1;
         }
-        if (elapsed > CIG_END + 8.0f)
+        if (elapsed > CIG_CLIP_SECONDS + 8.0f)
             p->active = 0;
     }
     uint32_t opaque = nverts;
