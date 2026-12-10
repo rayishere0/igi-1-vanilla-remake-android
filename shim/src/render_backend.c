@@ -1902,12 +1902,33 @@ void bk_cigprop(const void *p)
     to_fb(c->vp_x, c->vp_y, c->vp_w, c->vp_h, &gx, &gy, &gw, &gh);
     glDisable(GL_SCISSOR_TEST);
     c_viewport(gx, gy, gw, gh);
+    /* Mirror apply_transforms exactly: D3D clip z is [0,w], GL wants
+     * [-w,w] (z' = 2z - w on the whole third column), with the matching
+     * depth range. The previous two-element remap put the prop at the
+     * wrong depth -- clipped / depth-rejected against the world. */
     float proj[16];
     memcpy(proj, c->proj, sizeof(proj));
-    float a = c->vp_maxz - c->vp_minz, b = c->vp_minz;
-    proj[10] = proj[10] * a - proj[11] * (1.0f - 2.0f * b);
-    proj[14] = proj[14] * a;
+    int remap = use_z_remap();
+    if (remap)
+        c_depthrange(c->vp_minz, c->vp_maxz);
+    else
+        d3d_depth_range(c->vp_minz, c->vp_maxz);
+    if (remap)
+        for (int r = 0; r < 4; r++)
+            proj[r * 4 + 2] = 2.0f * c->proj[r * 4 + 2] - c->proj[r * 4 + 3];
     c_load_matrix(GL_PROJECTION, proj);
+    {
+        static int first_draw_logged;
+        if (!first_draw_logged) {
+            first_draw_logged = 1;
+            rt_log("cigprop: first draw opaque=%u smoke=%u vp=%d,%d %dx%d "
+                   "fb=%dx%d proj0=%.3f proj5=%.3f view_t=%.2f,%.2f,%.2f",
+                   c->opaque_count, c->smoke_count, gx, gy, gw, gh,
+                   B.fb_w, B.fb_h, (double)c->proj[0], (double)c->proj[5],
+                   (double)c->view[12], (double)c->view[13],
+                   (double)c->view[14]);
+        }
+    }
     /* World identity: modelview = view (D3D row-vector matrices are
      * uploaded transposed by c_load_matrix, as in apply_transforms). */
     c_load_matrix(GL_MODELVIEW, c->view);
