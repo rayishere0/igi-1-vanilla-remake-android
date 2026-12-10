@@ -31,6 +31,13 @@ void cigprop_skin_capture(uint32_t obj, uint32_t skel);
 /* Human update probe seam: node + whether it routed as the player. */
 void cigprop_probe_node(uint32_t node, int is_player);
 
+/* Scheduler seam (runtime/src/igi_cigarette.c): the scheduler forced
+ * clip 96 / interrupted to 97 on this soldier node, so the prop does
+ * not depend on the Human probe ever seeing the soldier. No-op when
+ * cig_prop=0. Clip times: shim/include/cig_timing.h. */
+void cigprop_scheduler_start(uint32_t node);
+void cigprop_scheduler_alert(uint32_t node);
+
 /* Per presented frame (render_gl.c render_present, before overlays):
  * advances particles/throw, builds geometry, queues the backend draw. */
 void cigprop_frame(void);

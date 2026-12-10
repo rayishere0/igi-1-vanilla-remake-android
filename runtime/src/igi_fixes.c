@@ -2,6 +2,7 @@
  * recompiler inserts into the functions listed in tools/recomp/gen.py GAME_HOOKS. */
 #include "igi_fixes.h"
 #include "igi_cheats.h"
+#include "igi_cigarette.h"
 #include "igi_controls.h"
 #include "bench.h"
 #include "runtime.h"
@@ -854,12 +855,18 @@ void rt_probe(Ctx *c, uint32_t func)
                   * (the Cheat_* functions register in the same call, from the
                   * same rows table in runtime/src/vita_menu.c) */
     case 0x00454EE0u:
-        /* HumanPlayer/HumanSoldier* update: the cheats applier
-         * (runtime/src/igi_cheats.c). Added to GAME_HOOKS in
-         * tools/recomp/gen.py; the probe itself checks the node is the
-         * player. Fires every step; idle when all cheats are off. */
+        /* HumanPlayer update: the cheats applier
+         * (runtime/src/igi_cheats.c) + cigarette scheduler player seam
+         * (runtime/src/igi_cigarette.c). Fires every step. */
         igi_cheats_probe(c, func, sp);
+        igi_cigarette_probe(c, func, sp);
         break;
+    case 0x0045CF90u:   /* HumanSoldier update */
+    case 0x0044F410u:   /* HumanAI update */
+        /* Cigarette scheduler soldier/AI seams. New GAME_HOOKS entries:
+         * gen.py re-runs at CMake configure, full rebuild required. */
+        igi_cigarette_probe(c, func, sp);
+        return;   /* per soldier per step: kept out of the probe log */
     default:
         break;
     }
