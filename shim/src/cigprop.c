@@ -35,6 +35,15 @@
 #define BONE_SIZE   0x84u
 #define BONE_T      0x18u   /* translation float[3], rotation rows +0x24 */
 #define HUMAN_SLOT23 524u   /* input-frame slot 23 float (inferred) */
+/* Guest world/palette positions are engine units, 4096 per metre
+ * (anim rest/root tracks, BonePose positions, obj +0x20 -- all
+ * units; weapon attach sums obj_pos + bone_t in that space).
+ * Everything host-side below is metres: convert at read, and
+ * scale vertices back to units at draw if the guest view/proj
+ * are in units (near plane tells: ~167 units vs ~0.04 m). The
+ * shape gate's metre spans rejected 100% of captures before
+ * this conversion existed (PR #31 census shape=skins). */
+#define UNITS_PER_METRE 4096.0f
 #define HUMAN_STATE  764u   /* body state int (35 = play animation) */
 #define G_CAM_ROT    0x00BCAAE0u /* float[9] world-to-view rows */
 
@@ -271,13 +280,13 @@ void cigprop_skin_capture(uint32_t obj, uint32_t skel)
         rej(REJ_BONES, obj, skel, bones, NULL, NULL, NULL);
         return;
     }
-    /* Bone translations (object-local). */
+    /* Bone translations (object-local, engine units -> metres). */
     float lt[20][3];
     for (int b = 0; b < 20; b++) {
         uint32_t a = bones + (uint32_t)b * BONE_SIZE + BONE_T;
-        lt[b][0] = (float)RDF32(a);
-        lt[b][1] = (float)RDF32(a + 4u);
-        lt[b][2] = (float)RDF32(a + 8u);
+        lt[b][0] = (float)RDF32(a) / UNITS_PER_METRE;
+        lt[b][1] = (float)RDF32(a + 4u) / UNITS_PER_METRE;
+        lt[b][2] = (float)RDF32(a + 8u) / UNITS_PER_METRE;
         /* Only the bones actually read must be finite; native_skin.c
          * touches only vertex-referenced bones, so an unused NaN bone
          * must not reject a human. */
@@ -310,7 +319,7 @@ void cigprop_skin_capture(uint32_t obj, uint32_t skel)
     double pos[3];
     float rot[9], scale[3];
     for (int i = 0; i < 3; i++) {
-        pos[i] = RDF64(obj + OBJ_POS + 8u * (uint32_t)i);
+        pos[i] = RDF64(obj + OBJ_POS + 8u * (uint32_t)i) / UNITS_PER_METRE;
         scale[i] = (float)RDF32(obj + OBJ_SCALE + 4u * (uint32_t)i);
         if (!isfinite(pos[i]) || fabs(pos[i]) > 1e6) {
             rej(REJ_OBJPOS, obj, skel, bones, lt, pos, NULL);
@@ -479,7 +488,7 @@ void cigprop_probe_node(uint32_t node, int is_player)
          * the cigarette in the player's hand. */
         double np[3];
         for (int i = 0; i < 3; i++)
-            np[i] = RDF64(node + OBJ_POS + 8u * (uint32_t)i);
+            np[i] = RDF64(node + OBJ_POS + 8u * (uint32_t)i) / UNITS_PER_METRE;
         double t = now_s();
         for (int i = 0; i < MAX_TRACKS; i++) {
             if (!tracks[i].skel || t - tracks[i].seen > 1.0)
@@ -506,7 +515,7 @@ void cigprop_probe_node(uint32_t node, int is_player)
         /* Match the nearest skin track to the node position. */
         double np[3];
         for (int i = 0; i < 3; i++)
-            np[i] = RDF64(node + OBJ_POS + 8u * (uint32_t)i);
+            np[i] = RDF64(node + OBJ_POS + 8u * (uint32_t)i) / UNITS_PER_METRE;
         SkinTrack *best = NULL;
         float best_d = 3.0f;
         double t = now_s();
@@ -648,6 +657,7 @@ static int exhale_active(float elapsed)
 
 static CigPropVertex verts[MAX_VERTS];
 static uint32_t nverts;
+static float vert_scale = 1.0f;   /* metres -> guest view units */
 
 static void push_vert(const float pos[3], uint8_t r, uint8_t g, uint8_t b,
                       uint8_t a, float u, float v)
@@ -655,7 +665,9 @@ static void push_vert(const float pos[3], uint8_t r, uint8_t g, uint8_t b,
     if (nverts >= MAX_VERTS)
         return;
     CigPropVertex *w = &verts[nverts++];
-    vcopy(w->pos, pos);
+    w->pos[0] = pos[0] * vert_scale;
+    w->pos[1] = pos[1] * vert_scale;
+    w->pos[2] = pos[2] * vert_scale;
     w->color[0] = r; w->color[1] = g; w->color[2] = b; w->color[3] = a;
     w->uv[0] = u; w->uv[1] = v;
 }
@@ -747,6 +759,18 @@ void cigprop_frame(void)
     }
 
     nverts = 0;
+    /* Guest view/proj units from the projection near plane:
+     * D3D proj _33=zf/(zf-zn), _43=-zn*zf/(zf-zn), so
+     * zn = -proj[14]/proj[10]. ~167 = engine units, ~0.04 = metres. */
+    if (scene_valid && fabsf(scene_proj[10]) > 1e-6f) {
+        float zn = -scene_proj[14] / scene_proj[10];
+        float want = zn > 10.0f ? UNITS_PER_METRE : 1.0f;
+        if (want != vert_scale) {
+            vert_scale = want;
+            rt_log("cigprop: draw scale=%.0f (proj near=%.3f)",
+                   (double)vert_scale, (double)zn);
+        }
+    }
     int any = 0;
     for (int i = 0; i < MAX_PROPS; i++) {
         Prop *p = &props[i];
