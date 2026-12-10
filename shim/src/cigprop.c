@@ -88,6 +88,11 @@ static int scene_vp[4];
 static float scene_vp_minz, scene_vp_maxz;
 static int scene_valid;
 static uint32_t player_skel;
+static double player_skel_seen;
+/* Census diagnostics (1 s): discriminate detection vs queue vs draw. */
+static unsigned cen_skins, cen_reject, cen_humans, cen_draws;
+static float cen_hand_mouth_min;
+static double cen_last;
 
 static double now_s(void)
 {
@@ -196,11 +201,18 @@ static void prop_throw(Prop *p, const char *why)
 
 void cigprop_skin_capture(uint32_t obj, uint32_t skel)
 {
-    if (!cigprop_enabled() || !guest_ok(obj, 0xA8u) || !guest_ok(skel, 0x10u))
+    if (!cigprop_enabled())
         return;
+    cen_skins++;
+    if (!guest_ok(obj, 0xA8u) || !guest_ok(skel, 0x10u)) {
+        cen_reject++;
+        return;
+    }
     uint32_t bones = RD32(skel + SKEL_BONES);
-    if (!guest_ok(bones, 20u * BONE_SIZE))
+    if (!guest_ok(bones, 20u * BONE_SIZE)) {
+        cen_reject++;
         return;
+    }
     /* Bone translations (object-local). */
     float lt[20][3];
     for (int b = 0; b < 20; b++) {
@@ -208,16 +220,21 @@ void cigprop_skin_capture(uint32_t obj, uint32_t skel)
         lt[b][0] = (float)RDF32(a);
         lt[b][1] = (float)RDF32(a + 4u);
         lt[b][2] = (float)RDF32(a + 8u);
-        if (!finite3(lt[b]))
+        if (!finite3(lt[b])) {
+            cen_reject++;
             return;
+        }
     }
     /* Human plausibility: pelvis ~0.97, head top ~1.83, hand in range.
      * Rejects vehicles/props/other skeletons sharing the seam. */
     if (lt[0][2] < 0.6f || lt[0][2] > 1.3f ||
         lt[5][2] < 1.4f || lt[5][2] > 2.15f ||
         lt[18][2] < 0.1f || lt[18][2] > 2.1f ||
-        lt[7][2] < 1.25f || lt[7][2] > 1.85f)
+        lt[7][2] < 1.25f || lt[7][2] > 1.85f) {
+        cen_reject++;
         return;
+    }
+    cen_humans++;
     double pos[3];
     float rot[9], scale[3];
     for (int i = 0; i < 3; i++) {
@@ -281,10 +298,22 @@ void cigprop_skin_capture(uint32_t obj, uint32_t skel)
     t.mouth_local_z = lt[7][2];
     float dm[3]; vsub(t.hand, t.mouth, dm);
     t.dist = vlen(dm);
+    if (cen_hand_mouth_min <= 0.0f || t.dist < cen_hand_mouth_min)
+        cen_hand_mouth_min = t.dist;
 
     /* Remember the scene transforms while a human is being drawn:
      * g_rs view/proj at present time may already be the HUD's. */
-    if (g_rs.vp_w > 0 && g_rs.vp_h > 0) {
+    /* Reject identity/menu transforms: a skin capture before the guest
+     * SetTransform(VIEW/PROJECTION) for this frame must not overwrite
+     * the last good scene matrices with identity (prop clipped away). */
+    int scene_mats_ok = fabsf(g_rs.proj[0]) > 0.01f &&
+                        fabsf(g_rs.proj[5]) > 0.01f &&
+                        (fabsf(g_rs.view[12]) > 0.001f ||
+                         fabsf(g_rs.view[13]) > 0.001f ||
+                         fabsf(g_rs.view[14]) > 0.001f ||
+                         fabsf(g_rs.view[0] - 1.0f) > 0.001f ||
+                         fabsf(g_rs.view[5] - 1.0f) > 0.001f);
+    if (g_rs.vp_w > 0 && g_rs.vp_h > 0 && scene_mats_ok) {
         memcpy(scene_view, g_rs.view, sizeof(scene_view));
         memcpy(scene_proj, g_rs.proj, sizeof(scene_proj));
         scene_vp[0] = g_rs.vp_x; scene_vp[1] = g_rs.vp_y;
@@ -310,6 +339,8 @@ void cigprop_skin_capture(uint32_t obj, uint32_t skel)
     }
     *slot = t;
 
+    if (player_skel && t.seen - player_skel_seen > 2.0)
+        player_skel = 0;   /* stale: skeleton address may be reused */
     Prop *p = prop_for_skel(skel);
     if (p && skel == player_skel && !p->thrown) {
         p->active = 0;   /* that was Jones, not a guard */
@@ -352,11 +383,13 @@ void cigprop_skin_capture(uint32_t obj, uint32_t skel)
     if (p)
         return;
     /* Pose fallback: hand at the mouth at drag height = a drag hold.
+     * Threshold 12 cm: FK hold is 4.0-4.2 cm to the true mouth point,
+     * but the palette mouth here is approximated (bone 7 + offsets).
      * Back-date the clock to drag 1's hold so ember/smoke phase and
      * the end-of-clip throw land on the authored beats. A retail
      * hand-to-face gesture could false-trigger; it then follows that
      * hand for one clip length and throws -- visible, bounded, logged. */
-    if (skel != player_skel && t.dist < 0.085f && t.hand_local[2] > 1.35f) {
+    if (skel != player_skel && t.dist < 0.12f && t.hand_local[2] > 1.35f) {
         p = prop_alloc();
         if (p)
             prop_attach(p, &t, t.seen - (double)CIG_DRAG[0][1], "drag pose");
@@ -382,8 +415,10 @@ void cigprop_probe_node(uint32_t node, int is_player)
             float d[3] = { tracks[i].root[0] - (float)np[0],
                            tracks[i].root[1] - (float)np[1],
                            tracks[i].root[2] - (float)np[2] };
-            if (vlen(d) < 1.0f)
+            if (vlen(d) < 1.0f) {
                 player_skel = tracks[i].skel;
+                player_skel_seen = t;
+            }
         }
         return;
     }
@@ -603,11 +638,11 @@ static void push_cigarette(const float hand[3], const float axis[3],
         tip0[k] = hand[k] + axis[k] * 0.047f;
         tip[k]  = hand[k] + axis[k] * 0.055f;
     }
-    push_cylinder(butt, filt, 0.0042f, 196, 154, 108);       /* tan filter */
-    push_cylinder(filt, tip0, 0.0042f, 242, 240, 235);       /* white body */
+    push_cylinder(butt, filt, 0.0055f, 196, 154, 108);       /* tan filter */
+    push_cylinder(filt, tip0, 0.0055f, 242, 240, 235);       /* white body */
     uint8_t er = (uint8_t)(120.0f + 135.0f * ember);
     uint8_t eg = (uint8_t)(30.0f + 90.0f * ember);
-    push_cylinder(tip0, tip, 0.0040f, er, eg, 18);          /* ember */
+    push_cylinder(tip0, tip, 0.0052f, er, eg, 18);          /* ember */
 }
 
 void cigprop_frame(void)
@@ -693,7 +728,7 @@ void cigprop_frame(void)
                                          (frand()-0.5f)*0.03f, 0.10f };
                 for (int k = 0; k < 3; k++)
                     tip[k] = p->hand[k] + p->axis[k] * 0.055f;
-                spawn_particle(tip, vel, 1.6f, 0.018f, 0.16f);
+                spawn_particle(tip, vel, 1.6f, 0.026f, 0.30f);
             }
             /* Exhale burst from the mouth, guard's left-forward. */
             if (exhale_active(elapsed) >= 0) {
@@ -709,7 +744,7 @@ void cigprop_frame(void)
                         vel[k] = (p->facing[k] * 0.85f - p->right[k] * 0.45f) *
                                  0.45f + (frand() - 0.5f) * 0.06f;
                     vel[2] += 0.03f;
-                    spawn_particle(p->mouth, vel, 1.5f, 0.045f, 0.30f);
+                    spawn_particle(p->mouth, vel, 1.5f, 0.055f, 0.42f);
                 }
             }
             push_cigarette(p->hand, p->axis, ember);
@@ -782,6 +817,21 @@ void cigprop_frame(void)
         push_vert(c[3], 205, 208, 212, a, 0, 1);
         any = 1;
     }
+    if (t - cen_last >= 1.0) {
+        cen_last = t;
+        int attached = 0, live_particles = 0;
+        for (int i = 0; i < MAX_PROPS; i++)
+            attached += props[i].active != 0;
+        for (int i = 0; i < MAX_PARTICLES; i++)
+            live_particles += particles[i].live != 0;
+        rt_log("cigprop: census skins=%u reject=%u humans=%u attached=%d "
+               "draws=%u particles=%d hand_mouth_min=%.1fcm scene=%d",
+               cen_skins, cen_reject, cen_humans, attached, cen_draws,
+               live_particles, (double)cen_hand_mouth_min * 100.0,
+               scene_valid);
+        cen_skins = cen_reject = cen_humans = cen_draws = 0;
+        cen_hand_mouth_min = 0.0f;
+    }
     if (!any || !scene_valid || nverts == 0)
         return;
     CigPropCmd cmd;
@@ -796,5 +846,6 @@ void cigprop_frame(void)
     CigPropVertex *dst = rq_data((size_t)nverts * sizeof(CigPropVertex));
     memcpy(dst, verts, (size_t)nverts * sizeof(CigPropVertex));
     cmd.verts = dst;
+    cen_draws++;
     rq_exec(bk_cigprop, &cmd, sizeof(cmd));
 }
