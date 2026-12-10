@@ -57,7 +57,7 @@ typedef struct SkinTrack {
     uint32_t skel, obj;
     double seen;
     float hand[3], mouth[3], axis[3], root[3], facing[3], right[3];
-    float hand_local[3], mouth_local_z, dist;
+    float hand_local[3], hand_clip[3], mouth_local_z, dist;
 } SkinTrack;
 
 typedef struct Prop {
@@ -233,20 +233,20 @@ void cigprop_skin_capture(uint32_t obj, uint32_t skel)
         if (!isfinite(rot[i]) || fabsf(rot[i]) > 2.0f)
             return;
     }
-    /* local -> world: pos + rot * (scale * local), rot rows as stored. */
+    /* Palette translations are world-oriented but origin-relative
+     * (retail weapon attach: object position + bone position, bone
+     * rotation copied whole), so world = obj_pos + T. Applying the
+     * object rotation again would double-rotate by the facing. */
     SkinTrack t;
     memset(&t, 0, sizeof(t));
     t.skel = skel; t.obj = obj; t.seen = now_s();
-    float mouth_local[3] = { lt[7][0], lt[7][1] + 0.035f, lt[7][2] + 0.03f };
+    float mouth_local[3] = { lt[7][0], lt[7][1], lt[7][2] + 0.03f };
     const float *src[3] = { lt[18], mouth_local, lt[0] };
     float *dst[3] = { t.hand, t.mouth, t.root };
-    for (int k = 0; k < 3; k++) {
-        float l[3] = { src[k][0] * scale[0], src[k][1] * scale[1],
-                       src[k][2] * scale[2] };
+    (void)scale;
+    for (int k = 0; k < 3; k++)
         for (int r = 0; r < 3; r++)
-            dst[k][r] = (float)pos[r] + rot[3*r] * l[0] +
-                        rot[3*r+1] * l[1] + rot[3*r+2] * l[2];
-    }
+            dst[k][r] = (float)pos[r] + src[k][r];
     t.root[2] = (float)pos[2];   /* ground under the guard */
     /* Facing = rot * +Y (column 1), right = rot * +X (column 0). */
     t.right[0] = rot[0]; t.right[1] = rot[3]; t.right[2] = rot[6];
@@ -269,10 +269,15 @@ void cigprop_skin_capture(uint32_t obj, uint32_t skel)
                        lt[19][2]-lt[17][2] };
         vcopy(da, d);
     }
-    for (int r = 0; r < 3; r++)
-        t.axis[r] = rot[3*r] * da[0] + rot[3*r+1] * da[1] + rot[3*r+2] * da[2];
+    vcopy(t.axis, da);   /* bone rotation already world-oriented */
     vnorm(t.axis);
     vcopy(t.hand_local, lt[18]);
+    /* Clip-space hand (undo facing) for pose checks against FK constants. */
+    for (int r = 0; r < 3; r++)
+        t.hand_clip[r] = rot[r] * lt[18][0] + rot[3 + r] * lt[18][1] +
+                         rot[6 + r] * lt[18][2];
+    for (int r = 0; r < 3; r++)
+        t.mouth[r] += t.facing[r] * 0.035f;
     t.mouth_local_z = lt[7][2];
     float dm[3]; vsub(t.hand, t.mouth, dm);
     t.dist = vlen(dm);
@@ -288,6 +293,15 @@ void cigprop_skin_capture(uint32_t obj, uint32_t skel)
         scene_valid = 1;
     }
 
+    {
+        static int seam_logged;
+        if (!seam_logged) {
+            seam_logged = 1;
+            rt_log("cigprop: seam bone18T=%.2f,%.2f,%.2f objpos=%.2f,%.2f,%.2f "
+                   "hand-mouth=%.3f", lt[18][0], lt[18][1], lt[18][2],
+                   pos[0], pos[1], pos[2], t.dist);
+        }
+    }
     SkinTrack *slot = NULL;
     for (int i = 0; i < MAX_TRACKS; i++) {
         if (tracks[i].skel == skel) { slot = &tracks[i]; break; }
@@ -306,8 +320,8 @@ void cigprop_skin_capture(uint32_t obj, uint32_t skel)
         /* Alert without a probe signal: hand snaps to the rifle focus
          * pose (FK: x~0.05 y~0.38 z~0.97) mid-break -> throw. */
         if (elapsed > 1.0f && elapsed < 32.8f &&
-            lt[18][1] > 0.32f && lt[18][0] < 0.12f &&
-            lt[18][2] > 0.88f && lt[18][2] < 1.08f) {
+            t.hand_clip[1] > 0.32f && t.hand_clip[0] < 0.12f &&
+            t.hand_clip[2] > 0.88f && t.hand_clip[2] < 1.08f) {
             vcopy(p->hand, t.hand); vcopy(p->axis, t.axis);
             vcopy(p->root, t.root); vcopy(p->facing, t.facing);
             vcopy(p->right, t.right);

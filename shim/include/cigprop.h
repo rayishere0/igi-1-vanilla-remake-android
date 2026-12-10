@@ -9,8 +9,10 @@
  *    whose right hand (bone 18) reaches the mouth -- the drag hold --
  *    and back-dates the clip clock to drag 1's hold.
  * Hand/mouth world positions come from the skinning seam: skin_mesh is
- * handed the object and skeleton, bone translations are object-local,
- * world = obj_pos + obj_rot * bone_t. The cigarette axis is bone 18's
+ * handed the object and skeleton; palette translations are
+ * world-oriented but origin-relative (retail weapon attach computes
+ * object position + bone position), so world = obj_pos + bone_t.
+ * The cigarette axis is bone 18's
  * local +Z through its palette rotation (FK-verified against the clip:
  * butt lands ~1 cm from the mouth at a drag hold).
  *
