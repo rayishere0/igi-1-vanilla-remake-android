@@ -187,6 +187,15 @@ static void do_set(Ctx *c, int r)
         menu_log = getenv("IGI_MENU_LOG") != NULL;
     if (menu_log)
         rt_log("vita_menu: %s(%d)", rows[r].set_name, value);
+    /* Invisibility proof line at toggle time: the applier's own
+     * "cheat: invisibility on" only fires on the first in-mission player
+     * probe pass, so a menu toggle used to log nothing and a device log
+     * could not tell "row never reached the setter" from "probe never
+     * ran". Log every Cheat_SetInvisibility call, changed or not (the
+     * commit chain re-sets every row on leaving the screen). */
+    if (rows[r].setting == VS_CHEAT_INVISIBILITY)
+        rt_log("cheat: invisibility menu set=%d current=%d", value,
+               vita_setting_get(VS_CHEAT_INVISIBILITY));
     vita_setting_set(rows[r].setting, value);
     /* Return a truthy value so the screen's commit script can chain every row's
      * setter with && (the VM's logical-and short-circuits on a falsy left side,
