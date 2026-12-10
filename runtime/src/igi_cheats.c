@@ -63,7 +63,14 @@
  *   byte Human+3318 -- the in-world/active byte, cleared only by the
  *   deactivate handler 0x4609A0 which also removes the body from the
  *   world's cubes -- and zeroed soldier Human+0xD04..0xD24) and crashed on
- *   device twice; none of those writes remain.
+ *   device twice; none of those writes remain. The soldier team is only
+ * latched once the player's own team is known and differs from it --
+ * latching a same-side team first would make the swap a silent no-op.
+ * While on, a once-a-second state line logs the player team read back
+ * after the write, so a device log proves the swap is holding (or that
+ * a script is rewriting eTeam between steps). Guards already in combat
+ * before the toggle may keep their cached target until they lose it;
+ * toggle on before being spotted for a clean test.
  */
 #include "igi_cheats.h"
 
@@ -120,9 +127,21 @@ static uint32_t task_type(const char *name)
 static int is_player(uint32_t node)
 {
     static uint32_t player_type;
-    if (!player_type)
+    if (!player_type || player_type == 0xFFFFu)
         player_type = task_type("HumanPlayer");
-    return RD16(node + 0x1Cu) == player_type;
+    return player_type != 0xFFFFu && RD16(node + 0x1Cu) == player_type;
+}
+
+static int is_soldier(uint32_t node)
+{
+    static uint32_t soldier_type;
+    if (!soldier_type || soldier_type == 0xFFFFu)
+        soldier_type = task_type("HumanSoldier");
+    /* If the type name cannot be resolved, fall back to any non-player
+     * Human node rather than never learning a soldier team. */
+    if (soldier_type == 0xFFFFu)
+        return !is_player(node);
+    return RD16(node + 0x1Cu) == soldier_type;
 }
 
 /* Call guest code from the probe, on a scratch stack below the caller's
@@ -183,6 +202,9 @@ static int invis_applied;
 static int invis_waiting_logged;
 static int32_t invis_player_team_current;
 static int invis_player_team_seen;
+static unsigned invis_steps;        /* player steps while on (diagnostics) */
+static unsigned invis_writes;       /* eTeam writes applied */
+static int invis_fight_logged;      /* script-fighting warning sent */
 
 /* ---- the applier --------------------------------------------------------- */
 
@@ -216,6 +238,11 @@ static void apply_cheats(Ctx *c, uint32_t sp, uint32_t player)
         invis_applied = 0;
         invis_soldier_team_known = 0;
         invis_waiting_logged = 0;
+        invis_player_team_seen = 0;
+        invis_steps = 0;
+        invis_writes = 0;
+        invis_fight_logged = 0;
+        prev_invisibility = 0;
     }
     if (invisibility != prev_invisibility) {
         rt_log("cheat: invisibility %s", invisibility ? "on" : "off");
@@ -228,19 +255,49 @@ static void apply_cheats(Ctx *c, uint32_t sp, uint32_t player)
         invis_player_team_seen = 1;
     }
     if (invisibility) {
+        invis_steps++;
+        if (invis_soldier_team_known &&
+            invis_soldier_team == invis_player_team_current &&
+            !invis_applied) {
+            /* Latched team equals the player's own side (e.g. learned from
+             * a friendly or not-yet-initialised soldier before the player
+             * team was known): joining it would change nothing. Forget it
+             * and keep looking for an other-side soldier. */
+            rt_log("cheat: invisibility soldier team %d is player's own "
+                   "side, re-seeking", invis_soldier_team);
+            invis_soldier_team_known = 0;
+            invis_waiting_logged = 0;
+        }
         if (invis_soldier_team_known) {
+            int32_t before = (int32_t)RD32(player + HUMAN_TEAM);
             if (!invis_applied) {
-                invis_player_team_saved = (int32_t)RD32(player + HUMAN_TEAM);
+                invis_player_team_saved = before;
                 invis_applied = 1;
                 rt_log("cheat: invisibility applied player team %d -> %d "
                        "(soldiers' side)",
                        invis_player_team_saved, invis_soldier_team);
+            } else if (before != invis_soldier_team && !invis_fight_logged) {
+                /* Something rewrote eTeam between our steps. We refresh
+                 * below, but if detection reads it in between, guards can
+                 * still register the player -- this line proves it. */
+                invis_fight_logged = 1;
+                rt_log("cheat: invisibility WARNING player team readback "
+                       "%d != soldier team %d (script rewriting eTeam?)",
+                       before, invis_soldier_team);
             }
             /* Refresh every step: a script may rewrite eTeam. */
             WR32(player + HUMAN_TEAM, (uint32_t)invis_soldier_team);
+            invis_writes++;
+            if (invis_steps % 30u == 0u)
+                rt_log("cheat: invisibility state player_team=%d "
+                       "soldier_team=%d saved=%d writes=%u",
+                       (int32_t)RD32(player + HUMAN_TEAM),
+                       invis_soldier_team, invis_player_team_saved,
+                       invis_writes);
         } else if (!invis_waiting_logged) {
             invis_waiting_logged = 1;
-            rt_log("cheat: invisibility waiting for first soldier team");
+            rt_log("cheat: invisibility waiting for first soldier team "
+                   "(player team %d)", invis_player_team_current);
         }
     } else if (invis_applied) {
         WR32(player + HUMAN_TEAM, (uint32_t)invis_player_team_saved);
@@ -341,10 +398,15 @@ static void note_soldier_team(uint32_t soldier)
     if (invis_soldier_team_known ||
         RD8(soldier + HUMAN_DEAD_BYTE) != 0u)
         return;
+    /* Never latch a team before the player's own team is known: soldier
+     * updates can run before the first player pass, and latching a
+     * same-side (friendly / uninitialised) team would make the swap a
+     * no-op that still logs "applied". */
+    if (!invis_player_team_seen)
+        return;
     /* Skip same-side soldiers (friendly patrols): joining their side would
      * change nothing. The first other-side soldier defines the enemy side. */
-    if (invis_player_team_seen &&
-        (int32_t)RD32(soldier + HUMAN_TEAM) == invis_player_team_current)
+    if ((int32_t)RD32(soldier + HUMAN_TEAM) == invis_player_team_current)
         return;
     invis_soldier_team = (int32_t)RD32(soldier + HUMAN_TEAM);
     invis_soldier_team_known = 1;
@@ -366,15 +428,17 @@ void igi_cheats_probe(Ctx *c, uint32_t func, uint32_t sp)
         !vita_setting_get(VS_CHEAT_NORELOAD) && !vita_setting_get(VS_CHEAT_WEAPONS) &&
         !invisibility && !invisibility_was_on)
         return;
-    invisibility_was_on = invisibility;
-
     node = RD32(sp + 4u);
     if (!node)
         return;
 
     if (is_player(node)) {
         apply_cheats(c, sp, node);
-    } else if (invisibility) {
+        /* Only a player pass may clear the toggle-off latch: if a soldier
+         * update ran first after toggle-off, clearing it here would gate
+         * out the player pass that restores the original team. */
+        invisibility_was_on = invisibility;
+    } else if (invisibility && is_soldier(node)) {
         note_soldier_team(node);
     }
 }
