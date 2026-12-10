@@ -93,6 +93,39 @@ static double player_skel_seen;
 static unsigned cen_skins, cen_reject, cen_humans, cen_draws;
 static float cen_hand_mouth_min;
 static double cen_last;
+/* Reject reasons: which plausibility gate fired. Ray's PR #30 log had
+ * reject == skins with humans=0, so the census must name the gate and
+ * dump one raw sample per reason instead of a single opaque count. */
+enum { REJ_ARGS, REJ_BONES, REJ_NONFINITE, REJ_SHAPE, REJ_OBJPOS,
+       REJ_OBJROT, REJ_COUNT };
+static unsigned cen_rej[REJ_COUNT];
+static int rej_sampled[REJ_COUNT];
+static void rej(int reason, uint32_t obj, uint32_t skel, uint32_t bones,
+                const float lt[20][3], const double pos[3],
+                const float rot[9])
+{
+    cen_reject++;
+    cen_rej[reason]++;
+    if (rej_sampled[reason])
+        return;
+    rej_sampled[reason] = 1;
+    static const char *names[REJ_COUNT] = {
+        "args", "bones", "nonfinite", "shape", "objpos", "objrot" };
+    float rn[3] = { 0, 0, 0 };
+    if (rot)
+        for (int r = 0; r < 3; r++)
+            rn[r] = sqrtf(rot[3*r]*rot[3*r] + rot[3*r+1]*rot[3*r+1] +
+                          rot[3*r+2]*rot[3*r+2]);
+    rt_log("cigprop: reject-sample reason=%s obj=%08x skel=%08x bones=%08x "
+           "b0=%.2f,%.2f,%.2f b5z=%.2f b7z=%.2f b18=%.2f,%.2f,%.2f "
+           "objpos=%.2f,%.2f,%.2f rotnorm=%.2f,%.2f,%.2f",
+           names[reason], obj, skel, bones,
+           lt ? lt[0][0] : 0, lt ? lt[0][1] : 0, lt ? lt[0][2] : 0,
+           lt ? lt[5][2] : 0, lt ? lt[7][2] : 0,
+           lt ? lt[18][0] : 0, lt ? lt[18][1] : 0, lt ? lt[18][2] : 0,
+           pos ? pos[0] : 0, pos ? pos[1] : 0, pos ? pos[2] : 0,
+           rn[0], rn[1], rn[2]);
+}
 
 static double now_s(void)
 {
@@ -199,18 +232,43 @@ static void prop_throw(Prop *p, const char *why)
 
 /* ---- skinning seam ----------------------------------------------------- */
 
+/* Scene transforms, captured on ANY skin draw with a valid viewport,
+ * independent of human acceptance: gating this on a plausible human
+ * meant scene=0 forever when every capture was rejected. Identity /
+ * menu matrices still rejected so they cannot overwrite the last good
+ * scene matrices. */
+static void capture_scene(void)
+{
+    int mats_ok = fabsf(g_rs.proj[0]) > 0.01f &&
+                  fabsf(g_rs.proj[5]) > 0.01f &&
+                  (fabsf(g_rs.view[12]) > 0.001f ||
+                   fabsf(g_rs.view[13]) > 0.001f ||
+                   fabsf(g_rs.view[14]) > 0.001f ||
+                   fabsf(g_rs.view[0] - 1.0f) > 0.001f ||
+                   fabsf(g_rs.view[5] - 1.0f) > 0.001f);
+    if (g_rs.vp_w <= 0 || g_rs.vp_h <= 0 || !mats_ok)
+        return;
+    memcpy(scene_view, g_rs.view, sizeof(scene_view));
+    memcpy(scene_proj, g_rs.proj, sizeof(scene_proj));
+    scene_vp[0] = g_rs.vp_x; scene_vp[1] = g_rs.vp_y;
+    scene_vp[2] = g_rs.vp_w; scene_vp[3] = g_rs.vp_h;
+    scene_vp_minz = g_rs.vp_minz; scene_vp_maxz = g_rs.vp_maxz;
+    scene_valid = 1;
+}
+
 void cigprop_skin_capture(uint32_t obj, uint32_t skel)
 {
     if (!cigprop_enabled())
         return;
     cen_skins++;
+    capture_scene();
     if (!guest_ok(obj, 0xA8u) || !guest_ok(skel, 0x10u)) {
-        cen_reject++;
+        rej(REJ_ARGS, obj, skel, 0, NULL, NULL, NULL);
         return;
     }
     uint32_t bones = RD32(skel + SKEL_BONES);
     if (!guest_ok(bones, 20u * BONE_SIZE)) {
-        cen_reject++;
+        rej(REJ_BONES, obj, skel, bones, NULL, NULL, NULL);
         return;
     }
     /* Bone translations (object-local). */
@@ -220,40 +278,65 @@ void cigprop_skin_capture(uint32_t obj, uint32_t skel)
         lt[b][0] = (float)RDF32(a);
         lt[b][1] = (float)RDF32(a + 4u);
         lt[b][2] = (float)RDF32(a + 8u);
-        if (!finite3(lt[b])) {
-            cen_reject++;
+        /* Only the bones actually read must be finite; native_skin.c
+         * touches only vertex-referenced bones, so an unused NaN bone
+         * must not reject a human. */
+        if ((b == 0 || b == 5 || b == 7 || b == 17 || b == 18 ||
+             b == 19) && !finite3(lt[b])) {
+            rej(REJ_NONFINITE, obj, skel, bones, lt, NULL, NULL);
             return;
         }
     }
-    /* Human plausibility: pelvis ~0.97, head top ~1.83, hand in range.
-     * Rejects vehicles/props/other skeletons sharing the seam. */
-    if (lt[0][2] < 0.6f || lt[0][2] > 1.3f ||
-        lt[5][2] < 1.4f || lt[5][2] > 2.15f ||
-        lt[18][2] < 0.1f || lt[18][2] > 2.1f ||
-        lt[7][2] < 1.25f || lt[7][2] > 1.85f) {
-        cen_reject++;
+    /* Human plausibility on RELATIVE heights only. The PR #30 log
+     * rejected 100% of captures: absolute-z gates (pelvis 0.6-1.3)
+     * assume origin-relative palette translations, but if the
+     * palette carries world elevation every guard on raised terrain
+     * fails. Relative spans hold in either space: head ~0.86 above
+     * pelvis, mouth ~0.55, hand within reach. */
+    float dz_head = lt[5][2] - lt[0][2];
+    float dz_mouth = lt[7][2] - lt[0][2];
+    float dz_hand = lt[18][2] - lt[0][2];
+    float dxy_hand = sqrtf((lt[18][0]-lt[0][0])*(lt[18][0]-lt[0][0]) +
+                           (lt[18][1]-lt[0][1])*(lt[18][1]-lt[0][1]));
+    float dxy_head = sqrtf((lt[5][0]-lt[0][0])*(lt[5][0]-lt[0][0]) +
+                           (lt[5][1]-lt[0][1])*(lt[5][1]-lt[0][1]));
+    if (dz_head < 0.35f || dz_head > 1.4f ||
+        dz_mouth < 0.2f || dz_mouth > 1.1f ||
+        dz_hand < -1.2f || dz_hand > 1.4f ||
+        dxy_hand > 2.5f || dxy_head > 1.5f) {
+        rej(REJ_SHAPE, obj, skel, bones, lt, NULL, NULL);
         return;
     }
-    cen_humans++;
     double pos[3];
     float rot[9], scale[3];
     for (int i = 0; i < 3; i++) {
         pos[i] = RDF64(obj + OBJ_POS + 8u * (uint32_t)i);
         scale[i] = (float)RDF32(obj + OBJ_SCALE + 4u * (uint32_t)i);
-        if (!isfinite(pos[i]) || fabs(pos[i]) > 1e6)
+        if (!isfinite(pos[i]) || fabs(pos[i]) > 1e6) {
+            rej(REJ_OBJPOS, obj, skel, bones, lt, pos, NULL);
             return;
+        }
         if (!isfinite(scale[i]) || scale[i] < 0.3f || scale[i] > 3.0f)
             scale[i] = 1.0f;
     }
     for (int i = 0; i < 9; i++) {
         rot[i] = (float)RDF32(obj + OBJ_ROT + 4u * (uint32_t)i);
-        if (!isfinite(rot[i]) || fabsf(rot[i]) > 2.0f)
+        if (!isfinite(rot[i]) || fabsf(rot[i]) > 2.0f) {
+            rej(REJ_OBJROT, obj, skel, bones, lt, pos, rot);
             return;
+        }
     }
-    /* Palette translations are world-oriented but origin-relative
-     * (retail weapon attach: object position + bone position, bone
-     * rotation copied whole), so world = obj_pos + T. Applying the
-     * object rotation again would double-rotate by the facing. */
+    cen_humans++;
+    /* Palette space: retail weapon attach computes obj_pos + bone_t
+     * (origin-relative, world-oriented), but the 100% rejection log
+     * says that assumption may be wrong on device. Auto-detect per
+     * capture: pelvis T near obj_pos = already world; pelvis T near
+     * origin = origin-relative. Either way bone rotation is copied
+     * whole (no facing multiply). */
+    float dp[3] = { lt[0][0] - (float)pos[0], lt[0][1] - (float)pos[1],
+                    lt[0][2] - (float)pos[2] };
+    int palette_world = vlen(dp) < 3.0f &&
+                        sqrtf(lt[0][0]*lt[0][0] + lt[0][1]*lt[0][1]) > 3.0f;
     SkinTrack t;
     memset(&t, 0, sizeof(t));
     t.skel = skel; t.obj = obj; t.seen = now_s();
@@ -263,7 +346,8 @@ void cigprop_skin_capture(uint32_t obj, uint32_t skel)
     (void)scale;
     for (int k = 0; k < 3; k++)
         for (int r = 0; r < 3; r++)
-            dst[k][r] = (float)pos[r] + src[k][r];
+            dst[k][r] = palette_world ? src[k][r]
+                                      : (float)pos[r] + src[k][r];
     t.root[2] = (float)pos[2];   /* ground under the guard */
     /* Facing = rot * +Y (column 1), right = rot * +X (column 0). */
     t.right[0] = rot[0]; t.right[1] = rot[3]; t.right[2] = rot[6];
@@ -289,46 +373,34 @@ void cigprop_skin_capture(uint32_t obj, uint32_t skel)
     vcopy(t.axis, da);   /* bone rotation already world-oriented */
     vnorm(t.axis);
     vcopy(t.hand_local, lt[18]);
-    /* Clip-space hand (undo facing) for pose checks against FK constants. */
+    t.hand_local[2] = lt[18][2] - lt[0][2] + 0.97f; /* height above ground */
+    /* Clip-space hand (undo facing) for pose checks against FK
+     * constants, from pelvis-relative T so it holds in either
+     * palette space; z restored to height above ground. */
+    float rel[3] = { lt[18][0]-lt[0][0], lt[18][1]-lt[0][1],
+                     lt[18][2]-lt[0][2] };
     for (int r = 0; r < 3; r++)
-        t.hand_clip[r] = rot[r] * lt[18][0] + rot[3 + r] * lt[18][1] +
-                         rot[6 + r] * lt[18][2];
+        t.hand_clip[r] = rot[r] * rel[0] + rot[3 + r] * rel[1] +
+                         rot[6 + r] * rel[2];
+    t.hand_clip[2] += 0.97f;
     for (int r = 0; r < 3; r++)
         t.mouth[r] += t.facing[r] * 0.035f;
-    t.mouth_local_z = lt[7][2];
+    t.mouth_local_z = lt[7][2] - lt[0][2] + 0.97f;
     float dm[3]; vsub(t.hand, t.mouth, dm);
     t.dist = vlen(dm);
     if (cen_hand_mouth_min <= 0.0f || t.dist < cen_hand_mouth_min)
         cen_hand_mouth_min = t.dist;
 
-    /* Remember the scene transforms while a human is being drawn:
-     * g_rs view/proj at present time may already be the HUD's. */
-    /* Reject identity/menu transforms: a skin capture before the guest
-     * SetTransform(VIEW/PROJECTION) for this frame must not overwrite
-     * the last good scene matrices with identity (prop clipped away). */
-    int scene_mats_ok = fabsf(g_rs.proj[0]) > 0.01f &&
-                        fabsf(g_rs.proj[5]) > 0.01f &&
-                        (fabsf(g_rs.view[12]) > 0.001f ||
-                         fabsf(g_rs.view[13]) > 0.001f ||
-                         fabsf(g_rs.view[14]) > 0.001f ||
-                         fabsf(g_rs.view[0] - 1.0f) > 0.001f ||
-                         fabsf(g_rs.view[5] - 1.0f) > 0.001f);
-    if (g_rs.vp_w > 0 && g_rs.vp_h > 0 && scene_mats_ok) {
-        memcpy(scene_view, g_rs.view, sizeof(scene_view));
-        memcpy(scene_proj, g_rs.proj, sizeof(scene_proj));
-        scene_vp[0] = g_rs.vp_x; scene_vp[1] = g_rs.vp_y;
-        scene_vp[2] = g_rs.vp_w; scene_vp[3] = g_rs.vp_h;
-        scene_vp_minz = g_rs.vp_minz; scene_vp_maxz = g_rs.vp_maxz;
-        scene_valid = 1;
-    }
+    /* Scene transforms captured at entry (capture_scene). */
 
     {
         static int seam_logged;
         if (!seam_logged) {
             seam_logged = 1;
             rt_log("cigprop: seam bone18T=%.2f,%.2f,%.2f objpos=%.2f,%.2f,%.2f "
-                   "hand-mouth=%.3f", lt[18][0], lt[18][1], lt[18][2],
-                   pos[0], pos[1], pos[2], t.dist);
+                   "hand-mouth=%.3f palette=%s", lt[18][0], lt[18][1], lt[18][2],
+                   pos[0], pos[1], pos[2], t.dist,
+                   palette_world ? "world" : "origin-relative");
         }
     }
     SkinTrack *slot = NULL;
@@ -825,11 +897,16 @@ void cigprop_frame(void)
         for (int i = 0; i < MAX_PARTICLES; i++)
             live_particles += particles[i].live != 0;
         rt_log("cigprop: census skins=%u reject=%u humans=%u attached=%d "
-               "draws=%u particles=%d hand_mouth_min=%.1fcm scene=%d",
+               "draws=%u particles=%d hand_mouth_min=%.1fcm scene=%d "
+               "rej[args=%u bones=%u nonfinite=%u shape=%u objpos=%u "
+               "objrot=%u]",
                cen_skins, cen_reject, cen_humans, attached, cen_draws,
                live_particles, (double)cen_hand_mouth_min * 100.0,
-               scene_valid);
+               scene_valid, cen_rej[REJ_ARGS], cen_rej[REJ_BONES],
+               cen_rej[REJ_NONFINITE], cen_rej[REJ_SHAPE],
+               cen_rej[REJ_OBJPOS], cen_rej[REJ_OBJROT]);
         cen_skins = cen_reject = cen_humans = cen_draws = 0;
+        memset(cen_rej, 0, sizeof(cen_rej));
         cen_hand_mouth_min = 0.0f;
     }
     if (!any || !scene_valid || nverts == 0)
