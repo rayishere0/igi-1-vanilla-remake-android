@@ -432,6 +432,19 @@ void igi_cheats_probe(Ctx *c, uint32_t func, uint32_t sp)
     if (!node)
         return;
 
+    /* One proof line per toggle-on that the probe itself is running and
+     * how the first node routed: no "cheat: invisibility on" after this
+     * means the player pass never ran (is_player/type resolution), and
+     * no line at all means the probe hook or the toggle never fired. */
+    static int probe_logged;
+    if (!invisibility)
+        probe_logged = 0;
+    else if (!probe_logged) {
+        probe_logged = 1;
+        rt_log("cheat: invisibility probe node=%08x player=%d soldier=%d",
+               node, is_player(node), is_soldier(node));
+    }
+
     if (is_player(node)) {
         apply_cheats(c, sp, node);
         /* Only a player pass may clear the toggle-off latch: if a soldier

@@ -255,6 +255,9 @@ void vita_settings_init(void)
            sens_choices[s_value[VS_SENSITIVITY]].file, s_value[VS_OVERLAY], s_value[VS_UPDATE_CHECK],
            s_value[VS_CHEAT_HEALTH], s_value[VS_CHEAT_AMMO], s_value[VS_CHEAT_NORELOAD],
            s_value[VS_CHEAT_WEAPONS], s_value[VS_CHEAT_INVISIBILITY], s_value[VS_CHEAT_FREECAM]);
+    /* Build proof: a device log without this line predates the
+     * invisibility toggle-log fix, whatever branch it was built from. */
+    rt_log("cheats: invisibility v3 (team latch + menu toggle log)");
 }
 
 /* ---- typed getters ---- */
