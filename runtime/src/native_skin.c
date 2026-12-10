@@ -26,6 +26,7 @@
  * more than 4000 vertices (the guest reports it and hangs) is left to the
  * recompiled code. */
 #include "native.h"
+#include "cigprop.h"
 
 #if defined(__clang__)
 /* The guest rounds after every x87 operation: no fused multiply-add. */
@@ -212,6 +213,10 @@ static uint32_t skin_rigid(uint32_t verts, uint32_t n, uint32_t skel, uint32_t p
 
 int rt_native_skin_mesh(Ctx *c, uint32_t esp, uint32_t ecx, uint32_t eax, uint64_t *ret)
 {
+    /* Cigarette prop seam: capture hand/mouth before anything below
+     * overwrites the object slot (see cigprop.h). Before NATIVE_ENTRY
+     * so it still runs if the native version declines. */
+    cigprop_skin_capture(RD32(esp + 8u), RD32(esp + 12u));
     NATIVE_ENTRY(FN_SKIN_MESH);
     /* Guest frame: arguments at esp + 4.., locals below; sp after the prologue
      * (sub esp, 0x24 and three pushes). */

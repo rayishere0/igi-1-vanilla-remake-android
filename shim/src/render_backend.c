@@ -1857,6 +1857,102 @@ static void btn_flush(int first,float r,float g,float b,float a)
     glColor4f(1,1,1,1);
 }
 
+/* ---- cigarette prop + smoke (cigprop.c) -------------------------------- */
+/* Depth-tested world-space draw, unlike the 2D overlays: the prop must
+ * occlude / be occluded by the guard and the world. Reuses the scene
+ * depth buffer; smoke blends alpha (readable against sky and ground,
+ * unlike additive) with depth write off. */
+static GLuint cig_smoke_tex;
+
+static void cig_smoke_texture(void)
+{
+    if (cig_smoke_tex)
+        return;
+    enum { N = 64 };
+    static uint8_t px[N * N * 4];
+    for (int y = 0; y < N; y++)
+        for (int x = 0; x < N; x++) {
+            float dx = ((float)x + 0.5f) / N * 2.0f - 1.0f;
+            float dy = ((float)y + 0.5f) / N * 2.0f - 1.0f;
+            float d = sqrtf(dx * dx + dy * dy);
+            float a = d >= 1.0f ? 0.0f : (1.0f - d) * (1.0f - d);
+            uint8_t *w = &px[(y * N + x) * 4];
+            w[0] = w[1] = w[2] = 255;
+            w[3] = (uint8_t)(a * 255.0f);
+        }
+    glGenTextures(1, &cig_smoke_tex);
+    glBindTexture(GL_TEXTURE_2D, cig_smoke_tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, N, N, 0, GL_RGBA,
+                 GL_UNSIGNED_BYTE, px);
+}
+
+void bk_cigprop(const void *p)
+{
+    const CigPropCmd *c = p;
+    if (B.fb_w <= 0 || B.fb_h <= 0 || !c->verts)
+        return;
+    if (c->opaque_count + c->smoke_count == 0)
+        return;
+    /* Viewport + projection exactly as bk_draw maps the guest's. */
+    int gx, gy, gw, gh;
+    to_fb(c->vp_x, c->vp_y, c->vp_w, c->vp_h, &gx, &gy, &gw, &gh);
+    glDisable(GL_SCISSOR_TEST);
+    c_viewport(gx, gy, gw, gh);
+    float proj[16];
+    memcpy(proj, c->proj, sizeof(proj));
+    float a = c->vp_maxz - c->vp_minz, b = c->vp_minz;
+    proj[10] = proj[10] * a - proj[11] * (1.0f - 2.0f * b);
+    proj[14] = proj[14] * a;
+    c_load_matrix(GL_PROJECTION, proj);
+    /* World identity: modelview = view (D3D row-vector matrices are
+     * uploaded transposed by c_load_matrix, as in apply_transforms). */
+    c_load_matrix(GL_MODELVIEW, c->view);
+    glDisable(GL_LIGHTING);
+    glDisable(GL_FOG);
+    glDisable(GL_CULL_FACE);
+    glDisable(GL_ALPHA_TEST);
+    glEnable(GL_DEPTH_TEST);
+    glDepthFunc(GL_LEQUAL);
+    glActiveTexture(GL_TEXTURE1);
+    glDisable(GL_TEXTURE_2D);
+    glActiveTexture(GL_TEXTURE0);
+    glEnableClientState(GL_VERTEX_ARRAY);
+    glEnableClientState(GL_COLOR_ARRAY);
+    glDisableClientState(GL_NORMAL_ARRAY);
+    glVertexPointer(3, GL_FLOAT, sizeof(CigPropVertex), c->verts->pos);
+    glColorPointer(4, GL_UNSIGNED_BYTE, sizeof(CigPropVertex),
+                   c->verts->color);
+    ptr_cache_reset();
+    rs_changes++;
+    if (c->opaque_count) {
+        glDisable(GL_BLEND);
+        glDisable(GL_TEXTURE_2D);
+        glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+        glDepthMask(GL_TRUE);
+        glDrawArrays(GL_TRIANGLES, 0, (GLsizei)c->opaque_count);
+    }
+    if (c->smoke_count) {
+        cig_smoke_texture();
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        glEnable(GL_TEXTURE_2D);
+        glBindTexture(GL_TEXTURE_2D, cig_smoke_tex);
+        glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, GL_MODULATE);
+        glEnableClientState(GL_TEXTURE_COORD_ARRAY);
+        glTexCoordPointer(2, GL_FLOAT, sizeof(CigPropVertex),
+                          c->verts->uv);
+        glDepthMask(GL_FALSE);
+        glDrawArrays(GL_TRIANGLES, (GLsizei)c->opaque_count,
+                     (GLsizei)c->smoke_count);
+        glDepthMask(GL_TRUE);
+    }
+    glColor4f(1, 1, 1, 1);
+}
+
 /* ---- performance overlay / rotate prompt -------------------------------- */
 void bk_overlay(const void *p)
 {

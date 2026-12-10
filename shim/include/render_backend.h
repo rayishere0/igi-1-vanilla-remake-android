@@ -192,6 +192,26 @@ void bk_overlay(const void *overlay_cmd);
 void bk_rotate_prompt(const void *unused);
 /* On-screen touch buttons (semi-transparent rounded rects with a letter). */
 void bk_buttons(const void *buttons_cmd);
+
+/* Cigarette prop + smoke (cigprop.c): world-space vertices drawn with
+ * the scene view/proj and depth test against the world depth buffer.
+ * verts points into rq_data() memory, valid until the frame executes.
+ * First opaque_count verts: untextured vertex-colour triangles (the
+ * cigarette). Remaining smoke_count: alpha-blended billboards sampled
+ * from a procedural radial-gradient texture (uv 0..1). */
+typedef struct {
+    float pos[3];
+    uint8_t color[4];
+    float uv[2];
+} CigPropVertex;
+typedef struct {
+    float view[16], proj[16];
+    int vp_x, vp_y, vp_w, vp_h;
+    float vp_minz, vp_maxz;
+    const CigPropVertex *verts;
+    uint32_t opaque_count, smoke_count;
+} CigPropCmd;
+void bk_cigprop(const void *p);
 /* Single-thread mode with timing on: state setup and draw-call microseconds since the last call. */
 void bk_take_timing(uint64_t *state_us, uint64_t *gl_us);
 /* The menu transform: how the backend maps game coordinates to drawable
