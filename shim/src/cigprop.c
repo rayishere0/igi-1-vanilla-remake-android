@@ -440,14 +440,14 @@ void cigprop_skin_capture(uint32_t obj, uint32_t skel)
          * unlogged drag so ember/smoke phase matches the hand. */
         if (t.dist < 0.06f && elapsed > 0.5f) {
             int in_hold = 0, next = 0;
-            for (int i = 0; i < 9; i++) {
+            for (int i = 0; i < CIG_DRAG_COUNT; i++) {
                 if (elapsed >= CIG_DRAG[i][1] - 0.5f &&
                     elapsed <= CIG_DRAG[i][2] + 0.5f)
                     in_hold = 1;
                 if (p->drags_logged & (1u << i))
                     next = i + 1;
             }
-            if (!in_hold && next < 9)
+            if (!in_hold && next < CIG_DRAG_COUNT)
                 p->clip_start = t.seen - (double)CIG_DRAG[next][1];
         }
         vcopy(p->hand, t.hand); vcopy(p->mouth, t.mouth);
@@ -601,7 +601,19 @@ static float smooth01(float x)
 static void fk_fallback_pose(Prop *p, float elapsed)
 {
     float raise = 0.0f;
-    for (int i = 0; i < 9; i++) {
+    /* Retrieve/light: pocket -> mouth hold -> rest (v2 phases). */
+    if (elapsed >= CIG_RETRIEVE_START_T && elapsed <= CIG_RETRIEVE_END_T) {
+        if (elapsed < CIG_LIGHT_HOLD_START_T)
+            raise = smooth01((elapsed - CIG_RETRIEVE_START_T) /
+                             (CIG_LIGHT_HOLD_START_T - CIG_RETRIEVE_START_T));
+        else if (elapsed <= CIG_LIGHT_HOLD_END_T)
+            raise = 1.0f;
+        else
+            raise = 1.0f - smooth01((elapsed - CIG_LIGHT_HOLD_END_T) /
+                                    (CIG_RETRIEVE_END_T -
+                                     CIG_LIGHT_HOLD_END_T));
+    }
+    for (int i = 0; i < CIG_DRAG_COUNT; i++) {
         if (elapsed >= CIG_DRAG[i][0] && elapsed <= CIG_DRAG[i][3]) {
             if (elapsed < CIG_DRAG[i][1])
                 raise = smooth01((elapsed - CIG_DRAG[i][0]) /
@@ -661,14 +673,16 @@ static float ember_level(float elapsed, int *drag_idx)
 {
     float level = 0.25f;   /* idle ember between drags */
     *drag_idx = -1;
-    for (int i = 0; i < 9; i++) {
-        float hs = CIG_DRAG[i][1], he = CIG_DRAG[i][2];
+    for (int i = 0; i < CIG_EMBER_COUNT; i++) {
+        float hs = CIG_EMBER[i][0], he = CIG_EMBER[i][1];
         if (elapsed >= hs - 0.10f && elapsed <= he + 0.35f) {
             float up = smooth01((elapsed - (hs - 0.10f)) / 0.40f);
             float down = 1.0f - smooth01((elapsed - (he - 0.10f)) / 0.45f);
             float e = up < down ? up : down;
             level = 0.25f + 0.75f * e;
-            *drag_idx = i;
+            *drag_idx = i - 1;   /* -1 light hold, 0..8 drags 1..9 */
+            if (i == 0)
+                *drag_idx = -2;
         }
     }
     return level;
@@ -676,9 +690,8 @@ static float ember_level(float elapsed, int *drag_idx)
 
 static int exhale_active(float elapsed)
 {
-    for (int i = 0; i < 9; i++)
-        if (elapsed >= CIG_DRAG[i][2] + 0.05f &&
-            elapsed <= CIG_DRAG[i][3] + 0.30f)
+    for (int i = 0; i < CIG_EXHALE_COUNT; i++)
+        if (elapsed >= CIG_EXHALE[i][0] && elapsed <= CIG_EXHALE[i][1])
             return i;
     return -1;
 }
@@ -844,6 +857,10 @@ void cigprop_frame(void)
         int drag_idx;
         float ember = ember_level(elapsed, &drag_idx);
         if (!p->thrown) {
+            if (drag_idx == -2 && !(p->drags_logged & (1u << 9))) {
+                p->drags_logged |= 1u << 9;
+                rt_log("cigprop: light ember node=%08x", p->node);
+            }
             if (drag_idx >= 0 && !(p->drags_logged & (1u << drag_idx))) {
                 p->drags_logged |= 1u << drag_idx;
                 rt_log("cigprop: drag %d ember node=%08x", drag_idx + 1,
