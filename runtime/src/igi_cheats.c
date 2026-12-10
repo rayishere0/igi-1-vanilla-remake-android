@@ -77,6 +77,7 @@
 #include "recomp.h"
 #include "runtime.h"
 #include "vita_settings.h"
+#include "cigprop.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -498,11 +499,12 @@ void igi_cheats_probe(Ctx *c, uint32_t func, uint32_t sp)
     int invisibility = vita_setting_get(VS_CHEAT_INVISIBILITY);
     if (!vita_setting_get(VS_CHEAT_HEALTH) && !vita_setting_get(VS_CHEAT_AMMO) &&
         !vita_setting_get(VS_CHEAT_NORELOAD) && !vita_setting_get(VS_CHEAT_WEAPONS) &&
-        !invisibility && !invisibility_was_on)
+        !invisibility && !invisibility_was_on && !cigprop_enabled())
         return;
     node = RD32(sp + 4u);
     if (!node)
         return;
+    cigprop_probe_node(node, is_player(node));
 
     /* One proof line per toggle-on that the probe itself is running and
      * how the first node routed: no "cheat: invisibility on" after this

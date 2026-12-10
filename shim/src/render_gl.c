@@ -31,6 +31,7 @@
 /* Every gl* call below goes through the render thread's recorder. */
 #include "render_queue.h"
 #include "render_backend.h"
+#include "cigprop.h"
 
 RenderState g_rs;
 uint32_t g_rs_serial;
@@ -634,6 +635,7 @@ void render_present(void)
     platform_scripted_input();   /* cutscenes present frames without pumping messages */
     igi_end_frame();
     draw_bars();
+    cigprop_frame();
     send_params();
 #if !defined(__vita__)
     onscreen_buttons_debug();   /* IGI_ONSCREEN_BUTTONS=1: preview the layout (before the screenshot) */
