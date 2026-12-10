@@ -20,6 +20,7 @@
  * x87 status word; the guest's frame and the radius it leaves in its argument
  * slot are reproduced. */
 #include "native.h"
+#include "freecam.h"
 #include "recomp_gen.h"
 
 #if defined(__clang__)
@@ -41,6 +42,7 @@ static inline void stf(uint8_t *gm, uint32_t a, float v)
 
 int rt_native_object_cull(Ctx *c, uint32_t esp, uint32_t ecx, uint32_t eax, uint64_t *ret)
 {
+    freecam_apply(1);   /* free-cam debug: cull around the free camera */
     NATIVE_ENTRY(FN_OBJECT_CULL);
     (void)ecx;
     (void)eax;

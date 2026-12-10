@@ -49,6 +49,7 @@
 #include "bench.h"
 #include "igi_controls.h"
 #include "igi_fixes.h"
+#include "freecam.h"
 #include "pad_input.h"
 #include <GL/gl.h>
 #include "render_backend.h"
@@ -524,6 +525,41 @@ static uint8_t vstick_want[4];   /* touch stick wants, up/down/left/right */
 /* Apply one AtOut from the touch layer. */
 static void at_apply(const AtOut *out)
 {
+    if (freecam_enabled()) {
+        /* Free-cam debug: gameplay touch flies the camera instead of
+         * driving Jones (he stands still; the world keeps running).
+         * Stick = fly, look drag = rotate, Jump/Crouch held = up/down,
+         * Scope held = fast. Menu/Map still pass so Ray can toggle it
+         * off from pause -> Cheats; every other button is swallowed. */
+        static int fc_up, fc_down, fc_fast;
+        for (int i = 0; i < out->n_events; i++) {
+            const AtEvent *e = &out->ev[i];
+            if (e->kind == AT_EV_MOUSE_MOVE) {
+                freecam_look(e->a, e->b);
+            } else if (e->kind == AT_EV_BUTTON) {
+                switch (e->a) {
+                case OTC_JUMP:   fc_up = e->b; break;
+                case OTC_CROUCH: fc_down = e->b; break;
+                case OTC_SCOPE:  fc_fast = e->b; break;
+                case OTC_MENU:
+                case OTC_MAP:
+                    old_touch_set(e->a, e->b, SDL_GetTicks());
+                    break;
+                default:
+                    break;   /* swallowed: Jones does not act */
+                }
+            }
+        }
+        freecam_hold(fc_up, fc_down, fc_fast);
+        freecam_stick(out->stick_x, out->stick_y, out->stick_active);
+        android_stick_fx = out->stick_ox;
+        android_stick_fy = out->stick_oy;
+        android_stick_kx = out->stick_kx;
+        android_stick_ky = out->stick_ky;
+        android_stick_active = out->stick_active;
+        memset(vstick_want, 0, sizeof(vstick_want));   /* Jones stands still */
+        return;
+    }
     for (int i = 0; i < out->n_events; i++) {
         const AtEvent *e = &out->ev[i];
         if (e->kind == AT_EV_BUTTON)

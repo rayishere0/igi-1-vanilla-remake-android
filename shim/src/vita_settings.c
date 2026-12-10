@@ -119,6 +119,9 @@ static const SettingDef defs[VS_COUNT] = {
     [VS_CHEAT_INVISIBILITY] = {
         { "Invisibility", "Invisibilidade" },
         onoff_choices, 2, 0 },
+    [VS_CHEAT_FREECAM] = {
+        { "Free Cam", "C\xE2mera livre" },
+        onoff_choices, 2, 0 },
 };
 
 /* ---- igi.cfg path ---- */
@@ -235,6 +238,8 @@ void vita_settings_init(void)
                 s_value[VS_CHEAT_WEAPONS] = v[0] != '0';
             } else if ((v = line_value(line, "cheat_invisibility"))) {
                 s_value[VS_CHEAT_INVISIBILITY] = v[0] != '0';
+            } else if ((v = line_value(line, "cheat_freecam"))) {
+                s_value[VS_CHEAT_FREECAM] = v[0] != '0';
             }
         }
         fclose(f);
@@ -244,12 +249,12 @@ void vita_settings_init(void)
     for (int i = 0; i < VS_COUNT; i++)
         s_value[i] = clampi(s_value[i], 0, defs[i].count - 1);
     rt_log("settings: aspect=%s touch=%s osb=%d rear=%s front=%d sens=%s overlay=%d update=%d "
-           "cheat_health=%d cheat_ammo=%d cheat_noreload=%d cheat_weapons=%d cheat_invisibility=%d",
+           "cheat_health=%d cheat_ammo=%d cheat_noreload=%d cheat_weapons=%d cheat_invisibility=%d cheat_freecam=%d",
            aspect_choices[s_value[VS_ASPECT]].file, touch_choices[s_value[VS_TOUCH_MODE]].file,
            s_value[VS_ONSCREEN_BUTTONS], rear_choices[s_value[VS_REAR]].file, s_value[VS_FRONT_TOUCH],
            sens_choices[s_value[VS_SENSITIVITY]].file, s_value[VS_OVERLAY], s_value[VS_UPDATE_CHECK],
            s_value[VS_CHEAT_HEALTH], s_value[VS_CHEAT_AMMO], s_value[VS_CHEAT_NORELOAD],
-           s_value[VS_CHEAT_WEAPONS], s_value[VS_CHEAT_INVISIBILITY]);
+           s_value[VS_CHEAT_WEAPONS], s_value[VS_CHEAT_INVISIBILITY], s_value[VS_CHEAT_FREECAM]);
 }
 
 /* ---- typed getters ---- */
@@ -366,6 +371,7 @@ static int setting_keys(VitaSetting s, int choice, KV out[2])
     case VS_CHEAT_NORELOAD:   out[0] = (KV){ "cheat_noreload", onoff_choices[choice].file }; return 1;
     case VS_CHEAT_WEAPONS:    out[0] = (KV){ "cheat_weapons", onoff_choices[choice].file }; return 1;
     case VS_CHEAT_INVISIBILITY: out[0] = (KV){ "cheat_invisibility", onoff_choices[choice].file }; return 1;
+    case VS_CHEAT_FREECAM:    out[0] = (KV){ "cheat_freecam", onoff_choices[choice].file }; return 1;
     case VS_REAR:
         /* zoom -> rear_touch=1 rear_zones=2; 4 zones -> =1 =4; off -> rear_touch=0 (zones kept). */
         out[0] = (KV){ "rear_touch", choice == 2 ? "0" : "1" };
@@ -380,7 +386,7 @@ static int setting_keys(VitaSetting s, int choice, KV out[2])
 static const char *const owned_keys[] = {
     "aspect", "touch_mode", "onscreen_buttons", "front_touch", "rear_touch", "rear_zones",
     "stick_sensitivity", "overlay", "update_check",
-    "cheat_health", "cheat_ammo", "cheat_noreload", "cheat_weapons", "cheat_invisibility",
+    "cheat_health", "cheat_ammo", "cheat_noreload", "cheat_weapons", "cheat_invisibility", "cheat_freecam",
 };
 #define N_OWNED (int)(sizeof(owned_keys) / sizeof(owned_keys[0]))
 

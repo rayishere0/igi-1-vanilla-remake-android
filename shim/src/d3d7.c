@@ -3,6 +3,7 @@
 #include "platform.h"
 #include "render.h"
 #include "d3d_direct.h"
+#include "freecam.h"
 
 #include <stdatomic.h>
 #include <stddef.h>
@@ -442,6 +443,7 @@ static void dev_EnumTextureFormats(Ctx *c)
 
 static void dev_BeginScene(Ctx *c)
 {
+    freecam_apply(0);
     in_scene = 1;
     stdcall_ret(c, D3D_OK, 1);
 }
@@ -479,6 +481,7 @@ static void dev_GetRenderTarget(Ctx *c)
 
 static void dev_Clear(Ctx *c)
 {
+    freecam_apply(0);
     uint32_t n = ARG(1), rects = ARG(2), flags = ARG(3), color = ARG(4);
     float z;
     uint32_t zb = ARG(5);
@@ -535,6 +538,20 @@ static int words_differ(const void *a, const void *b, size_t n)
 void d3dd_set_transform(uint32_t type, uint32_t matrix)
 {
     float *m = transform_slot(type);
+    if (type == 2u && m) {
+        /* Free-cam debug: replace the guest view matrix (and re-assert the
+         * camera globals the CPU-transformed passes read). */
+        float fc_view[16];
+        if (freecam_view_matrix((const float *)gptr(matrix), fc_view)) {
+            if (words_differ(m, fc_view, 64)) {
+                render_state_changing();
+                g_rs_parts |= RS_PART_XF;
+                memcpy(m, fc_view, 64);
+                g_light_serial++;
+            }
+            return;
+        }
+    }
     if (m && words_differ(m, gptr(matrix), 64)) {
         render_state_changing();
         g_rs_parts |= m == g_rs.world ? RS_PART_WORLD : RS_PART_XF;

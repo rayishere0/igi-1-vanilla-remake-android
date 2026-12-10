@@ -27,6 +27,7 @@
  * Unreferenced stack contents (the colour table rows of morph vertices, which the
  * guest never writes) read as zero too; they are counted and logged once. */
 #include "native.h"
+#include "freecam.h"
 
 #if defined(__clang__)
 /* The guest rounds after every x87 operation: no fused multiply-add. */
@@ -2306,6 +2307,9 @@ static void fast_patch(const Frame *f, FastWork *w, uint32_t patch)
 
 int rt_native_terrain_render(Ctx *c, uint32_t esp, uint32_t ecx, uint32_t eax, uint64_t *ret)
 {
+    freecam_apply(1);   /* free-cam debug: override camera globals pre-pass
+                           (before NATIVE_ENTRY so the recompiled fallback
+                           pass sees it too) */
     NATIVE_ENTRY(0x00512C30u);
     if (!terrain_supported())
         return 0;

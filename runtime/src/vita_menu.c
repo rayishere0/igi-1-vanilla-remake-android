@@ -93,6 +93,7 @@ static const Row rows[] = {
     { VS_CHEAT_NORELOAD,   ROW_TOGGLE, "Cheat_GetNoReload",   "Cheat_SetNoReload",   NULL,                   "Cheat_NoReload" },
     { VS_CHEAT_WEAPONS,    ROW_TOGGLE, "Cheat_GetWeapons",    "Cheat_SetWeapons",    NULL,                   "Cheat_Weapons" },
     { VS_CHEAT_INVISIBILITY, ROW_TOGGLE, "Cheat_GetInvisibility", "Cheat_SetInvisibility", NULL,            "Cheat_Invisibility" },
+    { VS_CHEAT_FREECAM,    ROW_TOGGLE, "Cheat_GetFreeCam",    "Cheat_SetFreeCam",    NULL,                   "Cheat_FreeCam" },
 };
 #define N_ROWS (int)(sizeof(rows) / sizeof(rows[0]))
 
