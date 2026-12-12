@@ -104,6 +104,7 @@ static float scene_view[16], scene_proj[16];
 static int scene_vp[4];
 static float scene_vp_minz, scene_vp_maxz;
 static float scene_render_scale; /* render units per metre, same pass */
+static float scene_cam[3];      /* camera at that same human skin */
 static int scene_valid;
 static uint32_t player_skel;
 static double player_skel_seen;
@@ -290,11 +291,18 @@ static void prop_apply_track(Prop *p, const SkinTrack *t)
 
 /* ---- skinning seam ----------------------------------------------------- */
 
-/* Scene transforms, captured on ANY skin draw with a valid viewport,
- * independent of human acceptance: gating this on a plausible human
- * meant scene=0 forever when every capture was rejected. Identity /
- * menu matrices still rejected so they cannot overwrite the last good
- * scene matrices. */
+/* Scene transforms from an ACCEPTED HUMAN skin only. Capturing on
+ * any skin let a later non-human pass (the census shows ~1/frame:
+ * the first-person weapon/near-camera rig) overwrite view/proj/
+ * viewport with its own, more zoomed projection. Device screenshot
+ * 2026-12-12: cigarette ~1.8x too long/thick and displaced radially
+ * from screen centre onto the beanie, while seam v4 showed k=0.001,
+ * identity world 3x3 and joint-correct palette (b0=0, standing
+ * b18=-0.03,0.22,0.23 vs FK -0.037,0.226,0.234) -- a projection
+ * zoom, not an anchor or 0.97 m root error (that offset never
+ * touches the live grip). Last accepted human matrices persist
+ * across frames with no human skin. Camera is captured with them,
+ * not re-read at present. */
 static void capture_scene(void)
 {
     int mats_ok = fabsf(g_rs.proj[0]) > 0.01f &&
@@ -312,6 +320,7 @@ static void capture_scene(void)
     scene_vp[2] = g_rs.vp_w; scene_vp[3] = g_rs.vp_h;
     scene_vp_minz = g_rs.vp_minz; scene_vp_maxz = g_rs.vp_maxz;
     scene_render_scale = render_per_metre();
+    cam_pos_m(scene_cam);
     scene_valid = 1;
 }
 
@@ -320,7 +329,6 @@ void cigprop_skin_capture(uint32_t obj, uint32_t skel)
     if (!cigprop_enabled())
         return;
     cen_skins++;
-    capture_scene();
     if (!guest_ok(obj, 0xA8u) || !guest_ok(skel, 0x10u)) {
         rej(REJ_ARGS, obj, skel, 0, NULL, NULL, NULL);
         return;
@@ -402,6 +410,7 @@ void cigprop_skin_capture(uint32_t obj, uint32_t skel)
     int world_valid = wscale > 0.0f && finite3(world) &&
                       (fabsf(world[0]) + fabsf(world[1]) +
                        fabsf(world[2])) > 0.01f;
+    capture_scene(); /* accepted human: the world pass */
     cen_humans++;
     SkinTrack t;
     memset(&t, 0, sizeof(t));
@@ -471,8 +480,6 @@ void cigprop_skin_capture(uint32_t obj, uint32_t skel)
     t.dist = vlen(dm);
     if (cen_hand_mouth_min <= 0.0f || t.dist < cen_hand_mouth_min)
         cen_hand_mouth_min = t.dist;
-
-    /* Scene transforms captured at entry (capture_scene). */
 
     {
         static int seam_logged;
@@ -935,7 +942,7 @@ void cigprop_frame(void)
     draw_origin[0] = draw_origin[1] = draw_origin[2] = 0.0f;
     if (scene_valid && fabsf(scene_view[12]) < 0.01f &&
         fabsf(scene_view[13]) < 0.01f && fabsf(scene_view[14]) < 0.01f)
-        cam_pos_m(draw_origin);
+        vcopy(draw_origin, scene_cam); /* same pass as view/proj */
     int any = 0;
     for (int i = 0; i < MAX_PROPS; i++) {
         Prop *p = &props[i];
@@ -974,7 +981,8 @@ void cigprop_frame(void)
                 rt_log("cigprop: anchor src=%s node=%08x skel=%08x "
                        "grip=%.2f,%.2f,%.2f guard=%.2f,%.2f,%.2f "
                        "grip_h=%.2fm dist=%.2fm axis=%.2f,%.2f,%.2f "
-                       "finger=%.3f/%.3fm cam=%.2f,%.2f,%.2f view_t=%.3f,%.3f,%.3f",
+                       "finger=%.3f/%.3fm cam=%.2f,%.2f,%.2f view_t=%.3f,%.3f,%.3f "
+                       "proj0=%.3f proj5=%.3f vp=%dx%d",
                        (tr && t - tr->seen < 0.5)
                            ? (p->node ? "live-node" : "live") : "FK",
                        p->node, p->skel, p->grip[0], p->grip[1], p->grip[2],
@@ -984,7 +992,9 @@ void cigprop_frame(void)
                        tr ? (double)tr->finger_len[0] : 0.0,
                        tr ? (double)tr->finger_len[1] : 0.0,
                        draw_origin[0], draw_origin[1], draw_origin[2],
-                       scene_view[12], scene_view[13], scene_view[14]);
+                       scene_view[12], scene_view[13], scene_view[14],
+                       (double)scene_proj[0], (double)scene_proj[5],
+                       scene_vp[2], scene_vp[3]);
             }
             if (elapsed >= CIG_THROW_T)
                 prop_throw(p, "clip throw beat");
