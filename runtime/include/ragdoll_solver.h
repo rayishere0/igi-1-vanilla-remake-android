@@ -96,8 +96,14 @@ static inline RdVec rd_qrot(RdQuat q, RdVec v)
 /* Rotation vector (axis*angle, angle in [0,pi]) <-> quaternion. */
 static inline RdQuat rd_qfrom_rv(RdVec r)
 {
-    float a = rd_len(r);
-    if (a < 1e-9f) return rd_qident();
+    float a2 = rd_dot(r, r);
+    if (a2 < 0.01f) {   /* |r|<0.1 rad: series, err <1e-7; this is
+                           nearly every contact/joint correction */
+        float sc = 0.5f * (1.0f - a2/24.0f + a2*a2/1920.0f);
+        RdQuat q = { 1.0f - a2/8.0f + a2*a2/384.0f, r.x*sc, r.y*sc, r.z*sc };
+        return q;
+    }
+    float a = sqrtf(a2);
     float s = sinf(a*0.5f)/a;
     RdQuat q = { cosf(a*0.5f), r.x*s, r.y*s, r.z*s };
     return q;
@@ -165,6 +171,7 @@ typedef struct RdJoint {
     float lo[3], hi[3];           /* rotation-vector limits, radians */
     RdQuat seed_rel;              /* muscle-tone target */
     RdQuat crumple_rel;           /* stationary buckling target */
+    RdVec crumple_drv;            /* rv(crumple_rel * seed_rel^-1), fixed */
     const char *name;
 } RdJoint;
 
@@ -293,10 +300,11 @@ typedef struct RdCollider {
  * a swept test: the segment from the sample point's substep-start
  * position to its current position is tested against the triangle
  * itself, so even the 50 mm toe radius cannot be jumped over.
- * (Arithmetic: dt <= 0.05 s / 32 substeps, centre speed capped at
- * 12 m/s, angular at 25 rad/s, so a sample point travels at most
- * ~28 mm of integration per substep, ~19 mm at the normal 30 Hz --
- * comparable to the smallest sample radii, which is exactly why
+ * (Arithmetic: h <= 1.5625 ms (32 substeps at dt=0.05, 22 at 30 Hz),
+ * centre speed capped at 12 m/s and angular at 12 rad/s, so a centre
+ * travels at most ~19 mm of integration per substep, plus rotation
+ * at the sample's lever arm -- comparable to the smallest sample
+ * radii, which is exactly why
  * the swept test exists rather than a claim that discrete sampling
  * is enough.) Penetration that already existed at substep start is
  * eased out at RD_RECOVERY_MPS like ground/world/self; new impact
@@ -310,7 +318,7 @@ typedef struct RdCollider {
  * kept, so an over-generous extractor degrades coverage, not the
  * corpse), a static BVH built at install (leaves of <= 4), at most
  * RD_TRI_PER_POINT nearest candidate triangles per capsule sample
- * point per substep. RD_TRI_MAX may be redefined before including
+ * point per detection. RD_TRI_MAX may be redefined before including
  * this header (e.g. 4096); note RdSim embeds the mesh, so the
  * default 2048 adds ~245 KB per RdSim (273 KB total, measured) --
  * integration with
@@ -319,13 +327,23 @@ typedef struct RdCollider {
 #define RD_TRI_MAX 2048
 #endif
 #define RD_TRI_NODE_MAX RD_TRI_MAX
-/* 8, not 12: the envelope set has ~2.8x the old points, so per-body
- * triangle coverage is still far denser; 12 only re-solved the same
- * faces for every neighbouring sphere. */
-#define RD_TRI_PER_POINT 8
+/* 5, not 8: neighbouring envelope spheres already re-solve the same
+ * faces, and coplanar retail tiles filled the old list; 5 nearest
+ * still covers a corner (3 planes) plus tiles. Host suites (crate
+ * edges, doorway, hollow room, sink) are the check. */
+#define RD_TRI_PER_POINT 5
 #define RD_TRI_CONTACT_MAX (RD_BODIES*RD_WORLD_POINTS*RD_TRI_PER_POINT)
 #define RD_TRI_SIDE_SLOTS 1024
-#define RD_TRI_MARGIN 0.10f      /* candidate reach beyond radius, m */
+#define RD_TRI_MARGIN 0.12f      /* candidate reach beyond radius, m */
+/* Contact-cache movement budget, m: detection (BVH + closest point
+ * for every envelope point) is rebuilt only once some body has moved
+ * this far (centre + rotation x reach) since the last detection.
+ * RD_TRI_MARGIN/ground/self margins (0.12) exceed this plus the
+ * worst one-substep point travel (~3 cm at the speed caps) plus
+ * constraint corrections, so a cached list cannot miss a contact
+ * that can be reached before the next rebuild. */
+#define RD_CACHE_MOVE 0.030f
+#define RD_CACHE_MARGIN 0.12f
 typedef struct RdTriangle {
     RdVec v[3];                   /* local metres, winding ignored */
     float friction;               /* <0 default by normal, else 0..1 */
@@ -333,7 +351,7 @@ typedef struct RdTriangle {
 } RdTriangle;
 typedef struct RdTri {            /* internal: + unit normal */
     RdVec v[3], n;
-    float lo[3], hi[3];           /* cached AABB (per-point pre-reject) */
+    float lo[3], hi[3], cen[3];   /* cached AABB + centroid (BVH build) */
     float friction, near_d2;
     int id;
 } RdTri;
@@ -444,6 +462,15 @@ typedef struct RdSim {
     float pen_refuse_for;         /* s spent quiet but penetrated */
     int slept_penetrated;         /* refusal cap hit, see rd_step */
     RdPenMetrics last_pen;        /* metrics at the sleep decision */
+    /* Contact cache (perf): detection pose + active ground/self sets.
+     * Allowances of listed contacts are re-measured every substep
+     * (see rd_contact_budgets); only detection is cached. */
+    int cache_valid;
+    unsigned cache_detections;
+    RdVec cache_pos[RD_BODIES]; RdQuat cache_q[RD_BODIES];
+    int ground_active[RD_BODIES*RD_WORLD_POINTS][2], ground_active_n;
+    int self_active[RD_BODIES*(RD_BODIES-1)/2][2], self_active_n;
+    float cur_fric_floor, cur_fric_wall;
 } RdSim;
 
 /* bone_a, bone_b, mass kg, self-collision capsule radius, legacy
@@ -760,7 +787,8 @@ static int rd_init(RdSim *s, const float bones[RD_BONES][3], float ground_z)
         s->adj_mask[s->j[i].parent] |= 1u << s->j[i].child;
         s->adj_mask[s->j[i].child] |= 1u << s->j[i].parent;
     }
-    for (int i = 0; i < RD_JOINTS; i++) s->j[i].crumple_rel = s->j[i].seed_rel;
+    for (int i = 0; i < RD_JOINTS; i++) { s->j[i].crumple_rel = s->j[i].seed_rel;
+        s->j[i].crumple_drv = rd_v(0,0,0); }
     s->ground_on = 1;
     s->crumple_t0 = 0.08f; s->crumple_t1 = 0.92f; s->support_end = 1.25f;
     s->world_last_id = -1; s->tri_last_id = -1;
@@ -824,29 +852,37 @@ static inline float rd_stationary_from_speed(float mps)
     if (!isfinite(mps)) return 0.0f;
     return 1.0f - rd_smooth(0.25f, 1.2f, fabsf(mps));
 }
-/* Heavy hits override the crumple entirely: measured, even 12% of
- * the planted-foot anchor is an external spring to the death spot
- * that reels a 6 m/s toss back to under a metre. */
+/* A full heavy hit overrides the crumple entirely (rd_impulse fades
+ * it out by overkill blend e=0.6): measured, even 12% of the
+ * planted-foot anchor is an external spring to the death spot that
+ * reels a 6 m/s toss back to under a metre. */
 /* Damage-class mapping (NOT weapon identification: no weapon id or
  * per-weapon damage is proven in the guest seams). ratio is the
- * killing Damage delta / MaxHealth. ratio<=1 keeps the stage-1
- * restrained 1.0..2.6 m/s normal hit exactly. Only if the guest
- * actually preserves overkill (ratio>1; it may clamp Damage at Max,
- * in which case this never fires) does a continuous overkill factor
- * e, full at ratio 2.5, select the heavy whole-body distribution at
- * 2.6..6.0 m/s. Hard cap 6.0 here; rd_impulse re-caps. */
+ * killing Damage delta / MaxHealth. ratio<=1 is a restrained
+ * 0.8..2.0 m/s normal hit. Only if the guest actually preserves
+ * overkill (ratio>1; it may clamp Damage at Max, in which case this
+ * never fires) does a continuous overkill factor e, full at ratio
+ * 2.5, blend toward the heavy whole-body distribution at 2.0..6.0
+ * m/s. Hard cap 6.0 here; rd_impulse re-caps. */
 static inline float rd_damage_class(float ratio, int *cls_out, float *e_out)
 {
+    /* REACTION TUNING: no cliff at ratio=1. Measured before: r=1.00
+     * gave chest 1.19 m/s with crumple, r=1.05 gave 3.66 m/s + 0.97
+     * lift with crumple off -- any slightly-overkill one-shot kill
+     * (rifle/sniper headshot, not just Jackhammer; no weapon is
+     * identified) read as a heavy toss. Normal is now 0.8..2.0 m/s
+     * and overkill blends continuously, full only at ratio 2.5. */
     float r = isfinite(ratio) ? rd_clampf(ratio, 0.0f, 4.0f) : 0.0f;
     float e = rd_clampf((r - 1.0f) / 1.5f, 0.0f, 1.0f);
     *e_out = e;
-    if (r <= 1.0f) { *cls_out = RD_IMPULSE_NORMAL; return 1.0f + 1.6f * r; }
+    if (r <= 1.0f) { *cls_out = RD_IMPULSE_NORMAL; return 0.8f + 1.2f * r; }
     *cls_out = RD_IMPULSE_HEAVY;
-    return 2.6f + 3.4f * e;
+    return 2.0f + 4.0f * e;
 }
 static inline float rd_eff_stationary(const RdSim *s)
 {
-    return s->stationary * (s->impulse_class == RD_IMPULSE_HEAVY ? 0.0f : 1.0f);
+    /* REACTION: rd_impulse fades s->stationary by overkill blend. */
+    return s->stationary;
 }
 /* Set after rd_init(), before rd_add_velocity()/rd_impulse().
  * variant_seed: any stable per-soldier value (e.g. node address); it
@@ -899,6 +935,7 @@ static inline void rd_set_death_profile(RdSim *s, float stationary,
                        rv.z + d[i][2]*RD_DEG };
         for (int k = 0; k < 3; k++) t[k] = rd_clampf(t[k], j->lo[k], j->hi[k]);
         j->crumple_rel = rd_qfrom_rv(rd_v(t[0], t[1], t[2]));
+        j->crumple_drv = rd_rv_of(rd_qmul(j->crumple_rel, rd_qinv(j->seed_rel)));
     }
 }
 
@@ -919,24 +956,34 @@ static void rd_impulse(RdSim *s, RdVec dir, float speed)
     if (rd_len(dir) < 0.5f || !isfinite(speed) || speed <= 0.0f ||
         s->impulse_class == RD_IMPULSE_NONE) return;
     s->hit_dir = dir;
+    /* REACTION TUNING, one continuous distribution. e=0 is the old
+     * normal shape (chest-led, stationary-restrained); e=1 is a
+     * controlled whole-body toss: whole 0.88 (was 0.95), chest extra
+     * 0.15 (was 0.35, i.e. chest ~1.03x speed not 1.30x), head 0.12,
+     * pelvis 0.10, lift 0.24x (was 0.30x; less and ground grip,
+     * vn<=0.8, eats the toss -- measured). e is derived from the
+     * rd_damage_class speed (2..6 m/s), so direct HEAVY calls at
+     * RD_HEAVY_SPEED still get the full toss and no API changes.
+     * Crumple/planted feet fade out by e=0.6 (the anchor reels a real
+     * toss back), not instantly at ratio 1.0. */
+    float e = 0.0f;
     if (s->impulse_class == RD_IMPULSE_HEAVY) {
         speed = rd_clampf(speed, 0.0f, 7.5f);
-        for (int i = 0; i < RD_BODIES; i++)
-            s->b[i].vel = rd_add(s->b[i].vel,
-                rd_add(rd_scale(dir, speed*0.95f), rd_v(0, 0, speed*0.30f)));
-        s->b[2].vel = rd_add(s->b[2].vel, rd_scale(dir, speed*0.35f));
-        s->b[3].vel = rd_add(s->b[3].vel, rd_scale(dir, speed*0.30f));
-        s->b[0].vel = rd_add(s->b[0].vel, rd_scale(dir, speed*0.20f));
+        e = rd_clampf((speed - 2.0f) / 4.0f, 0.0f, 1.0f);
     } else {
-        speed = rd_clampf(speed, 0.0f, 3.0f) *
-                (1.0f - 0.62f * rd_eff_stationary(s));
-        for (int i = 0; i < RD_BODIES; i++)
-            s->b[i].vel = rd_add(s->b[i].vel, rd_scale(dir, speed*0.35f));
-        s->b[2].vel = rd_add(s->b[2].vel, rd_scale(dir, speed*0.85f));
-        s->b[3].vel = rd_add(s->b[3].vel, rd_scale(dir, speed*0.55f));
-        s->b[0].vel = rd_add(s->b[0].vel, rd_scale(dir, speed*0.25f));
+        speed = rd_clampf(speed, 0.0f, 3.0f);
     }
-    s->sleeping = 0; s->quiet_for = 0.0f;
+    float stat = s->stationary;
+    speed *= 1.0f - 0.62f * stat * (1.0f - e) * (1.0f - e);
+    for (int i = 0; i < RD_BODIES; i++)
+        s->b[i].vel = rd_add(s->b[i].vel,
+            rd_add(rd_scale(dir, speed * (0.35f + 0.53f * e)),
+                   rd_v(0, 0, speed * 0.24f * e)));
+    s->b[2].vel = rd_add(s->b[2].vel, rd_scale(dir, speed * (0.85f - 0.70f * e)));
+    s->b[3].vel = rd_add(s->b[3].vel, rd_scale(dir, speed * (0.55f - 0.43f * e)));
+    s->b[0].vel = rd_add(s->b[0].vel, rd_scale(dir, speed * (0.25f - 0.15f * e)));
+    s->stationary = stat * (1.0f - rd_smooth(0.0f, 0.6f, e));
+    s->sleeping = 0; s->quiet_for = 0.0f; s->pen_refuse_for = 0.0f;
 }
 static inline void rd_impulse_ex(RdSim *s, RdVec dir, float speed, int impulse_class)
 {
@@ -974,6 +1021,13 @@ static void rd_project(RdBody *b1, RdVec r1, RdBody *b2, RdVec r2, RdVec c, floa
     RdVec corr = rd_scale(c, stiff / w);
     rd_move(b1, r1, corr);
     if (b2) rd_move(b2, r2, rd_scale(corr, -1.0f));
+}
+/* rd_project for a known unit normal (every contact): no sqrt. */
+static void rd_project_n(RdBody *b, RdVec r, RdVec n, float dist)
+{
+    float w = rd_w(b, r, n);
+    if (w < 1e-12f) return;
+    rd_move(b, r, rd_scale(n, dist / w));
 }
 static RdVec rd_point(const RdBody *b, RdVec local)
 { return rd_add(b->pos, rd_qrot(b->q, local)); }
@@ -1019,7 +1073,7 @@ static void rd_solve_joint(RdSim *s, RdJoint *j, float tone_step)
             float delay = trunk ? 0.28f : 0.0f;
             float u = rd_smooth(s->crumple_t0 + delay,
                                 s->crumple_t1 + delay, s->time) * eff;
-            RdVec drv = rd_rv_of(rd_qmul(j->crumple_rel, rd_qinv(j->seed_rel)));
+            RdVec drv = j->crumple_drv;
             target = rd_qnorm(rd_qmul(rd_qfrom_rv(rd_scale(drv, u)), j->seed_rel));
             float env = 1.0f - rd_smooth(s->crumple_t1 - 0.10f + delay,
                                          s->support_end + delay, s->time);
@@ -1091,7 +1145,19 @@ static inline int rd_adjacent(const RdSim *s, int a, int b)
  * plane in an aim pose, and at 0.5 m/s the foot centre moved 38 mm at
  * 1.24 m/s in the first step (lever arm); 0.30 reads 18 mm / 0.55 m/s
  * and still clears a 5 cm wall overlap in well under a second. */
-#define RD_RECOVERY_MPS 0.30f
+/* REACTION TUNING: 0.075, measured on the integrated solver. The
+ * 241-point envelope seeds ~2.5 cm into a correct plane; at 0.30
+ * the PBD velocity readback plus joint/tone stacking amplified the
+ * budget ~4x -- pelvis 1.34 m/s upward in step 1, +12 cm, 9.5 cm
+ * airborne with NO hit. 0.10 fixed that at the old 32 substeps
+ * (+2 cm) but the 22-substep solver amplifies it again (+6 cm,
+ * peak pelvis 1.095 from a 1.037 seed, first-step |v| 0.83); at
+ * 0.075 the no-hit peak is 1.081 and typical normal 1.073, sleep
+ * penetration still 0.0 cm (the sleep sweep is the backstop for
+ * deep overlaps). 0.07 and below failed the sloped-roof sink case
+ * (1.45 cm at 0.07, head caught on the finite quad); 0.075 passes
+ * every host suite with the moving-momentum bar at 1.83 m. */
+#define RD_RECOVERY_MPS 0.075f
 #endif
 static float rd_ground_pen(const RdSim *s, const RdBody *b, int k, RdVec *r_out)
 {
@@ -1179,7 +1245,7 @@ static inline void rd_ground_recompute(RdSim *s)
  * the number accepted. */
 static inline int rd_set_world(RdSim *s, const RdCollider *cols, int n, int replace_ground)
 {
-    s->world_n = 0; s->world_replace = 0; s->colliders_min_z = s->ground_z;
+    s->world_n = 0; s->world_replace = 0; s->colliders_min_z = s->ground_z; s->cache_valid = 0;
     if (!cols || n <= 0) { rd_ground_recompute(s); return 0; }
     if (n > RD_WORLD_MAX) n = RD_WORLD_MAX;
     float min_z = 1e9f;
@@ -1237,6 +1303,7 @@ static inline void rd_set_contact_margin(RdSim *s, float margin)
 {
     s->contact_margin = isfinite(margin) ? rd_clampf(margin, 0.0f, 0.06f) : 0.0f;
     for (int i = 0; i < RD_BODIES; i++) s->b[i].margin = s->contact_margin;
+    s->cache_valid = 0;
 }
 /* Sphere-vs-collider penetration (>0 inside) and outward normal. */
 static float rd_collider_pen(const RdCollider *c, RdVec p, float radius, RdVec *n_out)
@@ -1290,8 +1357,7 @@ static void rd_solve_world(RdSim *s)
             rd_note_contact(b, n, c->friction);
             s->contacts++; s->world_contacts++; s->world_last_id = c->id;
             if (pen > s->world_allow[i][ci][k])
-                rd_project(b, r, NULL, rd_v(0,0,0),
-                           rd_scale(n, pen - s->world_allow[i][ci][k]), 1.0f);
+                rd_project_n(b, r, n, pen - s->world_allow[i][ci][k]);
         }
     }
 }
@@ -1351,9 +1417,7 @@ static inline float rd_tri_aabb_d2(const RdTri *t, RdVec p)
 }
 static inline float rd_tri_centroid(const RdSim *s, int tri, int axis)
 {
-    const RdTri *t = &s->tri_mesh->tri[tri];
-    return (rd_comp(t->v[0], axis) + rd_comp(t->v[1], axis) +
-            rd_comp(t->v[2], axis)) / 3.0f;
+    return s->tri_mesh->tri[tri].cen[axis];
 }
 static inline void rd_tri_sort(RdSim *s, int lo, int hi, int axis)
 {
@@ -1415,7 +1479,7 @@ static inline int rd_tri_build(RdSim *s, int first, int count)
 }
 static inline void rd_tri_install_begin(RdSim *s)
 {
-    s->tri_n = 0; s->tri_node_n = 0; s->tri_contact_n = 0;
+    s->tri_n = 0; s->tri_node_n = 0; s->tri_contact_n = 0; s->cache_valid = 0;
     s->tri_rejected = 0; s->tri_replace = 0; s->tri_min_z = s->ground_z;
     if (s->tri_mesh) memset(s->tri_mesh->tri_side, 0, sizeof(s->tri_mesh->tri_side));
 }
@@ -1442,7 +1506,8 @@ static inline void rd_tri_install_add(RdSim *s, RdTriangle in)
     RdVec cr = rd_cross(rd_sub(t.v[1], t.v[0]), rd_sub(t.v[2], t.v[0]));
     float cl = rd_len(cr);
     if (!(cl > 1e-8f) || !isfinite(cl)) { s->tri_rejected++; return; }
-    for (int k = 0; k < 3; k++) { t.lo[k] = lo[k]; t.hi[k] = hi[k]; }
+    for (int k = 0; k < 3; k++) { t.lo[k] = lo[k]; t.hi[k] = hi[k];
+        t.cen[k] = (rd_comp(t.v[0],k)+rd_comp(t.v[1],k)+rd_comp(t.v[2],k))/3.0f; }
     t.n = rd_scale(cr, 1.0f / cl);
     t.friction = isfinite(in.friction) ? in.friction : -1.0f;
     t.id = in.id;
@@ -1554,8 +1619,10 @@ static inline RdTriStats rd_triangle_stats(const RdSim *s)
  * limb through. Edge/vertex region, no recent entry, or a centre
  * well beyond the plane: the current sign wins (rounding an edge,
  * first approach, or a centre that must have arrived legitimately).
- * Entries refresh every substep the point stays within reach and
- * expire 64 substeps (2 steps) after it leaves. */
+ * Entries refresh at every detection the point stays within reach
+ * and expire 64 detections after it leaves (tri_stamp counts
+ * detections since the contact cache; edge/vertex region still
+ * takes the current sign, so rounding an edge re-latches). */
 static inline float rd_tri_side_resolve(RdSim *s, int tri, int body, int k,
                                         int face, float d, float radius)
 {
@@ -1606,14 +1673,12 @@ static inline int rd_tri_query(RdSim *s, const float lo[3],
     }
     return found;
 }
-/* Per substep, before integration: record every sample point (the
- * swept test's start), BVH-query each body's point AABB expanded by
- * the largest radius + RD_TRI_MARGIN, and keep the nearest
- * RD_TRI_PER_POINT triangles per point within radius + margin, with
- * latched side and the same rate-limited penetration budget as
- * ground/world/self. The 10 cm margin covers the <= ~28 mm a point
- * can integrate in a substep plus constraint corrections several
- * times over; geometry farther away cannot be reached this substep. */
+/* Per DETECTION (see rd_contact_budgets): BVH-query each body's
+ * point AABB and keep the nearest RD_TRI_PER_POINT triangles per
+ * point within radius + RD_TRI_MARGIN, with latched side and the
+ * same rate-limited penetration budget as ground/world/self. The
+ * 12 cm margin covers the 3 cm cache movement budget plus the
+ * worst one-substep point travel plus constraint corrections. */
 static inline void rd_tri_budgets(RdSim *s, float ease)
 {
     s->tri_contact_n = 0;
@@ -1698,15 +1763,21 @@ static inline void rd_solve_triangles(RdSim *s)
         RdVec r; float radius;
         if (!rd_world_point(b, c->point, &r, &radius)) continue;
         RdVec p = rd_add(b->pos, r);
-        RdVec prev = s->tri_prev_p[c->body][c->point];
-        float d0 = c->side * rd_dot(rd_sub(prev, t->v[0]), t->n);
         float d1 = c->side * rd_dot(rd_sub(p, t->v[0]), t->n);
         int ccd = 0;
-        if (d0 > 0.0f && d1 <= 0.0f) {
+        /* Swept test only when the centre is at/past the plane (the
+         * only case it can fire); substep-start point recovered from
+         * prev/qprev, so no per-substep point recording is needed. */
+        if (d1 <= 0.0f) {
+            RdVec prev = rd_add(b->prev,
+                                rd_qrot(b->qprev, b->contact_local[c->point]));
+            float d0 = c->side * rd_dot(rd_sub(prev, t->v[0]), t->n);
+            if (d0 > 0.0f) {
             float u = d0 / (d0 - d1);
             RdVec q = rd_add(prev, rd_scale(rd_sub(p, prev), u));
             int qface;
             ccd = rd_len(rd_sub(q, rd_tri_closest(t, q, &qface))) <= 0.002f;
+            }
         }
         /* d1 <= 0: centre at/past the latched plane, always solve
          * (its true distance can exceed the radius precisely when
@@ -1733,39 +1804,71 @@ static inline void rd_solve_triangles(RdSim *s)
         else if (kind == 0) s->tri_face_contacts++;
         else s->tri_edge_contacts++;
         if (pen > c->allow)
-            rd_project(b, r, NULL, rd_v(0,0,0),
-                       rd_scale(n, pen - c->allow), 1.0f);
+            rd_project_n(b, r, n, pen - c->allow);
     }
 }
+/* Full contact DETECTION. Runs only when the cache is invalid or a
+ * body has moved RD_CACHE_MOVE since the last detection (see
+ * rd_contact_budgets), plus the sleep depenetration sweep. This was
+ * the lag: PR #43 rebuilt BVH queries and closest-point tests for
+ * all 241 envelope points every one of 32 substeps (host profile:
+ * ~45% of the 2048-tri step in tri budgets alone, 350 candidates/
+ * substep for ~2 real triangle contacts/substep), although a point
+ * moves ~1 mm in a typical substep. Margins, not hope, make the
+ * cache safe: everything within RD_CACHE_MARGIN of touching is
+ * listed, and the list is rebuilt after 3 cm of body movement. */
 static void rd_contact_budgets_ease(RdSim *s, float ease)
 {
+    s->cache_valid = 1; s->cache_detections++;
+    s->ground_active_n = 0; s->self_active_n = 0;
     for (int i = 0; i < RD_BODIES; i++) {
+        s->cache_pos[i] = s->b[i].pos; s->cache_q[i] = s->b[i].q;
         int far = s->b[i].pos.z - s->b[i].contact_reach - s->b[i].margin
-                > s->ground_z;
+                > s->ground_z + RD_CACHE_MARGIN;
+        float pen[RD_WORLD_POINTS];
         for (int k = 0; k < RD_WORLD_POINTS; k++) {
-            float pen = far ? -1.0f : rd_ground_pen(s, &s->b[i], k, NULL);
-            s->ground_allow[i][k] = pen > ease ? pen - ease : 0.0f;
+            pen[k] = far ? -1.0f : rd_ground_pen(s, &s->b[i], k, NULL);
+            s->ground_allow[i][k] = pen[k] > ease ? pen[k] - ease : 0.0f;
         }
+        /* Every point within the margin: pruning to near the lowest
+         * point dropped penetrating points whenever another point
+         * was deeper (measured, crate drape). */
+        for (int k = 0; k < s->b[i].n_contact_pts; k++)
+            if (pen[k] > -RD_CACHE_MARGIN) {
+                s->ground_active[s->ground_active_n][0] = i;
+                s->ground_active[s->ground_active_n][1] = k;
+                s->ground_active_n++;
+            }
     }
     for (int a = 0; a < RD_BODIES; a++)
         for (int b = a+1; b < RD_BODIES; b++) {
             RdVec o1, o2;
-            float ov = rd_self_pair(s, a, b) ? rd_self_overlap(s, a, b, &o1, &o2) : 0.0f;
+            if (!rd_self_pair(s, a, b)) { s->self_allow[a][b] = 0.0f; continue; }
+            /* Centre reject before the segment closest-point test. */
+            float reach = s->b[a].seg_len*0.5f + s->b[b].seg_len*0.5f
+                        + (s->b[a].radius + s->b[b].radius) * 0.82f
+                        + RD_CACHE_MARGIN;
+            RdVec d = rd_sub(s->b[a].pos, s->b[b].pos);
+            if (rd_dot(d, d) > reach * reach) { s->self_allow[a][b] = 0.0f; continue; }
+            float ov = rd_self_overlap(s, a, b, &o1, &o2);
             s->self_allow[a][b] = ov > ease ? ov - ease : 0.0f;
+            if (ov > -RD_CACHE_MARGIN) {
+                s->self_active[s->self_active_n][0] = a;
+                s->self_active[s->self_active_n][1] = b;
+                s->self_active_n++;
+            }
         }
-    /* World broadphase once per substep (body centre vs collider
-     * bound + 0.48 m: longest segment half-length, radius and a
-     * 12 m/s substep of travel), then the same rate-limited
-     * penetration budget as ground/self, per sample point, so a
-     * soldier who died already overlapping a crate eases out
-     * instead of being launched by correction/h. */
+    /* World broadphase (body centre vs collider bound + 0.48 m), then
+     * the same rate-limited penetration budget as ground/self, per
+     * sample point, so a soldier who died already overlapping a crate
+     * eases out instead of being launched by correction/h. */
     s->world_pair_n = 0;
     for (int i = 0; i < RD_BODIES; i++)
         for (int ci = 0; ci < s->world_n; ci++) {
             const RdCollider *c = &s->world[ci];
             int near = c->type == RD_WORLD_PLANE
-                ? fabsf(rd_dot(c->n, s->b[i].pos) - c->d) < 0.55f
-                : rd_len(rd_sub(s->b[i].pos, c->centre)) < c->bound_r + 0.48f;
+                ? fabsf(rd_dot(c->n, s->b[i].pos) - c->d) < 0.67f
+                : rd_len(rd_sub(s->b[i].pos, c->centre)) < c->bound_r + 0.60f;
             if (!near) continue;
             s->world_pair[s->world_pair_n][0] = i;
             s->world_pair[s->world_pair_n][1] = ci;
@@ -1780,40 +1883,97 @@ static void rd_contact_budgets_ease(RdSim *s, float ease)
         }
     rd_tri_budgets(s, ease);
 }
+static int rd_cache_stale(const RdSim *s)
+{
+    if (!s->cache_valid) return 1;
+    for (int i = 0; i < RD_BODIES; i++) {
+        const RdBody *b = &s->b[i];
+        float moved = rd_len(rd_sub(b->pos, s->cache_pos[i]));
+        if (moved > RD_CACHE_MOVE) return 1;
+        RdQuat dq = rd_qmul(b->q, rd_qinv(s->cache_q[i]));
+        float sv = sqrtf(dq.x*dq.x + dq.y*dq.y + dq.z*dq.z);
+        if (moved + 2.0f * sv * (b->contact_reach + b->margin)
+                > RD_CACHE_MOVE) return 1;
+    }
+    return 0;
+}
 static void rd_contact_budgets(RdSim *s, float h)
-{ rd_contact_budgets_ease(s, RD_RECOVERY_MPS * h); }
+{
+    float ease = RD_RECOVERY_MPS * h;
+    if (rd_cache_stale(s)) { rd_contact_budgets_ease(s, ease); return; }
+    /* Cached substep: re-measure the ALLOWANCES of the listed
+     * contacts only (hundreds, not 241 points x BVH candidates).
+     * This must stay per-substep and re-based, not decayed: a limb
+     * trapped 6 cm in a crate gets allowance pen-0.3mm every substep
+     * in the original and eases; a decayed-to-zero allowance fights
+     * the joints at full stiffness forever and the corpse never goes
+     * quiet (measured, toe-clip case). */
+    for (int i = 0; i < s->ground_active_n; i++) {
+        int bi = s->ground_active[i][0], k = s->ground_active[i][1];
+        float pen = rd_ground_pen(s, &s->b[bi], k, NULL);
+        s->ground_allow[bi][k] = pen > ease ? pen - ease : 0.0f;
+    }
+    for (int i = 0; i < s->self_active_n; i++) {
+        int a = s->self_active[i][0], b = s->self_active[i][1];
+        RdVec o1, o2;
+        float ov = rd_self_overlap(s, a, b, &o1, &o2);
+        s->self_allow[a][b] = ov > ease ? ov - ease : 0.0f;
+    }
+    for (int i = 0; i < s->world_pair_n; i++) {
+        int bi = s->world_pair[i][0], ci = s->world_pair[i][1];
+        for (int k = 0; k < s->b[bi].n_contact_pts; k++) {
+            RdVec r, n; float radius;
+            if (!rd_world_point(&s->b[bi], k, &r, &radius)) continue;
+            float pen = rd_collider_pen(&s->world[ci],
+                                        rd_add(s->b[bi].pos, r), radius, &n);
+            s->world_allow[bi][ci][k] = pen > ease ? pen - ease : 0.0f;
+        }
+    }
+    if (s->tri_mesh)
+        for (int i = 0; i < s->tri_contact_n; i++) {
+            RdTriContact *c = &s->tri_mesh->tri_contact[i];
+            const RdTri *t = &s->tri_mesh->tri[c->tri];
+            RdBody *b = &s->b[c->body];
+            RdVec r; float radius;
+            if (!rd_world_point(b, c->point, &r, &radius)) continue;
+            RdVec pp = rd_add(b->pos, r);
+            c->allow = 0.0f;
+            float d = c->side * rd_dot(rd_sub(pp, t->v[0]), t->n);
+            if (d > 0.0f && rd_tri_aabb_d2(t, pp) > radius * radius) continue;
+            int face;
+            float dist = rd_len(rd_sub(pp, rd_tri_closest(t, pp, &face)));
+            float pen = face ? radius - d : radius - dist;
+            if (pen > ease) c->allow = pen - ease;
+        }
+}
 static void rd_solve_self(RdSim *s)
 {
-    for (int a = 0; a < RD_BODIES; a++)
-        for (int b = a+1; b < RD_BODIES; b++) {
-            if (!rd_self_pair(s, a, b)) continue;
-            RdBody *A = &s->b[a], *B = &s->b[b];
-            RdVec o1, o2;
-            float excess = rd_self_overlap(s, a, b, &o1, &o2) - s->self_allow[a][b];
-            if (excess <= 0.0f) continue;
-            RdVec d = rd_sub(o1, o2);
-            float dist = rd_len(d);
-            RdVec n = dist > 1e-7f ? rd_scale(d, 1.0f/dist) : rd_v(1,0,0);
-            rd_project(A, rd_sub(o1,A->pos), B, rd_sub(o2,B->pos),
-                       rd_scale(n, excess), 0.7f);
-        }
+    for (int i = 0; i < s->self_active_n; i++) {
+        int a = s->self_active[i][0], b = s->self_active[i][1];
+        RdBody *A = &s->b[a], *B = &s->b[b];
+        RdVec o1, o2;
+        float excess = rd_self_overlap(s, a, b, &o1, &o2) - s->self_allow[a][b];
+        if (excess <= 0.0f) continue;
+        RdVec d = rd_sub(o1, o2);
+        float dist = rd_len(d);
+        RdVec n = dist > 1e-7f ? rd_scale(d, 1.0f/dist) : rd_v(1,0,0);
+        rd_project(A, rd_sub(o1,A->pos), B, rd_sub(o2,B->pos),
+                   rd_scale(n, excess), 0.7f);
+    }
 }
 static void rd_solve_ground(RdSim *s)
 {
     if (!s->ground_on) return;
-    for (int i = 0; i < RD_BODIES; i++) {
-        RdBody *b = &s->b[i];
-        if (b->pos.z - b->contact_reach - b->margin > s->ground_z) continue;
-        for (int k = 0; k < b->n_contact_pts; k++) {
-            RdVec r;
-            float pen = rd_ground_pen(s, b, k, &r);
-            if (pen <= 0.0f) continue;
-            rd_note_contact(b, rd_v(0,0,1), -1.0f);
-            s->contacts++; s->ground_contacts++;
-            if (pen > s->ground_allow[i][k])
-                rd_project(b, r, NULL, rd_v(0,0,0),
-                           rd_v(0,0,pen - s->ground_allow[i][k]), 1.0f);
-        }
+    for (int i = 0; i < s->ground_active_n; i++) {
+        int bi = s->ground_active[i][0], k = s->ground_active[i][1];
+        RdBody *b = &s->b[bi];
+        RdVec r;
+        float pen = rd_ground_pen(s, b, k, &r);
+        if (pen <= 0.0f) continue;
+        rd_note_contact(b, rd_v(0,0,1), -1.0f);
+        s->contacts++; s->ground_contacts++;
+        if (pen > s->ground_allow[bi][k])
+            rd_project_n(b, r, rd_v(0,0,1), pen - s->ground_allow[bi][k]);
     }
 }
 
@@ -1909,8 +2069,12 @@ static inline RdPenMetrics rd_penetration_metrics(RdSim *s)
     return m;
 }
 /* Gentle depenetration sweep for a quiet corpse still meaningfully
- * inside something: budgets rebuilt allowing 8 mm of recovery this
- * step (~0.24 m/s at 30 Hz, under RD_RECOVERY_MPS), then joints and
+ * inside something: budgets rebuilt allowing RD_RECOVERY_MPS*dt of
+ * recovery this step (the old fixed 8 mm was sized for the old
+ * 0.30 m/s recovery; on the integrated solver it kicked a trapped
+ * foot to 1.5-2.3 rad/s next step, resetting quiet every sweep so
+ * the refusal cap never accumulated and the corpse stayed awake),
+ * then joints and
  * contacts alternated with contacts last, so anatomy is kept and
  * the surface still gets the final word. Run at the end of rd_step,
  * after velocity recovery, and the next substep takes prev from the
@@ -1918,10 +2082,10 @@ static inline RdPenMetrics rd_penetration_metrics(RdSim *s)
  * and cannot launch the body. A centre deep inside closed geometry
  * has no correct side to sweep to; the sleep-refusal cap in rd_step
  * bounds how long this is tried. */
-static void rd_depenetration_sweep(RdSim *s)
+static void rd_depenetration_sweep(RdSim *s, float dt)
 {
-    rd_contact_budgets_ease(s, 0.008f);
-    for (int pass = 0; pass < 6; pass++) {
+    rd_contact_budgets_ease(s, RD_RECOVERY_MPS * dt);
+    for (int pass = 0; pass < 4; pass++) {
         for (int i = 0; i < RD_JOINTS; i++) rd_solve_joint(s, &s->j[i], 0.0f);
         rd_solve_self(s);
         rd_solve_contacts(s);
@@ -1959,7 +2123,9 @@ static void rd_record_invalid(RdSim *s, int reason, int body)
     }
 }
 
-/* One fixed step (call at 30 Hz). 32 substeps x 3 constraint passes:
+/* One fixed step (call at 30 Hz). h<=1.5625 ms, 3 joint passes,
+ * contacts in the last two
+ * (was a fixed 32x3+polish; see rd_step):
  * XPBD wants small substeps, not many iterations -- at the original
  * 8x6, 3 of 302 upright retail samples whipped a hand to the 12 m/s
  * cap with 20-27 mm joint gaps when a limb was trapped between a
@@ -1968,8 +2134,8 @@ static void rd_record_invalid(RdSim *s, int reason, int body)
  * change strength with the substep count (the old per-substep 0.82 /
  * 0.86 factors and 0.010 tone step, preserved at their 240 Hz rates).
  * World tunneling limits (stated, tested): body speed is capped at
- * 12 m/s and dt at 0.05 s, so a substep moves a point at most
- * ~19 mm (12.5 mm at the normal 30 Hz). Infinite planes cannot be
+ * 12 m/s and h at 1.5625 ms, so a substep moves a centre at most
+ * ~19 mm (~18 mm at the normal 30 Hz). Infinite planes cannot be
  * tunnelled positionally; boxes are safe while their thinnest
  * dimension is >= ~0.08 m (tested: 0.10 m wall at the heavy cap);
  * thinner boxes, knife edges and concave mesh detail are outside
@@ -1985,12 +2151,24 @@ static int rd_step(RdSim *s, float dt)
     if (s->invalid) return 0;
     if (s->sleeping) { s->time += dt; return 1; }
     dt = rd_clampf(dt, 0.001f, 0.05f);
-    const int sub = 32, iters = 3;
+    /* h <= 1.5625 ms -- the h the old fixed 32 substeps already used
+     * at the largest dt (0.05 s, 12 m/s wall test included), so the
+     * normal 30 Hz step runs 22 substeps, not 32, with no substep
+     * larger than one the old solver was tested at. 3 joint passes
+     * (joint/support stiffness needs them: 2 passes sagged the
+     * crumple and dropped a crate drape), contacts in the last two,
+     * no polish pass -- the next substep re-solves 1.5 ms later.
+     * Host suites are the stability check (see report). */
+    int sub = (int)ceilf(dt / 0.0015625f);
+    if (sub < 4) sub = 4;
+    if (sub > 32) sub = 32;
+    const int iters = 3;
     float h = dt / (float)sub;
     s->cur_h = h;
-    float vel_damp = expf(-0.12f*h), ang_damp = expf(-0.6f*h);
+    float vel_damp = expf(-0.12f*h), ang_damp = expf(-1.5f*h) /* REACTION was 0.6 */;
     float contact_ang = expf(-36.2f*h);
-    float joint_damp = 1.0f - expf(-5.0f*h);
+    float joint_damp = 1.0f - expf(-8.0f*h); /* REACTION was 5/s */
+    s->cur_fric_floor = expf(-47.6f*h); s->cur_fric_wall = expf(-3.5f*h);
     for (int u = 0; u < sub; u++) {
         rd_contact_budgets(s, h);
         s->time += h;
@@ -2006,28 +2184,24 @@ static int rd_step(RdSim *s, float dt)
             b->q = rd_qnorm(rd_qmul(rd_qfrom_rv(rd_scale(b->angvel, h)), b->q));
         }
         float tone_step = s->tone * 2.4f * h;
+        if (s->tone < 0.01f && (rd_eff_stationary(s) <= 0.01f ||
+                                s->time > s->support_end + 0.35f))
+            tone_step = 0.0f;   /* limp: no motor arithmetic at all */
         for (int it = 0; it < iters; it++) {
             for (int i = 0; i < RD_JOINTS; i++)
                 rd_solve_joint(s, &s->j[i], it == 0 ? tone_step : 0.0f);
             if (it == 0) rd_solve_planted_feet(s, h);
             if (it >= 2) rd_solve_self(s);
-            rd_solve_contacts(s);
+            if (it >= 1) rd_solve_contacts(s);
         }
-        /* Contact polish: one extra contacts-only pass so the
-         * surfaces, not the last joint/self correction, decide the
-         * pose that velocity recovery and the renderer see (two
-         * passes measured no materially better in the host suite and cost a
-         * full triangle solve). Budget-limited like every contact
-         * pass; joint gaps stay ~1 mm. Skipped with no world or
-         * triangles: the latched plane alone is already exact. */
-        if (s->world_pair_n || s->tri_contact_n) rd_solve_contacts(s);
         for (int i = 0; i < RD_BODIES; i++) {
             RdBody *b = &s->b[i];
             b->vel = rd_scale(rd_sub(b->pos, b->prev), 1.0f/h);
             b->angvel = rd_scale(rd_rv_of(rd_qmul(b->q, rd_qinv(b->qprev))), 1.0f/h);
             float vl = rd_len(b->vel), al = rd_len(b->angvel);
             if (vl > 12.0f) b->vel = rd_scale(b->vel, 12.0f/vl);
-            if (al > 25.0f) b->angvel = rd_scale(b->angvel, 25.0f/al);
+            /* REACTION: 12 rad/s, was 25 -- hands hit 23-25 at landing. */
+            if (al > 12.0f) b->angvel = rd_scale(b->angvel, 12.0f/al);
             /* Contact friction per distinct normal: kill the
              * into-surface component, damp the tangential one --
              * grippy on floors (the stage-1 47.6/s), slippery on
@@ -2040,33 +2214,33 @@ static int rd_step(RdSim *s, float dt)
                 RdVec n = b->contact_n[ci];
                 float vn = rd_dot(b->vel, n);
                 if (vn < 0.0f) b->vel = rd_sub(b->vel, rd_scale(n, vn));
-                if (vn > 0.8f) continue;        /* leaving: no grip */
-                gripped = 1;
-                float rate = n.z > 0.5f ? 47.6f : 3.5f;
+                gripped = 1; /* REACTION: spin damping even separating */
+                if (vn > 0.8f) continue;        /* leaving: no linear grip */
+                float f = n.z > 0.5f ? s->cur_fric_floor : s->cur_fric_wall;
                 if (b->contact_fric[ci] >= 0.0f)
-                    rate *= rd_clampf(b->contact_fric[ci], 0.0f, 1.0f);
-                float f = expf(-rate * h);
+                    f = expf(-(n.z > 0.5f ? 47.6f : 3.5f) *
+                             rd_clampf(b->contact_fric[ci], 0.0f, 1.0f) * h);
                 RdVec vt = rd_sub(b->vel, rd_scale(n, rd_dot(b->vel, n)));
                 b->vel = rd_sub(b->vel, rd_scale(vt, 1.0f - f));
             }
             if (gripped) b->angvel = rd_scale(b->angvel, contact_ang);
         }
-        /* Joint angular damping (5/s, inertia-weighted): flesh and
+        /* Joint angular damping (8/s, inertia-weighted): flesh and
          * joint capsules, not free bearings. Without it a trapped
          * hand oscillates at 2-8 rad/s indefinitely and the sim
          * never sleeps (measured, retail clip 66). */
+        float jd_stat = joint_damp;
+        {   float eff = rd_eff_stationary(s);
+            if (eff > 0.01f) {
+                float env = 1.0f - rd_smooth(s->crumple_t1 - 0.10f,
+                                             s->support_end, s->time);
+                jd_stat = 1.0f - expf(-(8.0f + eff * env * 8.0f) * h); /* REACTION */
+            } }
         for (int j = 0; j < RD_JOINTS; j++) {
             RdBody *pp = &s->b[s->j[j].parent], *cc = &s->b[s->j[j].child];
             RdVec rel = rd_sub(cc->angvel, pp->angvel);
             float wp = pp->inv_inertia, wc = cc->inv_inertia;
-            /* Eccentric braking while stationary support lasts. */
-            float jd = joint_damp;
-            float eff = rd_eff_stationary(s);
-            if (eff > 0.01f && (j < 3 || j >= 9)) {
-                float env = 1.0f - rd_smooth(s->crumple_t1 - 0.10f,
-                                             s->support_end, s->time);
-                jd = 1.0f - expf(-(5.0f + eff * env * 11.0f) * h);
-            }
+            float jd = (j < 3 || j >= 9) ? jd_stat : joint_damp;
             cc->angvel = rd_sub(cc->angvel, rd_scale(rel, jd*wc/(wp+wc)));
             pp->angvel = rd_add(pp->angvel, rd_scale(rel, jd*wp/(wp+wc)));
         }
@@ -2108,7 +2282,7 @@ static int rd_step(RdSim *s, float dt)
                 s->pen_refuse_for <= 2.0f) {
                 s->pen_sleep_refusals++;
                 s->pen_refuse_for += dt;
-                rd_depenetration_sweep(s);
+                rd_depenetration_sweep(s, dt);
             } else {
                 s->slept_penetrated = s->last_pen.worst > RD_SLEEP_PEN_MAX;
                 s->sleeping = 1;
@@ -2116,7 +2290,12 @@ static int rd_step(RdSim *s, float dt)
                     s->b[i].vel = s->b[i].angvel = rd_v(0,0,0);
             }
         }
-    } else { s->quiet_for = 0.0f; s->pen_refuse_for = 0.0f; }
+    } else s->quiet_for = 0.0f;
+    /* pen_refuse_for is CUMULATIVE, deliberately not reset by a
+     * non-quiet step: a trapped limb spikes past the quiet tier for
+     * a step at a time, and resetting it there made the 2 s cap
+     * unreachable (measured, toe-clip awake past 14 s). A new
+     * impulse resets it. */
     return 1;
 }
 

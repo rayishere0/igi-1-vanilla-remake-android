@@ -99,6 +99,7 @@
 #define BIND_MAX_M       0.75
 #define BIND_MARGIN_M    0.50
 #define WG_OBJS_MAX      48
+#define WG_CAND_MAX      64
 
 typedef struct Soldier {
     uint32_t node, skel;
@@ -133,6 +134,16 @@ typedef struct Soldier {
     unsigned wg_versions[WG_OBJS_MAX];
     int wg_dropped[16], wg_dropped_n;
     unsigned wg_generation;       /* registry generation at last build */
+    /* Candidate signature of the last actual build (registry index +
+     * snapshot version, sorted by index): a registry/changed/zero
+     * refresh whose nearby candidates are identical extracts nothing.
+     * The global generation bumps for ANY new/moving static anywhere
+     * in the mission, so without this a door 200 m away rebuilt the
+     * whole triangle cache every 0.5 s. */
+    int wg_sig_ids[WG_CAND_MAX], wg_sig_n, wg_sig_valid;
+    unsigned wg_sig_versions[WG_CAND_MAX];
+    double vis_need_m, vis_need_node[3];
+    int vis_need_valid;
     /* Visibility diagnostics (see igi_ragdoll_cull_radius). */
     unsigned vis_cull[2], vis_outside[2], vis_collect;
     uint32_t vis_kind;
@@ -153,6 +164,17 @@ static unsigned cen_skins, cen_shape, cen_world, cen_ambig, cen_far, cen_player;
 static unsigned cen_palette, cen_binds, cen_binds_rigid, cen_shape_near;
 static unsigned cen_dead_near, cen_refresh_ok, cen_refresh_reject;
 static int reject_logs, shape_near_logs;
+/* Perf instrumentation (1 s interval, logged only while a sim is
+ * awake or a build ran): solver vs extraction split, worst player
+ * tick, steps/tick, dropped accumulator time, builds vs signature
+ * skips. clock_gettime per step round and per build only. */
+static double perf_tick_solver_ms, perf_tick_extract_ms;
+static double perf_solver_ms, perf_extract_ms, perf_worst_tick_ms;
+static double perf_worst_solver_ms, perf_worst_extract_ms;
+static double perf_dropped_s, perf_at;
+static unsigned perf_steps, perf_builds, perf_skipped, perf_ticks;
+static unsigned perf_cache_detections;  /* solver contact-cache rebuilds */
+static int perf_max_awake, perf_max_steps, perf_max_tris;
 static void census_counters_reset(void)
 {
     cen_skins = cen_shape = cen_world = cen_ambig = cen_far = cen_player = 0;
@@ -367,7 +389,9 @@ static void world_snapshot(WorldObj *w)
 }
 void igi_ragdoll_world_raycast_capture(uint32_t esp)
 {
-    if (!mode() || !guest_ok(esp, 12u)) return;
+    /* Raycast sightings are pure diagnostics (collision sources are
+     * statics only) and mesh_raycast is a hot AI/LOS path: mode 1. */
+    if (mode() != 1 || !guest_ok(esp, 12u)) return;
     uint32_t ret = RD32(esp), obj = RD32(esp + 4u), q = RD32(esp + 8u);
     if (!guest_ok(obj, 0xA8u) || !guest_ok(q, 0x24u)) { world_rejects++; return; }
     world_ray_calls++;
@@ -522,8 +546,11 @@ static void world_nearest(const double p[3])
  * re-simulated (no wake path exists), so nothing can pass a wall
  * because of it. Awake sims are never evicted. */
 #define WG_POOL         4
-#define WG_CAND_MAX     64
-#define WG_REGION_XY    10.0    /* m half-extent around cache centre */
+#define WG_REGION_XY    7.0     /* m half-extent: 3 m travel refresh +
+                                 * one tick of travel + limb reach +
+                                 * margin; 10 m only fed the BVH far
+                                 * triangles no limb could reach
+                                 * before the next refresh */
 #define WG_REGION_ZLO   (-4.0)  /* local z, latched ground = 0 */
 #define WG_REGION_ZHI   7.0
 #define WG_GROUPS_MAX   512
@@ -660,10 +687,20 @@ static int wg_tri_accept(const RdTriangle *t, const double c[3])
         hi[1] < c[1]-WG_REGION_XY || lo[1] > c[1]+WG_REGION_XY ||
         hi[2] < WG_REGION_ZLO || lo[2] > WG_REGION_ZHI) return 0;
     RdVec e1 = rd_sub(t->v[1], t->v[0]), e2 = rd_sub(t->v[2], t->v[0]);
-    if (rd_len(e1) > 50.0f || rd_len(e2) > 50.0f ||
-        rd_len(rd_sub(t->v[2], t->v[1])) > 50.0f) return -1;
+    RdVec e3 = rd_sub(t->v[2], t->v[1]);
+    if (rd_dot(e1, e1) > 2500.0f || rd_dot(e2, e2) > 2500.0f ||
+        rd_dot(e3, e3) > 2500.0f) return -1;   /* squared: no sqrts */
     return rd_len(rd_cross(e1, e2)) > 2e-6f ? 1 : -2;  /* area > 1e-6 m2 */
 }
+/* Per-object transformed-vertex cache: indexed geometry shares each
+ * vertex across ~6 triangles, and wg_point is a double-precision
+ * transform, so re-transforming 3 vertices per examined triangle
+ * (up to 65536) was most of an extraction spike. On a miss the exact
+ * same wg_point arithmetic runs, so output is bit-identical. */
+static float wg_vcache[WG_VERTS_MAX][3];
+static unsigned wg_vstamp[WG_VERTS_MAX];
+static unsigned char wg_vok[WG_VERTS_MAX];
+static unsigned wg_vgen;
 /* Decode one candidate into wg_buf from n, per-object caps below.
  * Returns triangles added. */
 static int wg_extract_obj(const WgCand *c, const RdSim *s, const double ctr[3],
@@ -681,6 +718,7 @@ static int wg_extract_obj(const WgCand *c, const RdSim *s, const double ctr[3],
         !guest_ok(verts, nverts * stride)) { st->verts_rejects++; return 0; }
     if (fabsf(w->scale[0]-1.0f) > 0.001f || fabsf(w->scale[1]-1.0f) > 0.001f ||
         fabsf(w->scale[2]-1.0f) > 0.001f) st->nonunit_scale++;
+    if (++wg_vgen == 0) { memset(wg_vstamp, 0, sizeof(wg_vstamp)); wg_vgen = 1; }
     int added = 0, examined_obj = 0, gi = 0;
     for (; g && gi < WG_GROUPS_MAX; gi++) {
         if (!guest_ok(g, hdr)) break;
@@ -706,12 +744,18 @@ static int wg_extract_obj(const WgCand *c, const RdSim *s, const double ctr[3],
                 for (int k = 0; k < 3 && ok; k++) {
                     uint32_t vi = base + RD16(g + hdr + 2u * (i + (uint32_t)k));
                     if (vi >= nverts) { ok = 0; break; }
-                    uint32_t a = verts + vi * stride;
-                    double v[3], l[3];
-                    for (int j = 0; j < 3; j++)
-                        v[j] = RDF32(a + 4u * (uint32_t)j);
-                    ok = wg_point(w, s, v, l);
-                    t.v[k] = rd_v((float)l[0], (float)l[1], (float)l[2]);
+                    if (wg_vstamp[vi] != wg_vgen) {
+                        uint32_t a = verts + vi * stride;
+                        double v[3], l[3] = { 0, 0, 0 };
+                        for (int j = 0; j < 3; j++)
+                            v[j] = RDF32(a + 4u * (uint32_t)j);
+                        wg_vok[vi] = (unsigned char)wg_point(w, s, v, l);
+                        for (int j = 0; j < 3; j++) wg_vcache[vi][j] = (float)l[j];
+                        wg_vstamp[vi] = wg_vgen;
+                    }
+                    ok = wg_vok[vi];
+                    t.v[k] = rd_v(wg_vcache[vi][0], wg_vcache[vi][1],
+                                  wg_vcache[vi][2]);
                 }
                 int acc = ok ? wg_tri_accept(&t, ctr) : -2;
                 if (acc != 1) {
@@ -770,15 +814,17 @@ static int wg_sel_cmp(const void *a, const void *b)
     double d = wg_sel_score[*(const int *)a] - wg_sel_score[*(const int *)b];
     return d < 0.0 ? -1 : d > 0.0 ? 1 : 0;
 }
-/* Over the solver cap, keep the nearest RD_TRI_MAX by triangle-AABB
+/* Over the install base, keep the nearest by triangle-AABB
  * distance to the CACHE centre (not the seed pelvis, wrong after
  * travel). The old build extracted in face-group order straight into
  * a 2048 buffer, so one containing building could spend it all on
  * roof/far walls before its floor or any prop, and the solver's own
  * nearest-set eviction never ran. Returns triangles in wg_sel. */
+#define WG_INSTALL_BASE (RD_TRI_MAX < 1024 ? RD_TRI_MAX : 1024)  /* far fill */
+#define WG_NEAR_M       3.5     /* wall/crate behind the guard lives here */
 static int wg_select(int tris, const double ctr[3])
 {
-    if (tris <= RD_TRI_MAX) {
+    if (tris <= WG_INSTALL_BASE) {
         memcpy(wg_sel, wg_buf, (size_t)tris * sizeof(wg_sel[0]));
         memcpy(wg_sel_flags, wg_flags, (size_t)tris * sizeof(wg_sel_flags[0]));
         return tris;
@@ -798,12 +844,22 @@ static int wg_select(int tris, const double ctr[3])
         }
         wg_sel_idx[i] = i; wg_sel_score[i] = d2;
     }
+    /* Adaptive cap: every triangle within WG_NEAR_M of the cache
+     * centre is kept (up to the solver hard cap), far triangles only
+     * fill to WG_INSTALL_BASE. A wall behind the guard is near by
+     * construction; anything dropped is >3.5 m away and the 3 m
+     * travel refresh rebuilds before the body can reach it. */
+    int near_n = 0;
+    for (int i = 0; i < tris; i++) near_n += wg_sel_score[i] <= WG_NEAR_M*WG_NEAR_M;
+    int target = near_n > WG_INSTALL_BASE ? near_n : WG_INSTALL_BASE;
+    if (target > RD_TRI_MAX) target = RD_TRI_MAX;
+    if (target > tris) target = tris;
     qsort(wg_sel_idx, (size_t)tris, sizeof(wg_sel_idx[0]), wg_sel_cmp);
-    for (int i = 0; i < RD_TRI_MAX; i++) {
+    for (int i = 0; i < target; i++) {
         wg_sel[i] = wg_buf[wg_sel_idx[i]];
         wg_sel_flags[i] = wg_flags[wg_sel_idx[i]];
     }
-    return RD_TRI_MAX;
+    return target;
 }
 /* Diagnostic only: highest near-horizontal selected triangle over the
  * pelvis xy, local z in -1..+0.3 m, or -999. Never moves the plane
@@ -838,8 +894,17 @@ static double wg_floor_tri_z(int tris, const double ctr[3])
  * and per-object caps are above the solver cap, then wg_select keeps
  * the nearest RD_TRI_MAX. Latched ground always kept. A zero-triangle
  * refresh keeps a previously installed cache instead of clearing it. */
-static void wg_build(Soldier *s, int initial, const char *reason)
+static void perf_extract_done(double t0, int built)
 {
+    double ms = (now_wall() - t0) * 1000.0;
+    perf_tick_extract_ms += ms; perf_extract_ms += ms;
+    if (ms > perf_worst_extract_ms) perf_worst_extract_ms = ms;
+    if (built) perf_builds++; else perf_skipped++;
+}
+/* Returns 1 if extraction actually ran, 0 on a signature skip. */
+static int wg_build(Soldier *s, int initial, const char *reason)
+{
+    double t0 = now_wall();
     WgStats st; memset(&st, 0, sizeof(st));
     double ctr[3] = { s->sim.b[0].pos.x, s->sim.b[0].pos.y, s->sim.b[0].pos.z };
     const char *fallback = "none";
@@ -876,7 +941,9 @@ static void wg_build(Soldier *s, int initial, const char *reason)
                             (centre[2]-ctr[2])*(centre[2]-ctr[2]));
             c.surf = d - radius;
             c.key = fmax(c.surf, 0.0); c.radius = radius;
-            if (c.surf > 12.0) continue;
+            if (c.surf > 10.0) continue;   /* region corner is ~11.6 m;
+                                            * extreme-corner-only objects
+                                            * are unreachable pre-refresh */
             st.objs_near++;
             if (nc == WG_CAND_MAX && !wg_cand_better(&c, &cand[nc-1])) {
                 st.cand_dropped++; continue;
@@ -889,6 +956,34 @@ static void wg_build(Soldier *s, int initial, const char *reason)
             cand[j] = c;
         }
         st.cand = nc;
+        {   /* Candidate signature, sorted by registry index so a
+             * distance-order swap is not a change. Non-travel refresh
+             * with identical nearby objects+versions would extract
+             * the same geometry into a barely-moved region: skip it,
+             * keep the old cache AND its centre (travel is still
+             * measured from the cache that exists). Initial and
+             * travel builds always extract. */
+            int ids[WG_CAND_MAX]; unsigned vers[WG_CAND_MAX];
+            for (int i = 0; i < nc; i++) {
+                int id = (int)(cand[i].w - world_objs), j = i;
+                while (j > 0 && ids[j-1] > id) {
+                    ids[j] = ids[j-1]; vers[j] = vers[j-1]; j--;
+                }
+                ids[j] = id; vers[j] = cand[i].w->version;
+            }
+            int same = s->wg_sig_valid && nc == s->wg_sig_n &&
+                !memcmp(ids, s->wg_sig_ids, (size_t)nc * sizeof(ids[0])) &&
+                !memcmp(vers, s->wg_sig_versions, (size_t)nc * sizeof(vers[0]));
+            if (same && !initial && strcmp(reason, "travel")) {
+                s->wg_at = game_time;
+                s->wg_generation = world_generation;
+                perf_extract_done(t0, 0);
+                return 0;
+            }
+            memcpy(s->wg_sig_ids, ids, (size_t)nc * sizeof(ids[0]));
+            memcpy(s->wg_sig_versions, vers, (size_t)nc * sizeof(vers[0]));
+            s->wg_sig_n = nc; s->wg_sig_valid = 1;
+        }
         int old_objs[WG_OBJS_MAX], old_n = s->wg_objs_n;
         unsigned old_versions[WG_OBJS_MAX];
         memcpy(old_objs, s->wg_objs, sizeof(old_objs));
@@ -940,7 +1035,10 @@ static void wg_build(Soldier *s, int initial, const char *reason)
     s->wg_at = game_time;
     s->wg_generation = world_generation;
     if (installed) s->wg_zero_logs = 0;
-    else if (!initial && ++s->wg_zero_logs > 3) return;
+    else if (!initial && ++s->wg_zero_logs > 3) {
+        perf_extract_done(t0, 1);
+        return 1;
+    }
     rt_log("ragdoll-world: colliders node=%08x build=%s reason=%s objs_near=%d objs=%d "
            "tris=%d extracted=%d installed=%d transparent=%d rejects chain=%d prim=%d tri=%d "
            "solver=%d overflow=%d examined=%d nonunit_scale=%d seed_inside=%d "
@@ -957,28 +1055,34 @@ static void wg_build(Soldier *s, int initial, const char *reason)
            st.degenerate_rejects, st.groups_trunc, st.verts_rejects,
            st.radius_rejects, floor_z < -900.0 ? -999.0 : floor_z * 100.0,
            st.registry_static, st.registry, ctr[0], ctr[1], ctr[2], fallback);
+    perf_extract_done(t0, 1);
+    return 1;
 }
 /* Awake only: travelled >3 m, or 0.5 s with no triangles, an
  * extracted object changed, or the REGISTRY grew/changed at all.
  * The last is the stationary-crumple fix: a corpse with any triangles
  * installed used to keep its death-instant cache forever, so a crate
  * first submitted a frame later stayed non-solid for the whole sim.
- * Busy camera movement can rebuild every 0.5 s while awake (at most
- * 2 sims, capped extraction, reason logged; device cost unmeasured).
+ * The candidate signature in wg_build makes the common case (the
+ * change was nowhere near this corpse) a registry scan only, and
+ * step_sims runs at most one actual refresh extraction per player
+ * tick, travel first.
  * Sleeping sims keep their last cache and are not re-simulated. */
-static void wg_refresh_check(Soldier *s)
+static int wg_refresh_check(Soldier *s, int travel_phase)
 {
-    if (!s->sim_on || s->sim.sleeping) return;
+    if (!s->sim_on || s->sim.sleeping) return 0;
     double dx = s->sim.b[0].pos.x - s->wg_centre[0];
     double dy = s->sim.b[0].pos.y - s->wg_centre[1];
-    if (hypot(dx, dy) > 3.0) { wg_build(s, 0, "travel"); return; }
-    if (game_time - s->wg_at < 0.5) return;
-    if (!s->sim.tri_n) { wg_build(s, 0, "zero"); return; }
+    if (hypot(dx, dy) > 3.0)
+        return travel_phase ? wg_build(s, 0, "travel") : 0;
+    if (travel_phase || game_time - s->wg_at < 0.5) return 0;
+    if (!s->sim.tri_n) return wg_build(s, 0, "zero");
     for (int i = 0; i < s->wg_objs_n; i++)
-        if (world_objs[s->wg_objs[i]].version != s->wg_versions[i]) {
-            wg_build(s, 0, "changed"); return;
-        }
-    if (world_generation != s->wg_generation) wg_build(s, 0, "registry");
+        if (world_objs[s->wg_objs[i]].version != s->wg_versions[i])
+            return wg_build(s, 0, "changed");
+    if (world_generation != s->wg_generation)
+        return wg_build(s, 0, "registry");
+    return 0;
 }
 
 /* Clip-delta shot diagnostics. Proven fields (igi_cheats.c): player
@@ -1255,10 +1359,27 @@ static void corpse_solid_diag(void)
  * keeps retail culling (probes are entry-only; no exit hook exists).
  * The octree collect is counted read-only, never appended to: if a
  * corpse still gaps, the vis-gap line names which gate is left. */
+/* Compact sim_on list, rebuilt at the end of each player tick.
+ * sim_corpse_for runs on EVERY object_cull/mesh_draw/collect call;
+ * scanning soldiers[] there touched 48 cache lines ~90 KB apart
+ * (Soldier embeds RdSim) per rendered object, ragdoll or not. Now
+ * no corpse = one integer test, else a short dense array. A corpse
+ * starting/stopping mid-tick joins/leaves at that tick's rebuild,
+ * before the render that follows it. */
+static Soldier *sim_list[MAX_SOLDIERS];
+static int sim_list_n;
+static void sim_list_rebuild(void)
+{
+    sim_list_n = 0;
+    for (int i = 0; i < MAX_SOLDIERS; i++)
+        if (soldiers[i].node && soldiers[i].sim_on)
+            sim_list[sim_list_n++] = &soldiers[i];
+}
 static Soldier *sim_corpse_for(uint32_t obj)
 {
-    for (int i = 0; i < MAX_SOLDIERS; i++)
-        if (soldiers[i].node == obj && soldiers[i].sim_on) return &soldiers[i];
+    for (int i = 0; i < sim_list_n; i++)
+        if (sim_list[i]->node == obj && sim_list[i]->sim_on)
+            return sim_list[i];
     return NULL;
 }
 float igi_ragdoll_cull_radius(uint32_t obj, float retail_units,
@@ -1269,6 +1390,15 @@ float igi_ragdoll_cull_radius(uint32_t obj, float retail_units,
     if (!s || !guest_ok(obj, 0x38u)) return retail_units;
     s->vis_cull[site]++; s->vis_cull_at[site] = game_time;
     double node[3]; read_pos(obj, node);   /* live node: sphere centre */
+    if (s->sim.sleeping && s->vis_need_valid &&
+        !memcmp(node, s->vis_need_node, sizeof(node))) {
+        /* Sleeping pose + unmoved node: the 241-point envelope walk
+         * below would recompute the same radius every cull call. */
+        float need = (float)(s->vis_need_m * UNITS_PER_METRE);
+        return (mode() >= 2 && isfinite(retail_units) &&
+                retail_units > 0.0f && need > retail_units)
+             ? need : retail_units;
+    }
     double far = 0.0;
     for (int i = 0; i < RD_BODIES; i++) {
         const RdBody *b = &s->sim.b[i];
@@ -1290,6 +1420,8 @@ float igi_ragdoll_cull_radius(uint32_t obj, float retail_units,
      * a NaN/non-positive retail radius. */
     double need_m = far + 1.5;
     if (need_m > 16.0) need_m = 16.0;
+    s->vis_need_m = need_m; s->vis_need_valid = s->sim.sleeping;
+    memcpy(s->vis_need_node, node, sizeof(node));
     float need = (float)(need_m * UNITS_PER_METRE);
     float used = (mode() >= 2 && isfinite(retail_units) &&
                   retail_units > 0.0f && need > retail_units)
@@ -1422,6 +1554,7 @@ static void start_sim(Soldier *s, float delta, float max_health)
         (float)hypot(s->vel[0], s->vel[1]));
     rd_set_death_profile(&s->sim, stationary, cls, s->node);
     s->wg_objs_n = s->wg_dropped_n = s->wg_zero_logs = 0;
+    s->wg_sig_valid = 0; s->vis_need_valid = 0;
     s->vis_seen = s->vis_gap_logged = s->vis_logs = 0;
     s->vis_cull[0] = s->vis_cull[1] = s->vis_outside[0] = s->vis_outside[1] = 0;
     s->vis_collect = 0;
@@ -1439,7 +1572,7 @@ static void start_sim(Soldier *s, float delta, float max_health)
                      cls == RD_IMPULSE_HEAVY ? 0.05f : 0.08f);
     rd_impulse(&s->sim, dir, speed);
     s->sim_on = 1;
-    world_nearest(s->pos);
+    if (mode() == 1) world_nearest(s->pos);   /* 9 log lines: diag only */
     rt_log("ragdoll: sim start node=%08x skel=%08x mode=%d ground=%.2f feet_z=%.2f,%.2f "
            "vel=%.2f,%.2f stationary=%.2f damage_class=%s class_e=%.2f "
            "proxy_impulse=%.2fm/s dir=%.2f,%.2f,%.2f delta=%.3f ratio=%.3f "
@@ -1540,18 +1673,56 @@ static void poll_deaths(void)
     }
 }
 
+/* Fixed-step budget. The old loop ran up to 4 rounds per player
+ * tick and KEPT the remaining debt (reset only past 0.25 s), so one
+ * slow frame bought several ticks of 4x solver work -- the lag fed
+ * itself, 8 rd_step calls a tick at 2 awake. Now: debt is capped at
+ * 2 rounds (excess dropped and counted, never deferred), at most 2
+ * rounds a tick, and if the first round alone blew the wall budget
+ * the rest of the debt is dropped too. Under sustained lag the
+ * corpse falls in slight slow motion instead of dragging the game
+ * down with it; at normal rate (1 round a 30 Hz tick, 1 per two
+ * 60 Hz ticks) nothing changes. Collision is never disabled to
+ * meet the budget -- fewer steps, same steps. */
+#define RD_STEP_DT      (1.0/30.0)
+#define RD_MAX_ROUNDS   2
+#define RD_ROUND_BUDGET_MS 9.0
 static void step_sims(double dt)
 {
-    for (int i = 0; i < MAX_SOLDIERS; i++) wg_refresh_check(&soldiers[i]);
+    int awake = 0;
+    for (int i = 0; i < MAX_SOLDIERS; i++) {
+        awake += soldiers[i].sim_on && !soldiers[i].sim.sleeping;
+        if (soldiers[i].sim_on && soldiers[i].sim.tri_n > perf_max_tris)
+            perf_max_tris = soldiers[i].sim.tri_n;
+    }
+    if (!awake) { step_acc = 0.0; return; }  /* none/sleeping: near zero,
+                                              * no debt, no perf log */
+    if (awake > perf_max_awake) perf_max_awake = awake;
+    /* At most one actual refresh extraction per tick, travel first;
+     * signature skips are scans and do not spend the slot. The other
+     * sim refreshes next tick (33 ms), not the same frame. */
+    int built = 0;
+    for (int phase = 1; phase >= 0 && !built; phase--)
+        for (int i = 0; i < MAX_SOLDIERS && !built; i++)
+            built = wg_refresh_check(&soldiers[i], phase);
     step_acc += dt;
+    if (step_acc > RD_MAX_ROUNDS * RD_STEP_DT) {
+        perf_dropped_s += step_acc - RD_MAX_ROUNDS * RD_STEP_DT;
+        step_acc = RD_MAX_ROUNDS * RD_STEP_DT;
+    }
     int n = 0;
-    while (step_acc >= 1.0/30.0 && n++ < 4) {
-        step_acc -= 1.0/30.0;
+    while (step_acc >= RD_STEP_DT && n < RD_MAX_ROUNDS) {
+        double t0 = now_wall();
+        step_acc -= RD_STEP_DT;
+        n++;
         for (int i = 0; i < MAX_SOLDIERS; i++) {
             Soldier *s = &soldiers[i];
             if (!s->sim_on) continue;
             int was_sleeping = s->sim.sleeping;
-            if (!rd_step(&s->sim, 1.0f/30.0f)) {
+            unsigned det0 = s->sim.cache_detections;
+            int step_ok = rd_step(&s->sim, 1.0f/30.0f);
+            perf_cache_detections += s->sim.cache_detections - det0;
+            if (!step_ok) {
                 s->sim_on = 0; s->sim_failed = 1;
                 const RdInvalid *d = &s->sim.bad;
                 double w[3]; rd_to_world_d(&s->sim, d->pos, w);
@@ -1601,8 +1772,15 @@ static void step_sims(double dt)
                        s->sim.pen_sleep_refusals, s->sim.slept_penetrated);
             }
         }
+        double ms = (now_wall() - t0) * 1000.0;
+        perf_tick_solver_ms += ms; perf_solver_ms += ms; perf_steps++;
+        if (ms > perf_worst_solver_ms) perf_worst_solver_ms = ms;
+        if (ms > RD_ROUND_BUDGET_MS && step_acc >= RD_STEP_DT) {
+            perf_dropped_s += step_acc;     /* debt dropped, not deferred */
+            step_acc = 0.0;
+        }
     }
-    if (step_acc > 0.25) step_acc = 0.0;   /* pause: never catch up */
+    if (n > perf_max_steps) perf_max_steps = n;
 }
 
 /* ---- probes ------------------------------------------------------------ */
@@ -1635,6 +1813,7 @@ void igi_ragdoll_probe(struct Ctx *c, uint32_t func, uint32_t sp)
         return;
     }
     if (func != HOOK_PLAYER_UPDATE || !guest_ok(node, HUMAN_SIZE)) return;
+    perf_tick_solver_ms = perf_tick_extract_ms = 0.0;
     double wall = now_wall(), dt = 0.0;
     if (last_wall > 0.0) {
         dt = wall - last_wall;
@@ -1653,13 +1832,14 @@ void igi_ragdoll_probe(struct Ctx *c, uint32_t func, uint32_t sp)
         world_generation = 0;
         shots_seen = hit_logs = 0; last_shot_id = -1; last_shot_at = -1e9;
         census_counters_reset(); reject_logs = shape_near_logs = 0;
-        player_node = node; step_acc = 0.0; census_at = game_time;
+        player_node = node; step_acc = 0.0; census_at = perf_at = game_time;
+        sim_list_n = 0;
         rt_log("ragdoll: mission reset player=%08x mode=%d (1=diagnostics 2=writeback)",
                node, mode());
     }
     if (mode() != last_mode) {
         last_mode = mode();
-        rt_log("ragdoll: v5 mode=%d envelope-tracks sleep-pen-gate crumple damage-class world=static-render-triangles(lod0,latched-ground+feet-raise,slopes-not-terrain) visibility=expanded-sphere(native only) max_awake=2",
+        rt_log("ragdoll: v6 perf+reaction mode=%d envelope-tracks sleep-pen-gate crumple damage-class world=static-render-triangles(lod0,latched-ground+feet-raise,slopes-not-terrain) visibility=expanded-sphere(native only) max_awake=2",
                last_mode);
     }
     read_pos(node, player_pos);
@@ -1669,7 +1849,30 @@ void igi_ragdoll_probe(struct Ctx *c, uint32_t func, uint32_t sp)
     poll_watches();
     step_sims(dt);
     visibility_diag();
-    corpse_solid_diag();
+    if (mode() == 1) corpse_solid_diag();   /* would-push: diagnostics */
+    sim_list_rebuild();
+    {   double tick_ms = perf_tick_solver_ms + perf_tick_extract_ms;
+        if (tick_ms > perf_worst_tick_ms) perf_worst_tick_ms = tick_ms;
+        perf_ticks++;
+        if (game_time - perf_at >= 1.0) {
+            if (perf_steps || perf_builds || perf_skipped)
+                rt_log("ragdoll: perf solver=%.1fms extract=%.1fms worst_tick=%.1fms "
+                       "worst_round=%.1fms worst_build=%.1fms steps=%u ticks=%u "
+                       "max_steps_tick=%d awake=%d tris=%d builds=%u sig_skips=%u "
+                       "cache_detections=%u dropped=%.2fs (1s)",
+                       perf_solver_ms, perf_extract_ms, perf_worst_tick_ms,
+                       perf_worst_solver_ms, perf_worst_extract_ms, perf_steps,
+                       perf_ticks, perf_max_steps, perf_max_awake, perf_max_tris,
+                       perf_builds, perf_skipped, perf_cache_detections,
+                       perf_dropped_s);
+            perf_at = game_time;
+            perf_solver_ms = perf_extract_ms = perf_worst_tick_ms = 0.0;
+            perf_worst_solver_ms = perf_worst_extract_ms = perf_dropped_s = 0.0;
+            perf_steps = perf_builds = perf_skipped = perf_ticks = 0;
+            perf_cache_detections = 0;
+            perf_max_awake = perf_max_steps = perf_max_tris = 0;
+        }
+    }
     if (game_time - census_at >= 10.0) {
         census_at = game_time;
         int n=0, bound=0, dead=0, sim=0;
@@ -1690,7 +1893,7 @@ void igi_ragdoll_probe(struct Ctx *c, uint32_t func, uint32_t sp)
             sleeping += soldiers[i].sim_on && soldiers[i].sim.sleeping;
         rt_log("ragdoll: diag census shots=%u clip_rejects=%u roster=%d watches=%d sleeping=%d vis_gaps=%u",
                shots_seen, clip_rejects, roster_n, nw, sleeping, vis_gaps);
-        world_census();
+        if (mode() == 1) world_census();
         census_counters_reset();
     }
 }
