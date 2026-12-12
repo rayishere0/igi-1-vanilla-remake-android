@@ -437,7 +437,7 @@ int main(void){
                 wall_x(w?4.0f:-4.0f,y,y+8.0f/(12*u),z,z+3.0f/(3*u)); }
         }
         double step_t=0,install_t=0; int steps=0,allvalid=1;
-        unsigned cand=0,tests=0,contacts=0;
+        unsigned cand=0,tests=0,contacts=0,det=0;
         for(int rep=0;rep<30;rep++){
             rd_init(&s,STAND,0);
             double i0=now_s(); if(want) rd_set_triangles(&s,mesh,mesh_n,0); install_t+=now_s()-i0;
@@ -446,12 +446,13 @@ int main(void){
             double t0=now_s();
             for(int i=0;i<45;i++){ if(!rd_step(&s,1.0f/30)) allvalid=0; steps++; }
             step_t+=now_s()-t0;
-            cand+=s.tri_candidates; tests+=s.tri_broadphase_tests; contacts+=s.tri_contacts; }
+            cand+=s.tri_candidates; tests+=s.tri_broadphase_tests; contacts+=s.tri_contacts; det+=s.cache_detections; }
+        /* candidate/test counters are per cache detection now. */
         printf("perf tris=%d: %.3f ms/step awake (30Hz), install+BVH %.2f ms, "
-          "candidates/substep=%.1f broadphase tri tests/substep=%.1f tri contacts/step=%.0f\n",
+          "candidates/step=%.1f broadphase tri tests/step=%.1f tri contacts/step=%.0f cache detections/step=%.1f\n",
           want,step_t*1000.0/steps,install_t*1000.0/30,
-          steps?(double)cand/(steps*32.0):0,steps?(double)tests/(steps*32.0):0,
-          steps?(double)contacts/steps:0);
+          steps?(double)cand/steps:0,steps?(double)tests/steps:0,
+          steps?(double)contacts/steps:0,steps?(double)det/steps:0);
         if(want) CHECK(allvalid&&s.tri_n==want&&mesh_n==want,
           "perf scene %d tris installed, 30 reps valid",want);
     }
