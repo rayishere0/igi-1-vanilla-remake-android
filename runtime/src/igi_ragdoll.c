@@ -1,4 +1,4 @@
-/* Stage-1/2 Euphoria-style active ragdoll: our own behaviour recreation
+/* Stage-1/2/3 Euphoria-style active ragdoll: our own behaviour recreation
  * (literal Euphoria is proprietary middleware; no 1:1 is claimed, and
  * "no glitches" is the acceptance bar, not a guarantee). Solver:
  * runtime/include/ragdoll_solver.h, host-proven by
@@ -14,13 +14,23 @@
  * soldiers unchanged) and a damage-class impulse (restrained at
  * ratio<=1, capped overkill extension only if the guest preserves
  * overkill Damage; no weapon is identified). The solver also gained
- * generic world colliders, host-tested only -- NO guest colliders are
- * fed, because no world roster/query parameters are proven. Corpse
+ * generic world colliders. Stage 3 feeds real world geometry:
+ * render triangles (LOD slot 0) of static_draw objects, decoded
+ * host-side from the guest vertex/face-group arrays native_mesh.c
+ * already reads, extracted around the corpse at sim start and on
+ * bounded refresh, double-sided in the solver with the latched
+ * ground kept (terrain is NOT triangles yet). It also grows the
+ * host-side culling sphere of a sim_on corpse to the body the
+ * palette draws, in object_cull/mesh_draw only, no guest field
+ * written. Corpse
  * lifetime, would-push solidity, world sightings and clip deltas are
  * read-only diagnostics for the same reason: no retail despawn timer,
  * safe player-position write, or weapon identity exists in the seams.
- * Limits unchanged in game: one latched ground plane, no walls/
- * slopes/stairs/props, no hit body part, corpses not solid, our 90 s
+ * Limits in game: latched ground plane for terrain (slopes fail
+ * soft onto it), static render triangles only (no dynamic/mesh_draw
+ * props, bent objects, humans, or anything never submitted to
+ * static_draw this mission; LOD slot 0 content is device-unproven),
+ * no hit body part, corpses not solid, our 90 s
  * writeback hand-back unchanged, max 2 awake sims.
  *
  * Seams (same evidence as igi_cigarette.c / cigprop.c): soldiers from
@@ -82,6 +92,7 @@
 #define CORPSE_KEEP_S    90.0
 #define BIND_MAX_M       0.75
 #define BIND_MARGIN_M    0.50
+#define WG_OBJS_MAX      48
 
 typedef struct Soldier {
     uint32_t node, skel;
@@ -109,7 +120,19 @@ typedef struct Soldier {
     double census_at;
     uint32_t census_mesh, census_desc, census_rigid;
     int census_nverts, census_dead, census_sim, census_valid;
+    /* World-collision cache identity (triangles live in the pool
+     * mesh attached to sim; see wg_build). */
+    double wg_centre[3], wg_at;
+    int wg_objs[WG_OBJS_MAX], wg_objs_n, wg_zero_logs;
+    unsigned wg_versions[WG_OBJS_MAX];
+    int wg_dropped[16], wg_dropped_n;
+    /* Visibility diagnostics (see igi_ragdoll_cull_radius). */
+    unsigned vis_cull[2], vis_outside[2], vis_collect;
+    uint32_t vis_kind;
+    double vis_cull_at[2], vis_collect_at;
+    int vis_seen, vis_gap_logged, vis_logs;
 } Soldier;
+static unsigned vis_gaps;
 
 static Soldier soldiers[MAX_SOLDIERS];
 static uint32_t player_node;
@@ -139,16 +162,26 @@ static double now_wall(void)
 }
 static int guest_ok(uint32_t a, uint32_t n)
 { return a >= 0x10000u && a + n >= a && a + n < g_guest_mem_size; }
-static uint32_t soldier_type(void)
+static uint32_t find_task_type(const char *name)
 {
-    static uint32_t t = 0xFFFFu;
-    if (t != 0xFFFFu) return t;
     for (uint32_t i = 0; i < TASK_TYPE_COUNT; i++) {
         uint32_t e = TASK_TYPES + i * 0x30u, n = RD32(e);
         if (RD8(e + 0x25u) && n >= GUEST_IMAGE_BASE && n < g_guest_mem_size &&
-            strncmp((const char *)g_mem + n, "HumanSoldier", 64) == 0)
-            return t = i;
+            strncmp((const char *)g_mem + n, name, 64) == 0)
+            return i;
     }
+    return 0xFFFFu;
+}
+static uint32_t soldier_type(void)
+{
+    static uint32_t t = 0xFFFFu;
+    if (t == 0xFFFFu) t = find_task_type("HumanSoldier");
+    return t;
+}
+static uint32_t player_type(void)
+{
+    static uint32_t t = 0xFFFFu;
+    if (t == 0xFFFFu) t = find_task_type("HumanPlayer");
     return t;
 }
 static int node_alive(uint32_t node)
@@ -181,14 +214,15 @@ static void read_pos(uint32_t node, double p[3])
         p[i] = RDF64(node + HUMAN_POS + 8u * (uint32_t)i) / UNITS_PER_METRE;
 }
 
-/* ---- stage-2 read-only diagnostics --------------------------------------
+/* ---- stage-2 diagnostics + stage-3 world geometry -------------------
  * Everything below is host state plus bounded guest READS. No guest
  * function is called and no guest byte is written here, so ragdoll=1
  * stays zero guest writes overall and ragdoll=0 never reaches it.
- * Why diagnostics and not features: no retail corpse timer/removal
- * condition, no safe player-position write, no world-object roster or
- * raycast parameters, and no weapon identity are proven in this repo.
- * One device run of these logs is what proves (or kills) each seam. */
+ * Why the rest is diagnostics and not features: no retail corpse
+ * timer/removal condition, no safe player-position write, no proven
+ * collision-record/raycast parameters, and no weapon identity exist
+ * in this repo. Render triangles are the exception: their decoder
+ * is proven by native_mesh.c, so statics collide for real below. */
 
 static void type_name_buf(uint32_t type, char out[33])
 {
@@ -211,12 +245,16 @@ static void type_name_buf(uint32_t type, char out[33])
 
 /* World sightings: mesh_raycast (0x4C1840) and static_draw (0x49DF60)
  * entry arguments, observed before NATIVE_ENTRY so a declined native
- * path still counts. Fixed hash registry, bounded probing, chain walk
- * only on a first sighting from a new source, counters in the hot
- * path, no hot-path logging. Cached addresses are never trusted for
- * gameplay -- this only measures roster coverage, callers and the
- * parameters real callers pass. */
-#define WORLD_OBJS 512
+ * path (and, for statics, the frustum cull) still counts: a wall
+ * submitted once this mission stays registered when the camera turns
+ * away. Fixed hash registry, bounded probing, counters plus an
+ * identity/transform snapshot at most once a second per static in
+ * the hot path, no hot-path logging, no triangle copying here.
+ * Cached addresses are never trusted blindly: extraction revalidates
+ * type+model and the whole chain before reading geometry. Raycast
+ * sightings stay diagnostics only (unclassified population); only
+ * static_draw objects are collision sources. */
+#define WORLD_OBJS 2048
 #define WORLD_CALLERS 32
 typedef struct WorldObj {
     uint32_t obj, type, a4;
@@ -224,6 +262,15 @@ typedef struct WorldObj {
     int seen;              /* 1 raycast, 2 static_draw */
     int tris, coll_idx, m28;
     unsigned calls;
+    /* Static snapshot: model obj+0x6C, raw origin obj+0x20 (double
+     * engine units -- metres would lose the double discipline),
+     * rotation rows obj+0x70, scale obj+0x98. version bumps only
+     * when the snapshot actually changes (moving statics). */
+    uint32_t model;
+    double origin_u[3], snap_at;
+    float rot[9], scale[3];
+    unsigned version;
+    int snapshot;
 } WorldObj;
 typedef struct WorldCaller {
     uint32_t ret;
@@ -239,8 +286,8 @@ static unsigned world_ray_calls, world_static_calls, world_overflow, world_rejec
 
 static WorldObj *world_obj_for(uint32_t obj, int create)
 {
-    unsigned h = (obj * 2654435761u) >> 23;
-    for (int i = 0; i < 16; i++) {
+    unsigned h = (obj * 2654435761u) >> 21;
+    for (int i = 0; i < 32; i++) {
         WorldObj *w = &world_objs[(h + (unsigned)i) % WORLD_OBJS];
         if (w->obj == obj) return w;
         if (!w->obj) {
@@ -277,6 +324,38 @@ static void world_chain(WorldObj *w, int coll_idx)
     uint32_t tris = RD32(coll);
     w->tris = tris <= 1000000u ? (int)tris : -2;
     w->coll_idx = coll_idx;
+}
+/* Identity/transform snapshot of one static. An address reused as a
+ * different type/model restarts as a new object (diagnostics and all)
+ * instead of colliding with the previous object's transform. */
+static void world_snapshot(WorldObj *w)
+{
+    uint32_t type = RD16(w->obj + HUMAN_TYPE);
+    uint32_t model = RD32(w->obj + HUMAN_MODELS);
+    if (w->snapshot && (type != w->type || model != w->model)) {
+        uint32_t obj = w->obj; unsigned calls = w->calls;
+        memset(w, 0, sizeof(*w));
+        w->obj = obj; w->calls = calls; w->seen = 2;
+        w->tris = -1; w->coll_idx = -1; w->m28 = -1;
+    }
+    double origin[3]; float rot[9], scale[3];
+    for (int k = 0; k < 3; k++) {
+        origin[k] = RDF64(w->obj + HUMAN_POS + 8u * (uint32_t)k);
+        scale[k] = (float)RDF32(w->obj + 0x98u + 4u * (uint32_t)k);
+    }
+    for (int k = 0; k < 9; k++)
+        rot[k] = (float)RDF32(w->obj + 0x70u + 4u * (uint32_t)k);
+    int changed = !w->snapshot || type != w->type || model != w->model ||
+                  memcmp(origin, w->origin_u, sizeof(origin)) ||
+                  memcmp(rot, w->rot, sizeof(rot)) ||
+                  memcmp(scale, w->scale, sizeof(scale));
+    w->type = type; w->model = model;
+    memcpy(w->origin_u, origin, sizeof(origin));
+    memcpy(w->rot, rot, sizeof(rot));
+    memcpy(w->scale, scale, sizeof(scale));
+    read_pos(w->obj, w->pos);
+    w->snap_at = game_time; w->snapshot = 1;
+    if (changed) w->version++;
 }
 void igi_ragdoll_world_raycast_capture(uint32_t esp)
 {
@@ -330,17 +409,21 @@ void igi_ragdoll_world_static_capture(uint32_t esp)
     uint32_t ref = RD32(esp + 4u);
     if (!guest_ok(ref, 4u)) { world_rejects++; return; }
     uint32_t obj = RD32(ref);
-    if (!guest_ok(obj, 0xA8u)) { world_rejects++; return; }
+    if (!guest_ok(obj, 0xF0u)) { world_rejects++; return; }
     world_static_calls++;
     WorldObj *w = world_obj_for(obj, 1);
     if (!w) return;
     w->calls++; w->last_seen = game_time;
-    /* Record 0 is a probe only, not an assumed correct collision index;
-     * a raycast sighting with its real index wins if it came first. */
     if (!(w->seen & 2)) {
         int had_ray = w->seen & 1;
         w->seen |= 2;
+        world_snapshot(w);
+        /* Record 0 is a diagnostics probe only, not an assumed correct
+         * collision index; gameplay uses render triangles below. */
         if (!had_ray) world_chain(w, 0);
+    } else if (game_time - w->snap_at >= 1.0) {
+        world_snapshot(w);      /* moving statics track, 1 s throttle */
+        if (w->tris == -1 && !(w->seen & 1)) world_chain(w, 0);
     }
 }
 static void world_census(void)
@@ -359,7 +442,7 @@ static void world_census(void)
     }
     rt_log("ragdoll-world: ray_calls=%u static_calls=%u callers=%d objs_ray=%d "
            "objs_static=%d overlap=%d with_coll_tris=%d overflow=%u rejects=%u "
-           "stale_sample=%d/%d (diagnostics only, no colliders fed)",
+           "stale_sample=%d/%d (collision source=static render tris)",
            world_ray_calls, world_static_calls, world_callers_n, ray, st, both,
            with_tris, world_overflow, world_rejects, stale, checked);
     for (int i = 0; i < world_callers_n && i < 8; i++) {
@@ -398,6 +481,353 @@ static void world_nearest(const double p[3])
                game_time - best[i]->last_seen,
                best[i]->pos[0], best[i]->pos[1], best[i]->pos[2]);
     }
+}
+
+/* ---- world collision: render triangles of static_draw objects -------
+ * Decoder proven by native_mesh.c (the software mesh renderer reads
+ * the same geometry block in plain guest memory) and native_static.c:
+ * chain model[0] -> +0xC -> +0xC = mesh, mesh+0x20 type 0/3,
+ * mesh+0x24 geom, geom+0 primitive (4 = triangle list, gated),
+ * vertex count/array/stride and the face-group chain per type below,
+ * group vertex base into the guest vertex array (NOT the D3D VB
+ * base), cnt/3 triangles. LOD slot 0 only: the canonical mesh
+ * object_cull bounds and mesh_draw renders, no guest LOD call; what
+ * slot 0 contains versus the drawn LOD is the main device risk.
+ * Transform as static_draw draws it: origin + R . (scale . v),
+ * per-axis scale for both types, double all the way into the local
+ * sim frame (absolute float32 would re-import the PR #40 ulp bug).
+ * Transparent groups are INCLUDED and tagged (chain-link fences and
+ * glass live there, native_tquad.c; foliage cards become solid,
+ * bounded by the region clip), untextured groups included and
+ * tagged, humans and the corpse's own node excluded, children not
+ * walked (unclassified), mesh_draw/bend/terrain not sources.
+ * Terrain keeps the latched plane: slopes fail soft onto it.
+ * Every deref guest_ok, every count capped, any gate failure skips
+ * and counts -- never clamped into something else, never fails the
+ * sim (fallback is PR #41 behaviour: latched plane only).
+ *
+ * Memory: RdSim embeds no triangles. A pool of 4 caller-owned
+ * RdTriMesh serves at most 2 awake sims plus the most recent settled
+ * corpses; settled sim_on corpses can outnumber the pool (90 s
+ * keep), so claiming may detach the OLDEST SLEEPING corpse, which
+ * keeps its pose and latched ground -- a sleeping body is not
+ * re-simulated (no wake path exists), so nothing can pass a wall
+ * because of it. Awake sims are never evicted. */
+#define WG_POOL         4
+#define WG_CAND_MAX     64
+#define WG_REGION_XY    10.0    /* m half-extent around cache centre */
+#define WG_REGION_ZLO   (-4.0)  /* local z, latched ground = 0 */
+#define WG_REGION_ZHI   7.0
+#define WG_GROUPS_MAX   512
+#define WG_VERTS_MAX    32768u
+#define WG_EXAMINED_MAX 32768
+static RdTriMesh wg_pool[WG_POOL];
+static Soldier *wg_owner[WG_POOL];
+static RdTriangle wg_buf[RD_TRI_MAX];   /* one build at a time, game thread */
+static int wg_flags[RD_TRI_MAX];        /* 1 transparent, 2 untextured */
+
+typedef struct WgStats {
+    int registry, registry_static, objs_near, objs, examined;
+    int chain_rejects, prim_rejects, tri_rejects, overflow;
+    int nonunit_scale, seed_inside;
+} WgStats;
+typedef struct WgCand {
+    WorldObj *w;
+    uint32_t mesh, geom;
+    int mesh_type;
+    double surf;                /* dist(centre, corpse) - radius, m */
+} WgCand;
+
+static int wg_claim(Soldier *s)
+{
+    if (s->sim.tri_mesh) return 1;
+    int free_slot = -1, oldest = -1;
+    for (int i = 0; i < WG_POOL; i++) {
+        Soldier *o = wg_owner[i];
+        if (o && (!o->sim_on || o->sim.tri_mesh != &wg_pool[i])) {
+            if (o->sim.tri_mesh == &wg_pool[i])
+                rd_attach_tri_mesh(&o->sim, NULL);
+            o = wg_owner[i] = NULL;         /* stopped/reset/reused */
+        }
+        if (!o) { if (free_slot < 0) free_slot = i; }
+        else if (o->sim.sleeping &&
+                 (oldest < 0 || o->death_at < wg_owner[oldest]->death_at))
+            oldest = i;
+    }
+    int i = free_slot >= 0 ? free_slot : oldest;
+    if (i < 0) return 0;                    /* all awake: cannot happen at 2 */
+    if (wg_owner[i]) {
+        rt_log("ragdoll-world: pool evict sleeping node=%08x age=%.1fs "
+               "(pose+ground kept, sleeping is not re-simulated)",
+               wg_owner[i]->node, game_time - wg_owner[i]->death_at);
+        rd_attach_tri_mesh(&wg_owner[i]->sim, NULL);
+    }
+    wg_owner[i] = s;
+    rd_attach_tri_mesh(&s->sim, &wg_pool[i]);
+    return 1;
+}
+/* One mesh-local point (engine units) -> local sim frame, metres.
+ * Double throughout; float only in rd_from_world_d's result. */
+static int wg_point(const WorldObj *w, const RdSim *s, const double v_in[3],
+                    double out[3])
+{
+    double v[3], world_m[3];
+    for (int k = 0; k < 3; k++) {
+        v[k] = v_in[k] * (double)w->scale[k];
+        if (!isfinite(v[k]) || fabs(v[k]) > 500.0 * UNITS_PER_METRE) return 0;
+    }
+    for (int r = 0; r < 3; r++)
+        world_m[r] = (w->origin_u[r]
+            + (double)w->rot[3*r]   * v[0]
+            + (double)w->rot[3*r+1] * v[1]
+            + (double)w->rot[3*r+2] * v[2]) / UNITS_PER_METRE;
+    RdVec l = rd_from_world_d(s, world_m);
+    out[0] = l.x; out[1] = l.y; out[2] = l.z;
+    return isfinite(l.x + l.y + l.z);
+}
+/* Revalidate one registry static and walk to its slot-0 geometry.
+ * Transform sanity (finite origin, scale 0.02..20, rotation rows
+ * near unit) is what makes a stale/reused address fail closed
+ * instead of producing a kilometre-wide invisible wall. */
+static int wg_chain(WorldObj *w, WgCand *c, WgStats *st)
+{
+    if (!w->snapshot || !guest_ok(w->obj, 0xF0u) ||
+        RD16(w->obj + HUMAN_TYPE) != w->type ||
+        RD32(w->obj + HUMAN_MODELS) != w->model) { st->chain_rejects++; return 0; }
+    for (int k = 0; k < 3; k++) {
+        double row = 0.0;
+        if (!isfinite(w->origin_u[k]) || !isfinite(w->scale[k]) ||
+            fabsf(w->scale[k]) < 0.02f || fabsf(w->scale[k]) > 20.0f) {
+            st->chain_rejects++; return 0;
+        }
+        for (int j = 0; j < 3; j++) {
+            double r = w->rot[3*k+j];
+            if (!isfinite(r)) { st->chain_rejects++; return 0; }
+            row += r * r;
+        }
+        if (row < 0.64 || row > 1.5625) { st->chain_rejects++; return 0; }
+    }
+    uint32_t model = w->model;
+    if (!guest_ok(model, 0x40u) || !RD16(model + 0x3Cu)) { st->chain_rejects++; return 0; }
+    uint32_t lod0 = RD32(model);
+    if (!guest_ok(lod0, 0x14u)) { st->chain_rejects++; return 0; }
+    uint32_t inner = RD32(lod0 + 0xCu);
+    if (!guest_ok(inner, 0x10u)) { st->chain_rejects++; return 0; }
+    uint32_t mesh = RD32(inner + 0xCu);
+    if (!guest_ok(mesh, 0x40u)) { st->chain_rejects++; return 0; }
+    uint32_t type = RD32(mesh + 0x20u), geom = RD32(mesh + 0x24u);
+    if ((type != 0 && type != 3) || !guest_ok(geom, 0x34u)) {
+        st->chain_rejects++; return 0;
+    }
+    if (RD32(geom) != 4u) { st->prim_rejects++; return 0; }  /* TRIANGLES */
+    c->w = w; c->mesh = mesh; c->geom = geom; c->mesh_type = (int)type;
+    return 1;
+}
+static int wg_tri_accept(const RdTriangle *t, const double c[3])
+{
+    double lo[3], hi[3];
+    for (int k = 0; k < 3; k++) {
+        lo[k] = hi[k] = rd_comp(t->v[0], k);
+        for (int i = 1; i < 3; i++) {
+            double q = rd_comp(t->v[i], k);
+            if (q < lo[k]) lo[k] = q;
+            if (q > hi[k]) hi[k] = q;
+        }
+    }
+    if (hi[0] < c[0]-WG_REGION_XY || lo[0] > c[0]+WG_REGION_XY ||
+        hi[1] < c[1]-WG_REGION_XY || lo[1] > c[1]+WG_REGION_XY ||
+        hi[2] < WG_REGION_ZLO || lo[2] > WG_REGION_ZHI) return 0;
+    RdVec e1 = rd_sub(t->v[1], t->v[0]), e2 = rd_sub(t->v[2], t->v[0]);
+    if (rd_len(e1) > 50.0f || rd_len(e2) > 50.0f ||
+        rd_len(rd_sub(t->v[2], t->v[1])) > 50.0f) return 0;
+    return rd_len(rd_cross(e1, e2)) > 2e-6f;   /* area > 1e-6 m2 */
+}
+/* Decode one candidate into wg_buf from n, at most to RD_TRI_MAX.
+ * Returns triangles added. */
+static int wg_extract_obj(const WgCand *c, const RdSim *s, const double ctr[3],
+                          int n, WgStats *st)
+{
+    WorldObj *w = c->w;
+    int t3 = c->mesh_type == 3;
+    uint32_t geom = c->geom;
+    uint32_t nverts = RD32(geom + (t3 ? 0x10u : 0x0Cu));
+    uint32_t verts  = RD32(geom + (t3 ? 0x14u : 0x10u));
+    uint32_t stride = t3 ? 0x28u : 0x20u;
+    uint32_t g      = RD32(geom + (t3 ? 0x1Cu : 0x14u));
+    uint32_t hdr    = t3 ? 0x20u : 0x1Cu;
+    if (nverts < 3 || nverts > WG_VERTS_MAX ||
+        !guest_ok(verts, nverts * stride)) { st->chain_rejects++; return 0; }
+    if (fabsf(w->scale[0]-1.0f) > 0.001f || fabsf(w->scale[1]-1.0f) > 0.001f ||
+        fabsf(w->scale[2]-1.0f) > 0.001f) st->nonunit_scale++;
+    int added = 0;
+    for (int gi = 0; g && gi < WG_GROUPS_MAX; gi++) {
+        if (!guest_ok(g, hdr)) break;
+        uint32_t ni = RD16(g + 0x0Cu), next = RD16(g + 0x0Eu);
+        uint32_t base = RD16(g + (t3 ? 0x14u : 0x12u));
+        int flags = (RD16(g + (t3 ? 0x18u : 0x16u)) ? 1 : 0)
+                  | (RD16(g + 0x10u) == 0xFFFFu ? 2 : 0);
+        if (guest_ok(g + hdr, ni * 2u))
+            for (uint32_t i = 0; i + 2 < ni; i += 3) {
+                if (n + added >= RD_TRI_MAX || st->examined >= WG_EXAMINED_MAX) {
+                    st->overflow++;
+                    return added;
+                }
+                st->examined++;
+                RdTriangle t; int ok = 1;
+                t.friction = -1.0f;
+                t.id = (int)(w - world_objs);
+                for (int k = 0; k < 3 && ok; k++) {
+                    uint32_t vi = base + RD16(g + hdr + 2u * (i + (uint32_t)k));
+                    if (vi >= nverts) { ok = 0; break; }
+                    uint32_t a = verts + vi * stride;
+                    double v[3], l[3];
+                    for (int j = 0; j < 3; j++)
+                        v[j] = RDF32(a + 4u * (uint32_t)j);
+                    ok = wg_point(w, s, v, l);
+                    t.v[k] = rd_v((float)l[0], (float)l[1], (float)l[2]);
+                }
+                if (!ok || !wg_tri_accept(&t, ctr)) { st->tri_rejects++; continue; }
+                wg_flags[n + added] = flags;
+                wg_buf[n + added++] = t;
+            }
+        if (next == 0xFFFFu) break;
+        g += next + hdr;               /* native_mesh.c group chain */
+    }
+    return added;
+}
+/* Seed-inside guard, initial build only. The solver eases capsule
+ * overlap out, but a sample CENTRE deep inside a closed prop is
+ * believed to be inside (host probe: toes 16 cm inside a crate
+ * never slept). Drop only SMALL low objects (<=2.5 m across,
+ * <=1.0 m tall) a seed body point sits >=8 cm inside horizontally
+ * and below the top: a thin wall has no 8 cm of inside, a building
+ * the guard stands in is far too large, a crate he stands ON has
+ * his feet at its top. A low stair prop he stands in can be lost;
+ * counted in the log, and the latched plane still carries him. */
+static int wg_seed_inside(const RdSim *s, int n, int added)
+{
+    if (!added) return 0;
+    double lo[3] = { 1e9, 1e9, 1e9 }, hi[3] = { -1e9, -1e9, -1e9 };
+    for (int i = n; i < n + added; i++)
+        for (int v = 0; v < 3; v++)
+            for (int k = 0; k < 3; k++) {
+                double q = rd_comp(wg_buf[i].v[v], k);
+                if (q < lo[k]) lo[k] = q;
+                if (q > hi[k]) hi[k] = q;
+            }
+    if (hi[0]-lo[0] > 2.5 || hi[1]-lo[1] > 2.5 || hi[2]-lo[2] > 1.0) return 0;
+    for (int i = 0; i < RD_BODIES; i++) {
+        const RdBody *b = &s->b[i];
+        RdVec pts[3] = { b->pos, rd_point(b, b->a_local), rd_point(b, b->b_local) };
+        for (int k = 0; k < 3; k++)
+            if (pts[k].x >= lo[0]+0.08 && pts[k].x <= hi[0]-0.08 &&
+                pts[k].y >= lo[1]+0.08 && pts[k].y <= hi[1]-0.08 &&
+                pts[k].z >= lo[2]-0.05 && pts[k].z <= hi[2]-0.08) return 1;
+    }
+    return 0;
+}
+/* Build/refresh one sim's triangle cache around its pelvis. Player
+ * tick only, never render. Nearest objects first (surface distance,
+ * so a big building whose origin is far still wins), caps matched
+ * to the solver (RD_TRI_MAX), latched ground always kept. */
+static void wg_build(Soldier *s, int initial)
+{
+    WgStats st; memset(&st, 0, sizeof(st));
+    double ctr[3] = { s->sim.b[0].pos.x, s->sim.b[0].pos.y, s->sim.b[0].pos.z };
+    const char *fallback = "none";
+    int installed = 0, tris = 0, transparent = 0;
+    if (!wg_claim(s)) {
+        fallback = "pool-full";
+    } else {
+        WgCand cand[WG_CAND_MAX]; int nc = 0;
+        for (int i = 0; i < WORLD_OBJS; i++) {
+            WorldObj *w = &world_objs[i];
+            if (!w->obj) continue;
+            st.registry++;
+            if (!(w->seen & 2)) continue;
+            st.registry_static++;
+            if (w->obj == s->node || w->type == soldier_type() ||
+                w->type == player_type()) continue;
+            int dropped = 0;
+            for (int j = 0; j < s->wg_dropped_n; j++)
+                dropped |= s->wg_dropped[j] == i;
+            if (dropped) continue;
+            WgCand c;
+            if (!wg_chain(w, &c, &st)) continue;
+            double mc[3], centre[3];
+            for (int k = 0; k < 3; k++)
+                mc[k] = RDF32(c.mesh + 0x30u + 4u * (uint32_t)k);
+            double big = fmax(fabs((double)w->scale[0]),
+                              fmax(fabs((double)w->scale[1]), fabs((double)w->scale[2])));
+            double radius = (double)RDF32(c.mesh + 0x3Cu) * big / UNITS_PER_METRE;
+            if (!wg_point(w, &s->sim, mc, centre) || !isfinite(radius) ||
+                radius < 0.0 || radius > 120.0) { st.chain_rejects++; continue; }
+            double d = sqrt((centre[0]-ctr[0])*(centre[0]-ctr[0]) +
+                            (centre[1]-ctr[1])*(centre[1]-ctr[1]) +
+                            (centre[2]-ctr[2])*(centre[2]-ctr[2]));
+            c.surf = d - radius;
+            if (c.surf > 12.0) continue;
+            st.objs_near++;
+            if (nc == WG_CAND_MAX && c.surf >= cand[nc-1].surf) continue;
+            int j = nc < WG_CAND_MAX ? nc++ : WG_CAND_MAX - 1;
+            while (j > 0 && cand[j-1].surf > c.surf) { cand[j] = cand[j-1]; j--; }
+            cand[j] = c;
+        }
+        s->wg_objs_n = 0;
+        for (int i = 0; i < nc && s->wg_objs_n < WG_OBJS_MAX &&
+                        tris < RD_TRI_MAX; i++) {
+            int added = wg_extract_obj(&cand[i], &s->sim, ctr, tris, &st);
+            if (initial && wg_seed_inside(&s->sim, tris, added)) {
+                st.seed_inside++;
+                if (s->wg_dropped_n < 16)
+                    s->wg_dropped[s->wg_dropped_n++] = (int)(cand[i].w - world_objs);
+                continue;              /* rollback: tris not advanced */
+            }
+            if (!added) continue;
+            tris += added;
+            s->wg_objs[s->wg_objs_n] = (int)(cand[i].w - world_objs);
+            s->wg_versions[s->wg_objs_n++] = cand[i].w->version;
+        }
+        st.objs = s->wg_objs_n;
+        for (int i = 0; i < tris; i++) transparent += (wg_flags[i] & 1) != 0;
+        if (tris) installed = rd_set_triangles(&s->sim, wg_buf, tris, 0);
+        else {
+            rd_clear_triangles(&s->sim);
+            fallback = !st.registry_static ? "no-static-registry"
+                     : !st.objs_near ? "no-nearby-objects" : "all-rejected";
+        }
+        if (tris && !installed) fallback = "solver-rejected-all";
+    }
+    memcpy(s->wg_centre, ctr, sizeof(ctr));
+    s->wg_at = game_time;
+    if (installed) s->wg_zero_logs = 0;
+    else if (!initial && ++s->wg_zero_logs > 3) return;
+    rt_log("ragdoll-world: colliders node=%08x build=%s objs_near=%d objs=%d "
+           "tris=%d installed=%d transparent=%d rejects chain=%d prim=%d tri=%d "
+           "solver=%d overflow=%d examined=%d nonunit_scale=%d seed_inside=%d "
+           "registry_static=%d registry=%d centre=%.1f,%.1f,%.1f fallback=%s",
+           s->node, initial ? "initial" : "refresh", st.objs_near, st.objs,
+           tris, installed, transparent, st.chain_rejects, st.prim_rejects,
+           st.tri_rejects, s->sim.tri_rejected, st.overflow, st.examined,
+           st.nonunit_scale, st.seed_inside, st.registry_static, st.registry,
+           ctr[0], ctr[1], ctr[2], fallback);
+}
+/* Awake only: travelled >3 m from the cache centre (region is
+ * +-10 m, so the body is still well inside), or 0.5 s with an
+ * extracted object's snapshot changed (a door moved), or 0.5 s
+ * with no triangles yet (the wall may only now be submitted).
+ * Sleeping sims keep their last cache and are not re-simulated. */
+static void wg_refresh_check(Soldier *s)
+{
+    if (!s->sim_on || s->sim.sleeping) return;
+    double dx = s->sim.b[0].pos.x - s->wg_centre[0];
+    double dy = s->sim.b[0].pos.y - s->wg_centre[1];
+    if (hypot(dx, dy) > 3.0) { wg_build(s, 0); return; }
+    if (game_time - s->wg_at < 0.5) return;
+    int changed = !s->sim.tri_n;
+    for (int i = 0; i < s->wg_objs_n && !changed; i++)
+        changed = world_objs[s->wg_objs[i]].version != s->wg_versions[i];
+    if (changed) wg_build(s, 0);
 }
 
 /* Clip-delta shot diagnostics. Proven fields (igi_cheats.c): player
@@ -660,6 +1090,120 @@ static void corpse_solid_diag(void)
     have_player_prev = 1;
 }
 
+/* ---- corpse visibility -------------------------------------------------
+ * Writeback moves only the palette; every view test in the tree
+ * bounds the retail node/mesh sphere at the death spot, so a tossed
+ * or flat body vanishes when that sphere leaves the frustum and
+ * reappears at another angle. Fix: grow the sphere HOST-side to the
+ * simulated body in the two object-identified gates we own
+ * (object_cull 0x4D0510 site 0, mesh_draw 0x4A1570 site 1) and let
+ * the guest's own sphere test keep deciding inside/outside -- no
+ * guest field is written, never a forced pass (a stale *inside=1
+ * could draw with the entirely-inside state). ragdoll=0 inert,
+ * =1 counts/logs with the retail radius, =2 expands. Native-off
+ * keeps retail culling (probes are entry-only; no exit hook exists).
+ * The octree collect is counted read-only, never appended to: if a
+ * corpse still gaps, the vis-gap line names which gate is left. */
+static Soldier *sim_corpse_for(uint32_t obj)
+{
+    for (int i = 0; i < MAX_SOLDIERS; i++)
+        if (soldiers[i].node == obj && soldiers[i].sim_on) return &soldiers[i];
+    return NULL;
+}
+float igi_ragdoll_cull_radius(uint32_t obj, float retail_units,
+                              uint32_t ret_addr, int site)
+{
+    if (!mode() || site < 0 || site > 1) return retail_units;
+    Soldier *s = sim_corpse_for(obj);
+    if (!s || !guest_ok(obj, 0x38u)) return retail_units;
+    s->vis_cull[site]++; s->vis_cull_at[site] = game_time;
+    double node[3]; read_pos(obj, node);   /* live node: sphere centre */
+    double far = 0.0;
+    for (int i = 0; i < RD_BODIES; i++) {
+        const RdBody *b = &s->sim.b[i];
+        RdVec e[2] = { rd_point(b, b->a_local), rd_point(b, b->b_local) };
+        for (int k = 0; k < 2; k++) {
+            double dx = s->sim.frame.x + e[k].x - node[0];
+            double dy = s->sim.frame.y + e[k].y - node[1];
+            double dz = s->sim.frame.z + e[k].z - node[2];
+            double d = sqrt(dx*dx + dy*dy + dz*dz) + b->radius;
+            if (isfinite(d) && d > far) far = d;
+        }
+    }
+    /* +1.5 m: the mesh sphere centre is the mesh centre rotated by
+     * the node, not the node itself, and skinned vertices / the held
+     * weapon sit outside the solver capsules. Cap 16 m (the sim
+     * invalidates past 12 m from origin). Never shrink, never touch
+     * a NaN/non-positive retail radius. */
+    double need_m = far + 1.5;
+    if (need_m > 16.0) need_m = 16.0;
+    float need = (float)(need_m * UNITS_PER_METRE);
+    float used = (mode() >= 2 && isfinite(retail_units) &&
+                  retail_units > 0.0f && need > retail_units)
+               ? need : retail_units;
+    if (!(s->vis_seen & (1 << site))) {
+        s->vis_seen |= 1 << site;
+        rt_log("ragdoll: vis node=%08x site=%s ret=%08x retail_r=%.2fm "
+               "need_r=%.2fm used_r=%.2fm node_to_pelvis=%.2fm mode=%d",
+               obj, site ? "mesh" : "objcull", ret_addr,
+               (double)retail_units / UNITS_PER_METRE, need_m,
+               (double)used / UNITS_PER_METRE,
+               hypot(s->sim.frame.x + s->sim.b[0].pos.x - node[0],
+                     s->sim.frame.y + s->sim.b[0].pos.y - node[1]), mode());
+    }
+    return used;
+}
+void igi_ragdoll_cull_result(uint32_t obj, int site, int outside)
+{
+    if (!mode() || site < 0 || site > 1 || !outside) return;
+    Soldier *s = sim_corpse_for(obj);
+    if (s) s->vis_outside[site]++;
+}
+void igi_ragdoll_collect_capture(uint32_t obj, uint32_t kind)
+{
+    if (!mode()) return;
+    Soldier *s = sim_corpse_for(obj);
+    if (!s) return;
+    s->vis_collect++; s->vis_kind = kind; s->vis_collect_at = game_time;
+}
+/* One line per skin gap, read-only (+0xEC/+3318 are live reads):
+ * collect stale = octree cell pyramid; collect recent, culls stale
+ * = the guest human draw has its own gate; cull recent and outside
+ * rising = radius/centre still wrong; cull recent, not outside, no
+ * skin = downstream of the sphere (LOD/submission). */
+static void visibility_diag(void)
+{
+    if (!have_player_pos) return;
+    for (int i = 0; i < MAX_SOLDIERS; i++) {
+        Soldier *s = &soldiers[i];
+        if (!s->sim_on || s->vis_gap_logged || s->vis_logs >= 20 ||
+            s->skin_calls <= s->skin_at_death ||
+            game_time - s->last_skin_at <= 0.5) continue;
+        double px = s->sim.frame.x + s->sim.b[0].pos.x;
+        double py = s->sim.frame.y + s->sim.b[0].pos.y;
+        double dist = hypot(player_pos[0]-px, player_pos[1]-py);
+        if (dist > 25.0) continue;
+        s->vis_gap_logged = 1; s->vis_logs++; vis_gaps++;
+        double node[3] = {0,0,0};
+        int ok = guest_ok(s->node, HUMAN_SIZE);
+        if (ok) read_pos(s->node, node);
+        rt_log("ragdoll: vis-gap node=%08x age=%.1fs skin_gap=%.2fs player_dist=%.1f "
+               "node_to_pelvis=%.2fm collect=%u(kind=%u,%.2fs ago) "
+               "objcull=%u(out=%u,%.2fs ago) mesh=%u(out=%u,%.2fs ago) ec=%u "
+               "active3318=%d sleeping=%d writes=%u skips=%u",
+               s->node, game_time - s->death_at, game_time - s->last_skin_at, dist,
+               hypot(px-node[0], py-node[1]), s->vis_collect, s->vis_kind,
+               s->vis_collect ? game_time - s->vis_collect_at : -1.0,
+               s->vis_cull[0], s->vis_outside[0],
+               s->vis_cull[0] ? game_time - s->vis_cull_at[0] : -1.0,
+               s->vis_cull[1], s->vis_outside[1],
+               s->vis_cull[1] ? game_time - s->vis_cull_at[1] : -1.0,
+               ok ? RD32(s->node + 0xECu) : 0,
+               ok ? RD8(s->node + HUMAN_ACTIVE) : -1, s->sim.sleeping,
+               s->writes, s->write_skips);
+    }
+}
+
 /* ---- death / sim start ------------------------------------------------- */
 
 static void start_sim(Soldier *s, float delta, float max_health)
@@ -713,6 +1257,11 @@ static void start_sim(Soldier *s, float delta, float max_health)
     float stationary = rd_stationary_from_speed(
         (float)hypot(s->vel[0], s->vel[1]));
     rd_set_death_profile(&s->sim, stationary, cls, s->node);
+    s->wg_objs_n = s->wg_dropped_n = s->wg_zero_logs = 0;
+    s->vis_seen = s->vis_gap_logged = s->vis_logs = 0;
+    s->vis_cull[0] = s->vis_cull[1] = s->vis_outside[0] = s->vis_outside[1] = 0;
+    s->vis_collect = 0;
+    wg_build(s, 1);   /* real triangles before the hit moves anything */
     rd_add_velocity(&s->sim, rd_v((float)s->vel[0], (float)s->vel[1], 0.0f));
     /* Proxy only: no hit part/direction exists in the seams. Horizontal
      * player->soldier normalised FIRST (stage 1 added the lift before
@@ -821,6 +1370,7 @@ static void poll_deaths(void)
 
 static void step_sims(double dt)
 {
+    for (int i = 0; i < MAX_SOLDIERS; i++) wg_refresh_check(&soldiers[i]);
     step_acc += dt;
     int n = 0;
     while (step_acc >= 1.0/30.0 && n++ < 4) {
@@ -854,10 +1404,16 @@ static void step_sims(double dt)
                 rd_to_world_d(&s->sim, s->sim.b[0].pos, pelvis);
                 rd_to_world_d(&s->sim, s->sim.b[3].pos, head);
                 rt_log("ragdoll: sim slept node=%08x t=%.2fs pelvis=%.2f,%.2f,%.2f "
-                       "head=%.2f,%.2f,%.2f contacts=%u seed_expand=%.1fdeg "
+                       "head=%.2f,%.2f,%.2f contacts=%u tris=%d tri_contacts=%u "
+                       "(face=%u edge=%u ccd=%u) ground_contacts=%u tri_overflow=%u "
+                       "tri_last_id=%d seed_expand=%.1fdeg "
                        "joint=%d(%s) axis=%d", s->node, (double)s->sim.time,
                        pelvis[0], pelvis[1], pelvis[2], head[0], head[1], head[2],
-                       s->sim.contacts, (double)s->sim.seed_expand_deg,
+                       s->sim.contacts, s->sim.tri_n, s->sim.tri_contacts,
+                       s->sim.tri_face_contacts, s->sim.tri_edge_contacts,
+                       s->sim.tri_ccd_contacts, s->sim.ground_contacts,
+                       s->sim.tri_overflow, s->sim.tri_last_id,
+                       (double)s->sim.seed_expand_deg,
                        s->sim.seed_expand_joint,
                        s->sim.seed_expand_joint >= 0 && s->sim.seed_expand_joint < RD_JOINTS
                            ? s->sim.j[s->sim.seed_expand_joint].name : "none",
@@ -911,6 +1467,7 @@ void igi_ragdoll_probe(struct Ctx *c, uint32_t func, uint32_t sp)
         memset(world_objs, 0, sizeof(world_objs));
         memset(world_callers, 0, sizeof(world_callers));
         world_callers_n = 0; guns_n = 0; have_player_prev = 0;
+        memset(wg_owner, 0, sizeof(wg_owner)); vis_gaps = 0;
         world_ray_calls = world_static_calls = world_overflow = world_rejects = 0;
         shots_seen = hit_logs = 0; last_shot_id = -1; last_shot_at = -1e9;
         census_counters_reset(); reject_logs = shape_near_logs = 0;
@@ -920,7 +1477,7 @@ void igi_ragdoll_probe(struct Ctx *c, uint32_t func, uint32_t sp)
     }
     if (mode() != last_mode) {
         last_mode = mode();
-        rt_log("ragdoll: v3 stage2 mode=%d crumple damage-class world/corpse/clip-diagnostics ground=latched-plane max_awake=2",
+        rt_log("ragdoll: v4 mode=%d crumple damage-class world=static-render-triangles(lod0,latched-ground) visibility=expanded-sphere(native only) corpse/clip-diagnostics max_awake=2",
                last_mode);
     }
     read_pos(node, player_pos);
@@ -929,6 +1486,7 @@ void igi_ragdoll_probe(struct Ctx *c, uint32_t func, uint32_t sp)
     poll_deaths();
     poll_watches();
     step_sims(dt);
+    visibility_diag();
     corpse_solid_diag();
     if (game_time - census_at >= 10.0) {
         census_at = game_time;
@@ -948,8 +1506,8 @@ void igi_ragdoll_probe(struct Ctx *c, uint32_t func, uint32_t sp)
         for (int i = 0; i < CORPSE_WATCHES; i++) nw += watches[i].node != 0;
         for (int i = 0; i < MAX_SOLDIERS; i++)
             sleeping += soldiers[i].sim_on && soldiers[i].sim.sleeping;
-        rt_log("ragdoll: diag census shots=%u clip_rejects=%u roster=%d watches=%d sleeping=%d",
-               shots_seen, clip_rejects, roster_n, nw, sleeping);
+        rt_log("ragdoll: diag census shots=%u clip_rejects=%u roster=%d watches=%d sleeping=%d vis_gaps=%u",
+               shots_seen, clip_rejects, roster_n, nw, sleeping, vis_gaps);
         world_census();
         census_counters_reset();
     }
@@ -1111,6 +1669,7 @@ void igi_ragdoll_skin_capture(uint32_t mesh, uint32_t desc, uint32_t skel, uint3
     if (bound) {
         bound->skin_calls++;
         bound->last_skin_at = game_time;
+        bound->vis_gap_logged = 0;
         watch_skin(skel);
         bound->rigid_calls += rigid != 0;
         /* Log when what is being skinned changes (at most every 2 s),

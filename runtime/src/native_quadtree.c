@@ -26,6 +26,7 @@
  * an endless loop) are reproduced as well. */
 #include "native.h"
 #include "recomp_gen.h"
+#include "igi_ragdoll.h"
 
 #if defined(__clang__)
 /* The guest rounds after every x87 operation: no fused multiply-add. */
@@ -155,6 +156,7 @@ static void pool_remove(uint32_t pool, uint32_t p)
 /* Appends {kind, obj} to the object list. */
 static void list_object(uint32_t obj, uint32_t kind)
 {
+    igi_ragdoll_collect_capture(obj, kind);   /* read-only counters */
     uint8_t *const gm = g_mem;
     GW32(GR32(G_OBJ_LIST) + 4u, obj);
     GW8(GR32(G_OBJ_LIST), kind);
