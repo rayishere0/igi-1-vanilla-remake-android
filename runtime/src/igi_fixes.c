@@ -863,6 +863,8 @@ void rt_probe(Ctx *c, uint32_t func)
         break;
     case 0x0045CF90u:   /* HumanSoldier update */
     case 0x0044F410u:   /* HumanAI update */
+    case 0x0045D080u:   /* Human body update (cigarette force seam) */
+    case 0x0045CCF0u:   /* HumanSoldier signal handler (frame packer) */
         /* Cigarette scheduler soldier/AI seams. New GAME_HOOKS entries:
          * gen.py re-runs at CMake configure, full rebuild required. */
         igi_cigarette_probe(c, func, sp);

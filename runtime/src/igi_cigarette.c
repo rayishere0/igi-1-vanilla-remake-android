@@ -64,6 +64,8 @@
 #define HOOK_PLAYER_UPDATE  0x00454EE0u
 #define HOOK_SOLDIER_UPDATE 0x0045CF90u
 #define HOOK_AI_UPDATE      0x0044F410u
+#define HOOK_BODY_UPDATE    0x0045D080u  /* Human body: machine, then turn/move */
+#define HOOK_SIGNAL_HANDLER 0x0045CCF0u  /* soldier signal handler: packs frame */
 #define FN_AI_CHANNEL_WRITE 0x0048EF70u  /* sub_48EF70(ai, channel, value) */
 #define AI_CHANNEL_PLAY_ANIM 3u
 
@@ -130,10 +132,11 @@ static uint32_t player_node;
 static uint32_t active_node, active_ai;
 static double game_time;            /* accumulated player-tick time */
 static double last_wall;
-static double next_pick_at, phase_until, break_started;
+static double next_pick_at, phase_until, break_started, phase_started;
 static double active_start_pos[3];
 static float active_damage0;
 static int active_state35_seen;
+static int active_body_writes;
 static int alert_pending;           /* set on AI tick, acted on soldier tick */
 static const char *alert_reason;
 static unsigned rng_state = 0x2545F491u;
@@ -350,6 +353,7 @@ static void start_break(Ctx *c, uint32_t sp, Soldier *s)
     active_ai = s->ai;
     break_started = game_time;
     active_state35_seen = 0;
+    active_body_writes = 0;
     alert_pending = 0;
     active_damage0 = (float)RDF32(s->node + HUMAN_DAMAGE);
     memcpy(active_start_pos, s->pos, sizeof(active_start_pos));
@@ -366,6 +370,7 @@ static void start_break(Ctx *c, uint32_t sp, Soldier *s)
 static void interrupt_break(const char *why)
 {
     sched = SCH_ALERT;
+    phase_started = game_time;
     phase_until = game_time + (double)CIG_ALERT_CLIP_SECONDS;
     cigprop_scheduler_alert(active_node);
     rt_log("cigsched: interrupt node=%08x reason=%s after=%.1fs "
@@ -450,11 +455,10 @@ static void sched_tick(Ctx *c, uint32_t sp)
             if (s)
                 s->exclude_until = game_time + COOLDOWN_S;
             cigprop_scheduler_alert(active_node);
-            active_node = 0;
-            active_ai = 0;
-            sched = SCH_IDLE;
-            next_pick_at = game_time + PICK_MIN_S +
-                           frand() * (float)(PICK_MAX_S - PICK_MIN_S);
+            /* v3: abort takes the same 60 s cooldown. v2 re-armed a
+             * 10-30 s pick here, so Ray's log showed a fresh attach
+             * every ~15-18 s, each dying at the 2 s prove window. */
+            enter_cooldown("force-unproven abort");
         }
         break;
     case SCH_ALERT:
@@ -515,6 +519,64 @@ static void reset_mission(uint32_t node)
 void igi_cigarette_probe(Ctx *c, uint32_t func, uint32_t sp)
 {
     uint32_t node = RD32(sp + 4u);
+
+    if (func == HOOK_BODY_UPDATE || func == HOOK_SIGNAL_HANDLER) {
+        /* v3 forcing seam. Why v2 died at ~2 s every time: 0x45CF90
+         * is per-step event flags + child loop (docs/tick_rate.md),
+         * and the HumanAI child (0x44F410) zeroes its 160-byte input
+         * frame at the top of every tick, then posts it to the Human
+         * (Human+432; slot 20 at +512, slot 23 at +524) before the
+         * body runs (old-port Igi1HumanAi.cs:75, Life.cs:335). Every
+         * v2 write -- soldier entry, player tick, sub_48EF70 into the
+         * AI frame -- landed before that zero/post and was wiped, so
+         * state never reached 35 and FORCE_PROVE_S aborted at 2 s
+         * (before the prop even appears at 3.05 s: draws=0).
+         * 0x45D080 is the Human's own update AFTER the AI child: body
+         * machine 0x4EC1E0, then turn/move. Writing slot 23 at its
+         * entry is after the post, before the machine reads it. The
+         * argument identity is not assumed: the active guard's slot
+         * is written on every body call, which includes his own;
+         * extra writes are the same value the AI post would wipe.
+         * 0x45CCF0 (soldier signal handler) is hooked too: it packs
+         * the frame into the machine flag word (slot 23 nonzero ->
+         * 0x200000, request stored at Human+3340; stand per-tick
+         * 0x457A00 takes state 35 on that bit below kneel/lie/fire-
+         * pose/grenade/reload). Writing at its entry is the last
+         * possible moment. Retail patrol PlayAnimation (0x48DEC0)
+         * works because it holds channel 3 in the AI frame DURING
+         * the AI tick, so the post carries it to this packer -- the
+         * same slot, opposite side of the wipe. Ray 2026-12-12:
+         * slot23 read 96.0 in the abort line only because sched_tick
+         * re-writes it immediately before logging; state stayed 0.
+         * State +764 and frame +432 are directly cited in old-port
+         * RE (HumanBodyMachine/HumanBodyInput), and census eligible
+         * counts varied, so neither offset is the suspect. */
+        if (!sched_enabled() || !active_node ||
+            !guest_ok(active_node, HUMAN_SIZE))
+            return;
+        /* State 35 ignores a new request id (entry already consumed
+         * it); -1 is the cancel that ends it, so alert writes -1
+         * for 0.1 s first, then 97 from stand. */
+        float clip = sched == SCH_ACTIVE ? CIG_CLIP_ID :
+                     sched == SCH_ALERT ? (game_time - phase_started < 0.1
+                                               ? -1.0f : CIG_ALERT_CLIP_ID) :
+                     sched == SCH_CANCEL ? -1.0f : 0.0f;
+        if (clip == 0.0f)
+            return;
+        if (active_body_writes < 6) {
+            rt_log("cigsched: body-write fn=%08x node=%08x clip=%.0f "
+                   "slot23_before=%.1f state=%d req3340=%.1f arg=%08x n=%d",
+                   func,
+                   active_node, (double)clip,
+                   (double)RDF32(active_node + HUMAN_SLOT23),
+                   (int32_t)RD32(active_node + HUMAN_STATE),
+                   (double)RDF32(active_node + 3340u), node,
+                   active_body_writes);
+        }
+        active_body_writes++;
+        WRF32(active_node + HUMAN_SLOT23, (double)clip);
+        return;
+    }
 
     if (func == HOOK_PLAYER_UPDATE) {
         if (!guest_ok(node, HUMAN_SIZE))

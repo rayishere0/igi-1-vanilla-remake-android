@@ -62,6 +62,7 @@ typedef struct SkinTrack {
     double seen;
     float hand[3], mouth[3], axis[3], root[3], facing[3], right[3];
     float hand_local[3], hand_clip[3], mouth_local_z, dist;
+    float world[3]; int world_valid;
 } SkinTrack;
 
 typedef struct Prop {
@@ -311,54 +312,59 @@ void cigprop_skin_capture(uint32_t obj, uint32_t skel)
         rej(REJ_SHAPE, obj, skel, bones, lt, NULL, NULL);
         return;
     }
-    double pos[3];
-    float rot[9], scale[3];
-    for (int i = 0; i < 3; i++) {
-        pos[i] = RDF64(obj + OBJ_POS + 8u * (uint32_t)i) / UNITS_PER_METRE;
-        scale[i] = (float)RDF32(obj + OBJ_SCALE + 4u * (uint32_t)i);
-        if (!isfinite(pos[i]) || fabs(pos[i]) > 1e6) {
-            rej(REJ_OBJPOS, obj, skel, bones, lt, pos, NULL);
-            return;
-        }
-        if (!isfinite(scale[i]) || scale[i] < 0.3f || scale[i] > 3.0f)
-            scale[i] = 1.0f;
-    }
-    for (int i = 0; i < 9; i++) {
-        rot[i] = (float)RDF32(obj + OBJ_ROT + 4u * (uint32_t)i);
-        if (!isfinite(rot[i]) || fabsf(rot[i]) > 2.0f) {
-            rej(REJ_OBJROT, obj, skel, bones, lt, pos, rot);
-            return;
-        }
-    }
+    /* v3 (Ray 2026-12-12 log: shape 30 + objpos 60 of 90 skins/s =
+     * 1 non-human + 2 human skin calls per ~30 fps frame; every human
+     * failed objpos). skin_mesh's second argument is NOT a scene
+     * Object: native_skin.c never reads it (only overwrites its stack
+     * slot with the VB base), and nativebench.py puts a name string at
+     * obj+0x14 -- a mesh/model descriptor, whose name bytes read as a
+     * double[3] at +0x20 are garbage/non-finite, which is all the
+     * objpos gate ever checked. Do not read pos/rot/scale from it.
+     * The palette is origin-relative and world-oriented (drawable
+     * 3x3 applied above the root, world position added at use --
+     * old-port BoneObject.Pose / 0x4D38C0; retail weapon attach is
+     * object position + bone position). The position added at use in
+     * the D3D draw is the world-matrix translation, captured here
+     * from g_rs.world at skin time. If it is identity/stale the track
+     * is marked world_valid=0 and the seam log says so -- the
+     * scheduler attach then falls back to FK, it does not reject. */
+    float world[3] = { g_rs.world[12], g_rs.world[13], g_rs.world[14] };
+    float wscale = 1.0f;
+    if (fabsf(g_rs.proj[10]) > 1e-6f &&
+        -g_rs.proj[14] / g_rs.proj[10] > 10.0f)
+        wscale = UNITS_PER_METRE;   /* guest view in engine units */
+    for (int i = 0; i < 3; i++)
+        world[i] /= wscale;
+    int world_valid = finite3(world) &&
+                      (fabsf(world[0]) + fabsf(world[1]) +
+                       fabsf(world[2])) > 0.01f;
     cen_humans++;
-    /* Palette space: retail weapon attach computes obj_pos + bone_t
-     * (origin-relative, world-oriented), but the 100% rejection log
-     * says that assumption may be wrong on device. Auto-detect per
-     * capture: pelvis T near obj_pos = already world; pelvis T near
-     * origin = origin-relative. Either way bone rotation is copied
-     * whole (no facing multiply). */
-    float dp[3] = { lt[0][0] - (float)pos[0], lt[0][1] - (float)pos[1],
-                    lt[0][2] - (float)pos[2] };
-    int palette_world = vlen(dp) < 3.0f &&
-                        sqrtf(lt[0][0]*lt[0][0] + lt[0][1]*lt[0][1]) > 3.0f;
     SkinTrack t;
     memset(&t, 0, sizeof(t));
     t.skel = skel; t.obj = obj; t.seen = now_s();
+    vcopy(t.world, world); t.world_valid = world_valid;
     float mouth_local[3] = { lt[7][0], lt[7][1], lt[7][2] + 0.03f };
     const float *src[3] = { lt[18], mouth_local, lt[0] };
     float *dst[3] = { t.hand, t.mouth, t.root };
-    (void)scale;
     for (int k = 0; k < 3; k++)
         for (int r = 0; r < 3; r++)
-            dst[k][r] = palette_world ? src[k][r]
-                                      : (float)pos[r] + src[k][r];
-    t.root[2] = (float)pos[2];   /* ground under the guard */
-    /* Facing = rot * +Y (column 1), right = rot * +X (column 0). */
-    t.right[0] = rot[0]; t.right[1] = rot[3]; t.right[2] = rot[6];
-    t.facing[0] = rot[1]; t.facing[1] = rot[4]; t.facing[2] = rot[7];
+            dst[k][r] = (world_valid ? world[r] : 0.0f) + src[k][r];
+    if (world_valid)
+        t.root[2] = world[2];   /* ground under the guard */
+    /* Facing/right from the pelvis palette rotation (world-oriented):
+     * columns 1 and 0 of bone 0's rows. Flattened: smoke/throw only. */
+    float br0[9];
+    for (int i = 0; i < 9; i++)
+        br0[i] = (float)RDF32(bones + BONE_T + 0x0Cu + 4u * (uint32_t)i);
+    t.right[0] = br0[0]; t.right[1] = br0[3]; t.right[2] = 0.0f;
+    t.facing[0] = br0[1]; t.facing[1] = br0[4]; t.facing[2] = 0.0f;
+    if (!finite3(t.right) || vlen(t.right) < 0.3f) {
+        t.right[0] = 1; t.right[1] = 0; t.right[2] = 0;
+        t.facing[0] = 0; t.facing[1] = 1; t.facing[2] = 0;
+    }
     vnorm(t.right); vnorm(t.facing);
     /* Cigarette axis: bone 18 local +Z (slightly tilted, FK-derived)
-     * through the bone palette rotation, then the object rotation. */
+     * through the bone palette rotation. */
     uint32_t ba = bones + 18u * BONE_SIZE + BONE_T + 0x0Cu;
     float br[9];
     for (int i = 0; i < 9; i++)
@@ -369,7 +375,6 @@ void cigprop_skin_capture(uint32_t obj, uint32_t skel)
     for (int r = 0; r < 3; r++)
         da[r] = br[3*r] * la[0] + br[3*r+1] * la[1] + br[3*r+2] * la[2];
     if (!finite3(da) || vlen(da) < 0.3f) {
-        /* Fallback: finger direction 17 -> 19 in world space. */
         float d[3] = { lt[19][0]-lt[17][0], lt[19][1]-lt[17][1],
                        lt[19][2]-lt[17][2] };
         vcopy(da, d);
@@ -383,9 +388,9 @@ void cigprop_skin_capture(uint32_t obj, uint32_t skel)
      * palette space; z restored to height above ground. */
     float rel[3] = { lt[18][0]-lt[0][0], lt[18][1]-lt[0][1],
                      lt[18][2]-lt[0][2] };
-    for (int r = 0; r < 3; r++)
-        t.hand_clip[r] = rot[r] * rel[0] + rot[3 + r] * rel[1] +
-                         rot[6 + r] * rel[2];
+    t.hand_clip[0] = rel[0] * t.right[0] + rel[1] * t.right[1];
+    t.hand_clip[1] = rel[0] * t.facing[0] + rel[1] * t.facing[1];
+    t.hand_clip[2] = rel[2];
     t.hand_clip[2] += 0.97f;
     for (int r = 0; r < 3; r++)
         t.mouth[r] += t.facing[r] * 0.035f;
@@ -399,12 +404,24 @@ void cigprop_skin_capture(uint32_t obj, uint32_t skel)
 
     {
         static int seam_logged;
-        if (!seam_logged) {
-            seam_logged = 1;
-            rt_log("cigprop: seam bone18T=%.2f,%.2f,%.2f objpos=%.2f,%.2f,%.2f "
-                   "hand-mouth=%.3f palette=%s", lt[18][0], lt[18][1], lt[18][2],
-                   pos[0], pos[1], pos[2], t.dist,
-                   palette_world ? "world" : "origin-relative");
+        if (seam_logged < 6) {
+            seam_logged++;
+            char name[17]; int ni = 0;
+            for (int i = 0; i < 16; i++) {
+                unsigned ch = RD8(obj + 0x14u + (uint32_t)i);
+                if (ch < 32u || ch > 126u) break;
+                name[ni++] = (char)ch;
+            }
+            name[ni] = '\0';
+            rt_log("cigprop: seam v3 skel=%08x meshdesc=%08x name='%s' "
+                   "b0=%.2f,%.2f,%.2f b18=%.2f,%.2f,%.2f "
+                   "world_t=%.2f,%.2f,%.2f world_valid=%d wscale=%.0f "
+                   "world_rot_diag=%.2f,%.2f,%.2f hand-mouth=%.3f",
+                   skel, obj, name, lt[0][0], lt[0][1], lt[0][2],
+                   lt[18][0], lt[18][1], lt[18][2],
+                   world[0], world[1], world[2], world_valid,
+                   (double)wscale, g_rs.world[0], g_rs.world[5],
+                   g_rs.world[10], t.dist);
         }
     }
     SkinTrack *slot = NULL;
@@ -417,6 +434,22 @@ void cigprop_skin_capture(uint32_t obj, uint32_t skel)
 
     if (player_skel && t.seen - player_skel_seen > 2.0)
         player_skel = 0;   /* stale: skeleton address may be reused */
+    /* Late claim: scheduler attached FK before this guard was drawn;
+     * bind the first world-valid track at the node position. */
+    if (t.world_valid)
+        for (int i = 0; i < MAX_PROPS; i++)
+            if (props[i].active && !props[i].skel && !props[i].thrown &&
+                props[i].node) {
+                float d[3] = { t.root[0]-props[i].root[0],
+                               t.root[1]-props[i].root[1],
+                               t.root[2]-props[i].root[2] };
+                if (vlen(d) < 3.0f) {
+                    props[i].skel = skel; props[i].obj = obj;
+                    rt_log("cigprop: late-claim node=%08x skel=%08x "
+                           "dist=%.2fm", props[i].node, skel,
+                           (double)vlen(d));
+                }
+            }
     Prop *p = prop_for_skel(skel);
     if (p && skel == player_skel && !p->thrown) {
         p->active = 0;   /* that was Jones, not a guard */
@@ -465,7 +498,7 @@ void cigprop_skin_capture(uint32_t obj, uint32_t skel)
      * the end-of-clip throw land on the authored beats. A retail
      * hand-to-face gesture could false-trigger; it then follows that
      * hand for one clip length and throws -- visible, bounded, logged. */
-    if (skel != player_skel && t.dist < 0.12f && t.hand_local[2] > 1.35f) {
+    if (t.world_valid && skel != player_skel && t.dist < 0.12f && t.hand_local[2] > 1.35f) {
         p = prop_alloc();
         if (p)
             prop_attach(p, &t, t.seen - (double)CIG_DRAG[0][1], "drag pose");
@@ -534,12 +567,17 @@ static void attach_for_node(uint32_t node, const char *how)
     float best_d = 3.0f;
     double t = now_s();
     for (int i = 0; i < MAX_TRACKS; i++) {
-        if (!tracks[i].skel || t - tracks[i].seen > 1.0)
+        if (!tracks[i].skel || !tracks[i].world_valid ||
+            t - tracks[i].seen > 1.0)
             continue;
         float d[3] = { tracks[i].root[0] - (float)np[0],
                        tracks[i].root[1] - (float)np[1],
                        tracks[i].root[2] - (float)np[2] };
         float dl = vlen(d);
+        rt_log("cigprop: attach-cand node=%08x nodepos=%.2f,%.2f,%.2f "
+               "skel=%08x world=%.2f,%.2f,%.2f dist=%.2fm", node,
+               np[0], np[1], np[2], tracks[i].skel, tracks[i].world[0],
+               tracks[i].world[1], tracks[i].world[2], (double)dl);
         if (dl < best_d) { best_d = dl; best = &tracks[i]; }
     }
     Prop *p = prop_alloc();

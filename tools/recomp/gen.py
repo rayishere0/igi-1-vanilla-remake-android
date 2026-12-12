@@ -72,6 +72,8 @@ GAME_HOOKS = [
                   # (0x454EE0 never delivered a soldier node on device --
                   # invisibility census; soldiers enumerate from here)
     0x0044F410,   # HumanAI update: cigarette scheduler alert seam
+    0x0045D080,   # Human body update: cigarette clip force (after AI frame post)
+    0x0045CCF0,   # HumanSoldier signal handler: packs input frame (slot 23 -> state 35)
                   # (combat record ai+15016 = guard registered Jones)
 ]
 
