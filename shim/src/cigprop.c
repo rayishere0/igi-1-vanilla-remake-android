@@ -48,6 +48,7 @@
 #define UNITS_PER_METRE 4096.0f
 #define HUMAN_STATE  764u   /* body state int (35 = play animation) */
 #define G_CAM_ROT    0x00BCAAE0u /* float[9] world-to-view rows */
+#define G_CAM_POS    0x00BCAB08u /* double[3] world position, engine units */
 
 #define MAX_TRACKS 32
 #define MAX_PROPS  4
@@ -62,6 +63,8 @@ typedef struct SkinTrack {
     double seen;
     float hand[3], mouth[3], axis[3], root[3], facing[3], right[3];
     float hand_local[3], hand_clip[3], mouth_local_z, dist;
+    float grip[3], local_hand[3], local_mouth[3], local_grip[3];
+    float finger_len[2];
     float world[3]; int world_valid;
 } SkinTrack;
 
@@ -70,6 +73,8 @@ typedef struct Prop {
     uint32_t skel, obj, node;
     double clip_start, last_frame;
     float hand[3], mouth[3], axis[3], root[3], facing[3], right[3];
+    float grip[3];
+    double anchor_logged;
     float prev_hand[3], hand_vel[3];
     float throw_pos[3], throw_vel[3], throw_axis[3], ground_z;
     double throw_time;
@@ -174,6 +179,11 @@ static int finite3(const float a[3])
     return isfinite(a[0]) && isfinite(a[1]) && isfinite(a[2]);
 }
 
+static void cam_pos_m(float o[3])
+{
+    for (int i = 0; i < 3; i++)
+        o[i] = (float)(RDF64(G_CAM_POS + 8u * (uint32_t)i) / UNITS_PER_METRE);
+}
 static int guest_ok(uint32_t a, uint32_t n)
 {
     return a >= 0x10000u && a + n >= a && a + n < g_guest_mem_size;
@@ -211,7 +221,8 @@ static void prop_attach(Prop *p, const SkinTrack *t, double clip_start,
         vcopy(p->hand, t->hand); vcopy(p->mouth, t->mouth);
         vcopy(p->axis, t->axis); vcopy(p->root, t->root);
         vcopy(p->facing, t->facing); vcopy(p->right, t->right);
-        vcopy(p->prev_hand, t->hand);
+        vcopy(p->grip, t->grip);
+        vcopy(p->prev_hand, t->grip);
     }
     rt_log("cigprop: attached node=%08x skel=%08x obj=%08x via %s",
            p->node, p->skel, p->obj, how);
@@ -223,7 +234,7 @@ static void prop_throw(Prop *p, const char *why)
         return;
     p->thrown = 1;
     p->throw_time = now_s();
-    vcopy(p->throw_pos, p->hand);
+    vcopy(p->throw_pos, p->grip);
     vcopy(p->throw_axis, p->axis);
     /* Hand velocity scaled up for a readable arc, plus a flick out
      * to the guard's right/forward. Alert throw (clip 97) is harder. */
@@ -233,6 +244,34 @@ static void prop_throw(Prop *p, const char *why)
     p->throw_vel[2] = p->hand_vel[2] * k + 0.4f;
     p->ground_z = p->root[2] + 0.02f;
     rt_log("cigprop: thrown node=%08x (%s)", p->node, why);
+}
+
+/* Anchor a live track to the soldier NODE, not the render matrix:
+ * palette is origin-relative with facing baked in, and retail
+ * attachments are object position (Human+32) + bone translation
+ * (0x4600C0). g_rs.world at skin entry may be stale/previous-draw;
+ * it is used only to claim which skeleton is the guard. Node z is
+ * pelvis height, so root (ground, for throw) is 0.97 m below. */
+static void prop_apply_track(Prop *p, const SkinTrack *t)
+{
+    vcopy(p->axis, t->axis); vcopy(p->facing, t->facing);
+    vcopy(p->right, t->right);
+    if (p->node && guest_ok(p->node, 0x40u)) {
+        float np[3];
+        for (int i = 0; i < 3; i++) {
+            np[i] = (float)(RDF64(p->node + OBJ_POS + 8u * (uint32_t)i)
+                            / UNITS_PER_METRE);
+            p->hand[i] = np[i] + t->local_hand[i];
+            p->mouth[i] = np[i] + t->local_mouth[i];
+            p->grip[i] = np[i] + t->local_grip[i];
+            p->root[i] = np[i];
+        }
+        p->root[2] -= 0.97f;
+    } else {
+        vcopy(p->hand, t->hand); vcopy(p->mouth, t->mouth);
+        vcopy(p->grip, t->grip); vcopy(p->root, t->root);
+        p->root[2] -= 0.97f;
+    }
 }
 
 /* ---- skinning seam ----------------------------------------------------- */
@@ -335,6 +374,18 @@ void cigprop_skin_capture(uint32_t obj, uint32_t skel)
         wscale = UNITS_PER_METRE;   /* guest view in engine units */
     for (int i = 0; i < 3; i++)
         world[i] /= wscale;
+    /* Guest D3D world matrices are CAMERA-RELATIVE (native_static.c
+     * world_matrix: obj pos - G_CAM_POS, times the unit; native_tquad.c
+     * same), while soldier nodes are absolute. Comparing them directly
+     * meant the scheduler could never claim its guard and the FK
+     * fallback drew instead. Restore absolute metres here; the draw
+     * subtracts the camera again (view is rotation-only). */
+    {
+        float cam[3]; cam_pos_m(cam);
+        if (finite3(cam))
+            for (int i = 0; i < 3; i++)
+                world[i] += cam[i];
+    }
     int world_valid = finite3(world) &&
                       (fabsf(world[0]) + fabsf(world[1]) +
                        fabsf(world[2])) > 0.01f;
@@ -363,24 +414,30 @@ void cigprop_skin_capture(uint32_t obj, uint32_t skel)
         t.facing[0] = 0; t.facing[1] = 1; t.facing[2] = 0;
     }
     vnorm(t.right); vnorm(t.facing);
-    /* Cigarette axis: bone 18 local +Z (slightly tilted, FK-derived)
-     * through the bone palette rotation. */
-    uint32_t ba = bones + 18u * BONE_SIZE + BONE_T + 0x0Cu;
-    float br[9];
-    for (int i = 0; i < 9; i++)
-        br[i] = (float)RDF32(ba + 4u * (uint32_t)i);
-    float la[3] = { -0.03f, 0.08f, 1.0f };
-    vnorm(la);
-    float da[3];
-    for (int r = 0; r < 3; r++)
-        da[r] = br[3*r] * la[0] + br[3*r+1] * la[1] + br[3*r+2] * la[2];
-    if (!finite3(da) || vlen(da) < 0.3f) {
-        float d[3] = { lt[19][0]-lt[17][0], lt[19][1]-lt[17][1],
-                       lt[19][2]-lt[17][2] };
-        vcopy(da, d);
+    /* Grip and axis from palette TRANSLATIONS only. Bone 18 is the
+     * mid-finger joint, 19 the fingertip/end joint 9.21 cm past it
+     * (skeleton 001); anchoring at 18 put the cigarette up the fingers,
+     * and the palette rotation convention is unproven. Grip 55% of
+     * 18->19 (visible fingertip region; 19 overshoots past the mouth
+     * in clip 96 holds), 12 mm to the mouth side; axis opposite the
+     * curled distal fingers, butt/filter -> ember. */
+    {
+        float f[3], q[3], n[3];
+        vsub(lt[19], lt[18], f); vsub(lt[17], lt[18], q);
+        t.finger_len[0] = vlen(q); t.finger_len[1] = vlen(f);
+        n[0] = q[1]*f[2] - q[2]*f[1];
+        n[1] = q[2]*f[0] - q[0]*f[2];
+        n[2] = q[0]*f[1] - q[1]*f[0];
+        vnorm(n); vnorm(f);
+        for (int r = 0; r < 3; r++) {
+            t.local_grip[r] = lt[18][r] + 0.55f * (lt[19][r] - lt[18][r])
+                            + 0.012f * n[r];
+            t.axis[r] = -f[r];
+            t.grip[r] = (world_valid ? world[r] : 0.0f) + t.local_grip[r];
+        }
+        vcopy(t.local_hand, lt[18]);
+        vcopy(t.local_mouth, mouth_local);
     }
-    vcopy(t.axis, da);   /* bone rotation already world-oriented */
-    vnorm(t.axis);
     vcopy(t.hand_local, lt[18]);
     t.hand_local[2] = lt[18][2] - lt[0][2] + 0.97f; /* height above ground */
     /* Clip-space hand (undo facing) for pose checks against FK
@@ -392,8 +449,10 @@ void cigprop_skin_capture(uint32_t obj, uint32_t skel)
     t.hand_clip[1] = rel[0] * t.facing[0] + rel[1] * t.facing[1];
     t.hand_clip[2] = rel[2];
     t.hand_clip[2] += 0.97f;
-    for (int r = 0; r < 3; r++)
+    for (int r = 0; r < 3; r++) {
         t.mouth[r] += t.facing[r] * 0.035f;
+        t.local_mouth[r] += t.facing[r] * 0.035f;
+    }
     t.mouth_local_z = lt[7][2] - lt[0][2] + 0.97f;
     float dm[3]; vsub(t.hand, t.mouth, dm);
     t.dist = vlen(dm);
@@ -462,9 +521,7 @@ void cigprop_skin_capture(uint32_t obj, uint32_t skel)
         if (elapsed > 1.0f && elapsed < CIG_THROW_T - 0.64f &&
             t.hand_clip[1] > 0.32f && t.hand_clip[0] < 0.12f &&
             t.hand_clip[2] > 0.88f && t.hand_clip[2] < 1.08f) {
-            vcopy(p->hand, t.hand); vcopy(p->axis, t.axis);
-            vcopy(p->root, t.root); vcopy(p->facing, t.facing);
-            vcopy(p->right, t.right);
+            prop_apply_track(p, &t);
             prop_throw(p, "alert focus pose");
             return;
         }
@@ -483,9 +540,7 @@ void cigprop_skin_capture(uint32_t obj, uint32_t skel)
             if (!in_hold && next < CIG_DRAG_COUNT)
                 p->clip_start = t.seen - (double)CIG_DRAG[next][1];
         }
-        vcopy(p->hand, t.hand); vcopy(p->mouth, t.mouth);
-        vcopy(p->axis, t.axis); vcopy(p->root, t.root);
-        vcopy(p->facing, t.facing); vcopy(p->right, t.right);
+        prop_apply_track(p, &t);
         p->obj = obj;
         return;
     }
@@ -592,11 +647,12 @@ static void attach_for_node(uint32_t node, const char *how)
             rot[i] = (float)RDF32(node + OBJ_ROT + 4u * (uint32_t)i);
         SkinTrack ft; memset(&ft, 0, sizeof(ft));
         ft.root[0] = (float)np[0]; ft.root[1] = (float)np[1];
-        ft.root[2] = (float)np[2];
+        ft.root[2] = (float)np[2] - 0.97f; /* node z is pelvis, FK heights are above ground */
         ft.right[0] = rot[0]; ft.right[1] = rot[3]; ft.right[2] = rot[6];
         ft.facing[0] = rot[1]; ft.facing[1] = rot[4]; ft.facing[2] = rot[7];
         vnorm(ft.right); vnorm(ft.facing);
         vcopy(ft.hand, ft.root); ft.hand[2] += 0.83f;
+        vcopy(ft.grip, ft.hand);
         vcopy(ft.mouth, ft.root); ft.mouth[2] += 1.58f;
         vcopy(ft.axis, ft.facing);
         char how_fk[64];
@@ -689,6 +745,7 @@ static void fk_fallback_pose(Prop *p, float elapsed)
             p->axis[r] = a2;
     }
     vnorm(p->axis);
+    vcopy(p->grip, p->hand);
 }
 
 /* ---- particles --------------------------------------------------------- */
@@ -739,6 +796,7 @@ static int exhale_active(float elapsed)
 static CigPropVertex verts[MAX_VERTS];
 static uint32_t nverts;
 static float vert_scale = 1.0f;   /* metres -> guest view units */
+static float draw_origin[3];      /* camera pos: guest view is rotation-only */
 
 static void push_vert(const float pos[3], uint8_t r, uint8_t g, uint8_t b,
                       uint8_t a, float u, float v)
@@ -746,9 +804,9 @@ static void push_vert(const float pos[3], uint8_t r, uint8_t g, uint8_t b,
     if (nverts >= MAX_VERTS)
         return;
     CigPropVertex *w = &verts[nverts++];
-    w->pos[0] = pos[0] * vert_scale;
-    w->pos[1] = pos[1] * vert_scale;
-    w->pos[2] = pos[2] * vert_scale;
+    w->pos[0] = (pos[0] - draw_origin[0]) * vert_scale;
+    w->pos[1] = (pos[1] - draw_origin[1]) * vert_scale;
+    w->pos[2] = (pos[2] - draw_origin[2]) * vert_scale;
     w->color[0] = r; w->color[1] = g; w->color[2] = b; w->color[3] = a;
     w->uv[0] = u; w->uv[1] = v;
 }
@@ -795,13 +853,13 @@ static void push_cylinder(const float a[3], const float b[3], float radius,
 static void push_cigarette(const float hand[3], const float axis[3],
                            float ember)
 {
-    /* 85 mm: butt 30 mm behind the hand point, ember 55 mm ahead. */
+    /* 85 mm around the fingertip grip: butt 15 mm behind, ember 70 ahead. */
     float butt[3], filt[3], tip0[3], tip[3];
     for (int k = 0; k < 3; k++) {
-        butt[k] = hand[k] - axis[k] * 0.030f;
-        filt[k] = hand[k] - axis[k] * 0.008f;
-        tip0[k] = hand[k] + axis[k] * 0.047f;
-        tip[k]  = hand[k] + axis[k] * 0.055f;
+        butt[k] = hand[k] - axis[k] * 0.015f;
+        filt[k] = hand[k] + axis[k] * 0.007f;
+        tip0[k] = hand[k] + axis[k] * 0.062f;
+        tip[k]  = hand[k] + axis[k] * 0.070f;
     }
     push_cylinder(butt, filt, 0.0055f, 196, 154, 108);       /* tan filter */
     push_cylinder(filt, tip0, 0.0055f, 242, 240, 235);       /* white body */
@@ -852,6 +910,13 @@ void cigprop_frame(void)
                    (double)vert_scale, (double)zn);
         }
     }
+    /* Camera-relative draw, matching guest world matrices. Only when
+     * the captured view translation is ~zero (rotation-only); a view
+     * that already carries translation must not be shifted twice. */
+    draw_origin[0] = draw_origin[1] = draw_origin[2] = 0.0f;
+    if (scene_valid && fabsf(scene_view[12]) < 0.01f &&
+        fabsf(scene_view[13]) < 0.01f && fabsf(scene_view[14]) < 0.01f)
+        cam_pos_m(draw_origin);
     int any = 0;
     for (int i = 0; i < MAX_PROPS; i++) {
         Prop *p = &props[i];
@@ -865,9 +930,7 @@ void cigprop_frame(void)
                 tr = &tracks[j];
         if (!p->thrown) {
             if (tr && t - tr->seen < 0.5) {
-                vcopy(p->hand, tr->hand); vcopy(p->mouth, tr->mouth);
-                vcopy(p->axis, tr->axis); vcopy(p->root, tr->root);
-                vcopy(p->facing, tr->facing); vcopy(p->right, tr->right);
+                prop_apply_track(p, tr);
             } else if (!p->skel) {
                 fk_fallback_pose(p, elapsed);
             } else if (tr && t - tr->seen > 3.0) {
@@ -877,15 +940,33 @@ void cigprop_frame(void)
             float fdt = (float)(t - p->last_frame);
             if (fdt > 0.001f) {
                 for (int k = 0; k < 3; k++)
-                    p->hand_vel[k] = (p->hand[k] - p->prev_hand[k]) / fdt;
+                    p->hand_vel[k] = (p->grip[k] - p->prev_hand[k]) / fdt;
                 if (vlen(p->hand_vel) > 3.0f) {
                     vnorm(p->hand_vel);
                     for (int k = 0; k < 3; k++)
                         p->hand_vel[k] *= 3.0f;
                 }
-                vcopy(p->prev_hand, p->hand);
+                vcopy(p->prev_hand, p->grip);
             }
             p->last_frame = t;
+            if (t - p->anchor_logged >= 1.0) {
+                p->anchor_logged = t;
+                float d[3]; vsub(p->grip, p->root, d);
+                rt_log("cigprop: anchor src=%s node=%08x skel=%08x "
+                       "grip=%.2f,%.2f,%.2f guard=%.2f,%.2f,%.2f "
+                       "grip_h=%.2fm dist=%.2fm axis=%.2f,%.2f,%.2f "
+                       "finger=%.3f/%.3fm cam=%.2f,%.2f,%.2f view_t=%.3f,%.3f,%.3f",
+                       (tr && t - tr->seen < 0.5)
+                           ? (p->node ? "live-node" : "live") : "FK",
+                       p->node, p->skel, p->grip[0], p->grip[1], p->grip[2],
+                       p->root[0], p->root[1], p->root[2],
+                       (double)d[2], (double)vlen(d),
+                       p->axis[0], p->axis[1], p->axis[2],
+                       tr ? (double)tr->finger_len[0] : 0.0,
+                       tr ? (double)tr->finger_len[1] : 0.0,
+                       draw_origin[0], draw_origin[1], draw_origin[2],
+                       scene_view[12], scene_view[13], scene_view[14]);
+            }
             if (elapsed >= CIG_THROW_T)
                 prop_throw(p, "clip throw beat");
         }
@@ -911,7 +992,7 @@ void cigprop_frame(void)
                 float tip[3], vel[3] = { (frand()-0.5f)*0.03f,
                                          (frand()-0.5f)*0.03f, 0.10f };
                 for (int k = 0; k < 3; k++)
-                    tip[k] = p->hand[k] + p->axis[k] * 0.055f;
+                    tip[k] = p->grip[k] + p->axis[k] * 0.070f;
                 spawn_particle(tip, vel, 1.6f, 0.026f, 0.30f);
             }
             /* Exhale burst from the mouth, guard's left-forward. */
@@ -931,7 +1012,7 @@ void cigprop_frame(void)
                     spawn_particle(p->mouth, vel, 1.5f, 0.055f, 0.42f);
                 }
             }
-            push_cigarette(p->hand, p->axis, ember);
+            push_cigarette(p->grip, p->axis, ember);
             any = 1;
         } else {
             /* Ballistic throw + tumble, rest and fade on the ground. */
