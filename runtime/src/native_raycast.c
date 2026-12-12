@@ -31,6 +31,7 @@
  * leaves; the guest calls see the same registers and stack, and the frame
  * the guest leaves below its entry esp is reproduced (every store to it). */
 #include "native.h"
+#include "igi_ragdoll.h"
 #include "recomp_gen.h"
 
 #if defined(__clang__)
@@ -87,6 +88,7 @@ typedef struct Ray {
 
 int rt_native_mesh_raycast(Ctx *c, uint32_t esp, uint32_t ecx, uint32_t eax, uint64_t *ret)
 {
+    igi_ragdoll_world_raycast_capture(esp);
     NATIVE_ENTRY(FN_MESH_RAYCAST);
     uint8_t *const gm = g_mem;
     const uint32_t top0 = c->ftop;

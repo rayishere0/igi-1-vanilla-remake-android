@@ -34,6 +34,7 @@
  * calls do not write them), and the guest calls leave the x87 stack as they
  * found it. */
 #include "native.h"
+#include "igi_ragdoll.h"
 #include "d3d_direct.h"
 
 #if defined(__clang__)
@@ -286,6 +287,7 @@ static void world_matrix(Regs *r, uint8_t *gm, uint32_t S, uint32_t obj)
 
 int rt_native_static_draw(Ctx *c, uint32_t esp, uint32_t ecx, uint32_t eax, uint64_t *ret)
 {
+    igi_ragdoll_world_static_capture(esp);
     NATIVE_ENTRY(FN_STATIC_DRAW);
     uint8_t *const gm = g_mem;
     const uint32_t E = esp, S = E - FRAME_SIZE;
