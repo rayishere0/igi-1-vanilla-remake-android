@@ -1,4 +1,4 @@
-/* Stage-1 active-ragdoll solver: our own behaviour recreation, NOT
+/* Stage-1/2 active-ragdoll solver: our own behaviour recreation, NOT
  * Euphoria (proprietary middleware; no literal 1:1 is possible or
  * claimed). Sixteen orientated rigid bodies (pelvis, spine, chest,
  * head, upper/forearm/hand and thigh/shin/foot per side) in maximal
@@ -147,6 +147,9 @@ typedef struct RdBody {
     RdVec frame;                  /* absolute offset of the local frame */
     float inv_mass, inv_inertia, radius, radius_a, radius_b, width;
     int contact;
+    RdVec contact_n[4];           /* distinct normals this substep */
+    float contact_fric[4];
+    int contact_nn;
 } RdBody;
 
 typedef struct RdJoint {
@@ -154,6 +157,7 @@ typedef struct RdJoint {
     RdVec anchor_p, anchor_c;     /* local anchors, exact at seed */
     float lo[3], hi[3];           /* rotation-vector limits, radians */
     RdQuat seed_rel;              /* muscle-tone target */
+    RdQuat crumple_rel;           /* stationary buckling target */
     const char *name;
 } RdJoint;
 
@@ -203,6 +207,43 @@ static inline RdVec rd_rv_near_box(RdVec rv, const float lo[3], const float hi[3
     return cost[1] < cost[0] ? alt : rv;
 }
 
+/* ---- stage-2 death profile -----------------------------------------
+ * stationary: 0 = moving exactly as stage 1, 1 = standing still.
+ * Integration derives it from the soldier's tracked horizontal speed
+ * (e.g. 1 at <=0.25 m/s, 0 at >=1.2 m/s, smooth between); the solver
+ * guesses no guest field. Impulse class is likewise the caller's
+ * damage-class knowledge (no weapon is identified): NORMAL is
+ * restrained, HEAVY is a whole-body toss and overrides the stationary
+ * crumple, NONE is a plain collapse. */
+enum { RD_IMPULSE_NORMAL = 0, RD_IMPULSE_HEAVY = 1, RD_IMPULSE_NONE = 2 };
+
+/* ---- stage-2 generic world colliders (LOCAL sim frame, metres) -----
+ * A bounded static list the integration fills from whatever guest
+ * seam it can prove (raycast cache, object boxes, terrain planes):
+ * the solver knows nothing about guest memory. All coordinates are
+ * local (see frame note above); convert absolute points with
+ * rd_from_world_d() before building colliders. PLANE: unit normal n,
+ * d = dot(n, point). BOX: oriented box (AABB = identity q), centre +
+ * half extents. SPHERE: centre + radius. friction < 0 = default by
+ * normal (grippy floors, slippery walls); otherwise 0..1 scales the
+ * tangential damping rate. id is the caller's, echoed in diagnostics
+ * only. Bodies collide as spheres sampled along each capsule segment
+ * (5 samples + torso side points), so thin geometry below ~0.08 m
+ * and sharp concave detail are outside the stated limits. */
+#define RD_WORLD_MAX 32
+#define RD_WORLD_POINTS 7
+enum { RD_WORLD_PLANE = 0, RD_WORLD_BOX = 1, RD_WORLD_SPHERE = 2 };
+typedef struct RdCollider {
+    int type, id;
+    RdVec n;                      /* plane unit normal */
+    float d;                      /* plane offset */
+    RdVec centre, half;           /* box/sphere */
+    RdQuat q;                     /* box orientation */
+    float radius;                 /* sphere */
+    float friction;               /* <0 default, else 0..1 */
+    float bound_r;                /* broadphase, set by rd_set_world */
+} RdCollider;
+
 typedef struct RdSim {
     RdBody b[RD_BODIES];
     RdJoint j[RD_JOINTS];
@@ -219,6 +260,24 @@ typedef struct RdSim {
      * rd_contact_budgets): per ground point and per body pair. */
     float ground_allow[RD_BODIES][4], self_allow[RD_BODIES][RD_BODIES];
     unsigned adj_mask[RD_BODIES];
+    /* Stage-2 profile (defaults reproduce stage 1 exactly). */
+    float stationary;             /* 0 moving .. 1 standing still */
+    int impulse_class;
+    unsigned variant;             /* deterministic crumple variation */
+    float crumple_t0, crumple_t1; /* buckling target schedule, s */
+    float support_end;            /* eccentric support fully gone, s */
+    RdVec hit_dir;                /* last impulse dir, local, or zero */
+    /* Stage-2 world. ground_on=0 only when world colliders replace
+     * the latched plane; world_min_z then bounds the below-ground
+     * validation instead of the latched z. */
+    RdCollider world[RD_WORLD_MAX];
+    int world_n, ground_on;
+    float world_min_z;
+    float world_allow[RD_BODIES][RD_WORLD_MAX][RD_WORLD_POINTS];
+    unsigned world_contacts, world_pairs;
+    int world_last_id;
+    float cur_h;
+    int world_pair[RD_BODIES*RD_WORLD_MAX][2], world_pair_n;
 } RdSim;
 
 /* bone_a, bone_b, mass kg, self-collision capsule radius, ground
@@ -429,26 +488,146 @@ static int rd_init(RdSim *s, const float bones[RD_BONES][3], float ground_z)
         s->adj_mask[s->j[i].parent] |= 1u << s->j[i].child;
         s->adj_mask[s->j[i].child] |= 1u << s->j[i].parent;
     }
+    for (int i = 0; i < RD_JOINTS; i++) s->j[i].crumple_rel = s->j[i].seed_rel;
+    s->ground_on = 1;
+    s->crumple_t0 = 0.08f; s->crumple_t1 = 0.92f; s->support_end = 1.25f;
+    s->world_last_id = -1;
     s->invalid = 0;
     s->bad.reason = RD_OK;
     return 1;
 }
 
+/* ---- stage-2 death profile / impulse ------------------------------- */
+#define RD_HEAVY_SPEED 6.0f       /* full overkill damage-class speed */
+static inline float rd_smooth(float a, float b, float t)
+{
+    float u = rd_clampf((t - a) / (b - a), 0.0f, 1.0f);
+    return u * u * (3.0f - 2.0f * u);
+}
+/* Caller's tracked horizontal speed -> stationary factor. */
+static inline float rd_stationary_from_speed(float mps)
+{
+    if (!isfinite(mps)) return 0.0f;
+    return 1.0f - rd_smooth(0.25f, 1.2f, fabsf(mps));
+}
+/* Heavy hits override the crumple entirely: measured, even 12% of
+ * the planted-foot anchor is an external spring to the death spot
+ * that reels a 6 m/s toss back to under a metre. */
+/* Damage-class mapping (NOT weapon identification: no weapon id or
+ * per-weapon damage is proven in the guest seams). ratio is the
+ * killing Damage delta / MaxHealth. ratio<=1 keeps the stage-1
+ * restrained 1.0..2.6 m/s normal hit exactly. Only if the guest
+ * actually preserves overkill (ratio>1; it may clamp Damage at Max,
+ * in which case this never fires) does a continuous overkill factor
+ * e, full at ratio 2.5, select the heavy whole-body distribution at
+ * 2.6..6.0 m/s. Hard cap 6.0 here; rd_impulse re-caps. */
+static inline float rd_damage_class(float ratio, int *cls_out, float *e_out)
+{
+    float r = isfinite(ratio) ? rd_clampf(ratio, 0.0f, 4.0f) : 0.0f;
+    float e = rd_clampf((r - 1.0f) / 1.5f, 0.0f, 1.0f);
+    *e_out = e;
+    if (r <= 1.0f) { *cls_out = RD_IMPULSE_NORMAL; return 1.0f + 1.6f * r; }
+    *cls_out = RD_IMPULSE_HEAVY;
+    return 2.6f + 3.4f * e;
+}
+static inline float rd_eff_stationary(const RdSim *s)
+{
+    return s->stationary * (s->impulse_class == RD_IMPULSE_HEAVY ? 0.0f : 1.0f);
+}
+/* Set after rd_init(), before rd_add_velocity()/rd_impulse().
+ * variant_seed: any stable per-soldier value (e.g. node address); it
+ * picks the leading leg, a +-12% schedule jitter and trunk twist so
+ * stationary deaths are not clones. Deterministic for host tests.
+ *
+ * The crumple is a target POSE, not slow motion: gravity is untouched.
+ * Knees/hips flex toward an asymmetric squat-collapse target on a
+ * ~0.9 s schedule while eccentric (braking) motor strength and joint
+ * damping hold the legs near that schedule and the planted feet
+ * resist sliding; trunk tone lasts longer than leg tone, arms keep
+ * the weak stage-1 flop. Support is fully gone by support_end
+ * (~1.25 s), after which it is an ordinary limp ragdoll. Targets are
+ * seed-relative rotation-vector deltas clamped inside each joint's
+ * (seed-widened) anatomical limits, so a posed seed crumples from
+ * where it died and never through a limit. */
+static inline void rd_set_death_profile(RdSim *s, float stationary,
+                                 int impulse_class, unsigned variant_seed)
+{
+    s->stationary = isfinite(stationary) ? rd_clampf(stationary, 0.0f, 1.0f) : 0.0f;
+    s->impulse_class = impulse_class;
+    s->variant = variant_seed * 2654435761u + 2246822519u;
+    unsigned v = s->variant;
+    float jitter = 0.88f + 0.24f * (float)((v >> 8) & 0xFFu) / 255.0f;
+    s->crumple_t0 = 0.08f;
+    s->crumple_t1 = 0.92f * jitter;
+    s->support_end = 1.25f * jitter;
+    int lead_left = (v & 1u) != 0;
+    float twist = ((v >> 16) & 1u) ? 9.0f : -9.0f;
+    /* Rotation-vector deltas, degrees, by joint index. Lead leg
+     * buckles deeper; that asymmetry is what stops the symmetric
+     * squat/statue read and tips the heap over as support fades. */
+    float d[RD_JOINTS][3];
+    memset(d, 0, sizeof(d));
+    d[0][0] = -16.0f; d[0][2] = twist;          /* lumbar fwd + twist */
+    d[1][0] = -12.0f;                            /* thoracic */
+    d[2][0] =   8.0f;                            /* neck: head lags */
+    for (int side = 0; side < 2; side++) {
+        int hip = side ? 12 : 9, knee = side ? 13 : 10, ank = side ? 14 : 11;
+        int lead = (side == 0) == (lead_left != 0);
+        d[hip][0]  = lead ? 62.0f : 46.0f;
+        d[hip][1]  = side ? -10.0f : 10.0f;      /* knees splay a little */
+        d[knee][0] = lead ? -92.0f : -74.0f;
+        d[ank][0]  = -12.0f;
+    }
+    for (int i = 0; i < RD_JOINTS; i++) {
+        RdJoint *j = &s->j[i];
+        RdVec rv = rd_rv_near_box(rd_rv_of(j->seed_rel), j->lo, j->hi);
+        float t[3] = { rv.x + d[i][0]*RD_DEG, rv.y + d[i][1]*RD_DEG,
+                       rv.z + d[i][2]*RD_DEG };
+        for (int k = 0; k < 3; k++) t[k] = rd_clampf(t[k], j->lo[k], j->hi[k]);
+        j->crumple_rel = rd_qfrom_rv(rd_v(t[0], t[1], t[2]));
+    }
+}
+
 /* Capped hit impulse: mostly chest/pelvis, some whole body, so the
  * corpse tips and folds instead of translating like a crate. Speed is
  * a velocity delta in m/s, already capped by the caller and re-capped
- * here. No body-part claim is made anywhere upstream. */
+ * here. No body-part claim is made anywhere upstream.
+ * Stage 2: a NORMAL hit on a stationary soldier is restrained (up to
+ * 62% less at stationary=1) so the crumple, not the bullet, does the
+ * work; a HEAVY hit (caller passes ~RD_HEAVY_SPEED) drives the whole
+ * body, adds a modest lift, and is capped at 7.5 m/s -- far enough
+ * to toss several metres, inside the solver's 12 m range gate and
+ * 12 m/s body cap. Default profile (stationary=0, NORMAL) is the
+ * stage-1 impulse bit for bit. */
 static void rd_impulse(RdSim *s, RdVec dir, float speed)
 {
     dir = rd_norm(dir);
-    speed = rd_clampf(speed, 0.0f, 3.0f);
-    if (rd_len(dir) < 0.5f || speed <= 0.0f) return;
-    for (int i = 0; i < RD_BODIES; i++)
-        s->b[i].vel = rd_add(s->b[i].vel, rd_scale(dir, speed*0.35f));
-    s->b[2].vel = rd_add(s->b[2].vel, rd_scale(dir, speed*0.85f));
-    s->b[3].vel = rd_add(s->b[3].vel, rd_scale(dir, speed*0.55f));
-    s->b[0].vel = rd_add(s->b[0].vel, rd_scale(dir, speed*0.25f));
+    if (rd_len(dir) < 0.5f || !isfinite(speed) || speed <= 0.0f ||
+        s->impulse_class == RD_IMPULSE_NONE) return;
+    s->hit_dir = dir;
+    if (s->impulse_class == RD_IMPULSE_HEAVY) {
+        speed = rd_clampf(speed, 0.0f, 7.5f);
+        for (int i = 0; i < RD_BODIES; i++)
+            s->b[i].vel = rd_add(s->b[i].vel,
+                rd_add(rd_scale(dir, speed*0.95f), rd_v(0, 0, speed*0.30f)));
+        s->b[2].vel = rd_add(s->b[2].vel, rd_scale(dir, speed*0.35f));
+        s->b[3].vel = rd_add(s->b[3].vel, rd_scale(dir, speed*0.30f));
+        s->b[0].vel = rd_add(s->b[0].vel, rd_scale(dir, speed*0.20f));
+    } else {
+        speed = rd_clampf(speed, 0.0f, 3.0f) *
+                (1.0f - 0.62f * rd_eff_stationary(s));
+        for (int i = 0; i < RD_BODIES; i++)
+            s->b[i].vel = rd_add(s->b[i].vel, rd_scale(dir, speed*0.35f));
+        s->b[2].vel = rd_add(s->b[2].vel, rd_scale(dir, speed*0.85f));
+        s->b[3].vel = rd_add(s->b[3].vel, rd_scale(dir, speed*0.55f));
+        s->b[0].vel = rd_add(s->b[0].vel, rd_scale(dir, speed*0.25f));
+    }
     s->sleeping = 0; s->quiet_for = 0.0f;
+}
+static inline void rd_impulse_ex(RdSim *s, RdVec dir, float speed, int impulse_class)
+{
+    s->impulse_class = impulse_class;
+    rd_impulse(s, dir, speed);
 }
 static void rd_add_velocity(RdSim *s, RdVec v)
 {
@@ -509,17 +688,60 @@ static void rd_solve_joint(RdSim *s, RdJoint *j, float tone_step)
     }
     /* Fading muscle tone: a weak motor toward the seed relative pose,
      * so the body resists for a fraction of a second, then goes limp.
-     * Never strong enough to hold a body up against gravity. */
+     * Stage 2 stationary: legs/trunk instead track the buckling
+     * target on its schedule with eccentric (braking) strength --
+     * strong while the target is still near standing, so gravity
+     * cannot outrun the schedule, gone by support_end. This is
+     * muscle braking a collapse, not reduced gravity and not a
+     * kinematic pose: contacts, limits and the hit still win where
+     * they conflict, and arms keep the weak stage-1 flop. */
     if (tone_step > 0.0f) {
+        RdQuat target = j->seed_rel;
+        float step = tone_step;
+        float eff = rd_eff_stationary(s);
+        int ji = (int)(j - s->j);
+        if (eff > 0.01f && s->cur_h > 0.0f && (ji < 3 || ji >= 9)) {
+            int trunk = ji < 3;
+            float delay = trunk ? 0.28f : 0.0f;
+            float u = rd_smooth(s->crumple_t0 + delay,
+                                s->crumple_t1 + delay, s->time) * eff;
+            RdVec drv = rd_rv_of(rd_qmul(j->crumple_rel, rd_qinv(j->seed_rel)));
+            target = rd_qnorm(rd_qmul(rd_qfrom_rv(rd_scale(drv, u)), j->seed_rel));
+            float env = 1.0f - rd_smooth(s->crumple_t1 - 0.10f + delay,
+                                         s->support_end + delay, s->time);
+            float gain = 2.4f * s->tone + eff * env * (trunk ? 14.0f : 20.0f);
+            step = 1.0f - expf(-gain * s->cur_h);
+        }
         rel = rd_qnorm(rd_qmul(rd_qinv(p->q), c->q));
-        RdVec err = rd_qrot(p->q, rd_rv_of(rd_qmul(j->seed_rel, rd_qinv(rel))));
+        RdVec err = rd_qrot(p->q, rd_rv_of(rd_qmul(target, rd_qinv(rel))));
         if (rd_len(err) > 1e-6f) {
-            c->q = rd_qnorm(rd_qmul(rd_qfrom_rv(rd_scale(err, tone_step*wc/(wp+wc))), c->q));
-            p->q = rd_qnorm(rd_qmul(rd_qfrom_rv(rd_scale(err, -tone_step*wp/(wp+wc))), p->q));
+            c->q = rd_qnorm(rd_qmul(rd_qfrom_rv(rd_scale(err, step*wc/(wp+wc))), c->q));
+            p->q = rd_qnorm(rd_qmul(rd_qfrom_rv(rd_scale(err, -step*wp/(wp+wc))), p->q));
         }
     }
 }
 
+/* Planted-foot friction anchor, stationary only: a standing man's
+ * boots do not skate while his knees buckle. Horizontal only, only
+ * feet seeded near the ground, fading out with the leg support so
+ * the heap can still topple and settle. Without it the reduced hit
+ * plus strong leg motors translate the whole body instead of
+ * folding it over its feet. */
+static void rd_solve_planted_feet(RdSim *s, float h)
+{
+    float eff = rd_eff_stationary(s);
+    if (eff <= 0.01f) return;
+    float env = 1.0f - rd_smooth(s->crumple_t1 - 0.20f, s->support_end, s->time);
+    if (env <= 0.0f) return;
+    float frac = 1.0f - expf(-22.0f * eff * env * h);
+    static const int feet[2] = { 12, 15 };
+    for (int i = 0; i < 2; i++) {
+        RdBody *b = &s->b[feet[i]];
+        if (b->seed_pos.z > 0.30f) continue;   /* was not planted */
+        b->pos.x += (b->seed_pos.x - b->pos.x) * frac;
+        b->pos.y += (b->seed_pos.y - b->pos.y) * frac;
+    }
+}
 static void rd_closest_seg(RdVec p1, RdVec q1, RdVec p2, RdVec q2, RdVec *o1, RdVec *o2)
 {
     RdVec d1 = rd_sub(q1,p1), d2 = rd_sub(q2,p2), r = rd_sub(p1,p2);
@@ -575,6 +797,178 @@ static int rd_self_pair(const RdSim *s, int a, int b)
      * to touch; capsule radii there would fight the joints. */
     return !(s->adj_mask[a] & (1u << b)) && !(a < 4 && b < 4);
 }
+
+/* ---- stage-2 world colliders --------------------------------------- */
+/* Absolute metres (double) -> local sim frame. Integration MUST run
+ * guest points through this (or equivalent double subtraction):
+ * colliders built in absolute float32 at z ~42581 m would re-import
+ * the PR #40 ulp bug through the back door. */
+static inline RdVec rd_from_world_d(const RdSim *s, const double w[3])
+{
+    return rd_v((float)(w[0] - (double)s->frame.x),
+                (float)(w[1] - (double)s->frame.y),
+                (float)(w[2] - (double)s->frame.z));
+}
+static inline RdCollider rd_world_plane(RdVec n, RdVec point, int id)
+{
+    RdCollider c; memset(&c, 0, sizeof(c));
+    c.type = RD_WORLD_PLANE; c.id = id; c.friction = -1.0f;
+    c.n = rd_norm(n); c.d = rd_dot(c.n, point); c.q = rd_qident();
+    return c;
+}
+static inline RdCollider rd_world_box(RdVec centre, RdVec half, RdQuat q, int id)
+{
+    RdCollider c; memset(&c, 0, sizeof(c));
+    c.type = RD_WORLD_BOX; c.id = id; c.friction = -1.0f;
+    c.centre = centre; c.half = half; c.q = rd_qnorm(q);
+    return c;
+}
+static inline RdCollider rd_world_aabb(RdVec lo, RdVec hi, int id)
+{
+    return rd_world_box(rd_scale(rd_add(lo, hi), 0.5f),
+                        rd_scale(rd_sub(hi, lo), 0.5f), rd_qident(), id);
+}
+static inline RdCollider rd_world_sphere(RdVec centre, float radius, int id)
+{
+    RdCollider c; memset(&c, 0, sizeof(c));
+    c.type = RD_WORLD_SPHERE; c.id = id; c.friction = -1.0f;
+    c.centre = centre; c.radius = radius; c.q = rd_qident();
+    return c;
+}
+/* Install/replace the static collider list (local frame). May be
+ * called after rd_init() and again between rd_step() calls if the
+ * integration refreshes a cache around a travelling corpse; contact
+ * budgets are rebuilt every substep, so a refreshed list cannot
+ * inherit stale penetration allowances. replace_ground=1 disables
+ * the latched plane -- required for slopes/stairs/drops, where the
+ * latched plane would be an invisible floor -- and the below-ground
+ * validation then uses the lowest collider instead. With no valid
+ * colliders the latched plane always stays (fail closed). Invalid
+ * entries are skipped, never clamped into something else. Returns
+ * the number accepted. */
+static inline int rd_set_world(RdSim *s, const RdCollider *cols, int n, int replace_ground)
+{
+    s->world_n = 0; s->ground_on = 1; s->world_min_z = s->ground_z;
+    if (!cols || n <= 0) return 0;
+    if (n > RD_WORLD_MAX) n = RD_WORLD_MAX;
+    float min_z = 1e9f;
+    for (int i = 0; i < n; i++) {
+        RdCollider c = cols[i];
+        if (c.type == RD_WORLD_PLANE) {
+            c.n = rd_norm(c.n);
+            if (rd_len(c.n) < 0.5f || !isfinite(c.d)) continue;
+            c.bound_r = 1e9f;
+            if (fabsf(c.n.z) > 0.5f) {
+                float z = c.d / c.n.z;   /* z at local origin */
+                if (z < min_z) min_z = z - 2.0f;  /* slope falls away */
+            }
+        } else if (c.type == RD_WORLD_BOX) {
+            if (!rd_finite_v(c.centre) || !rd_finite_v(c.half) ||
+                c.half.x < 0.02f || c.half.y < 0.02f || c.half.z < 0.02f ||
+                c.half.x > 30.0f || c.half.y > 30.0f || c.half.z > 30.0f) continue;
+            c.q = rd_qnorm(c.q); c.bound_r = rd_len(c.half);
+            if (c.centre.z - c.bound_r < min_z) min_z = c.centre.z - c.bound_r;
+        } else if (c.type == RD_WORLD_SPHERE) {
+            if (!rd_finite_v(c.centre) || !(c.radius > 0.02f) || c.radius > 10.0f) continue;
+            c.bound_r = c.radius;
+            if (c.centre.z - c.radius < min_z) min_z = c.centre.z - c.radius;
+        } else continue;
+        s->world[s->world_n++] = c;
+    }
+    if (s->world_n > 0 && replace_ground) {
+        s->ground_on = 0;
+        s->world_min_z = min_z < 1e8f ? min_z : s->ground_z;
+    }
+    return s->world_n;
+}
+static inline void rd_clear_world(RdSim *s)
+{ s->world_n = 0; s->ground_on = 1; s->world_pair_n = 0; }
+
+static void rd_note_contact(RdBody *b, RdVec n, float friction)
+{
+    b->contact = 1;
+    for (int i = 0; i < b->contact_nn; i++)
+        if (rd_dot(b->contact_n[i], n) > 0.90f) return;
+    if (b->contact_nn < 4) {
+        b->contact_n[b->contact_nn] = n;
+        b->contact_fric[b->contact_nn] = friction;
+        b->contact_nn++;
+    }
+}
+/* Capsule sample k: 5 along the segment (spacing <= ~11 cm, less
+ * than two capsule radii on every long segment) + torso side points. */
+static int rd_world_point(const RdBody *b, int k, RdVec *r, float *radius)
+{
+    RdVec local;
+    if (k < 5) {
+        float t = (float)k * 0.25f;
+        local = rd_add(b->a_local, rd_scale(rd_sub(b->b_local, b->a_local), t));
+        *radius = b->radius_a + (b->radius_b - b->radius_a) * t;
+    } else {
+        if (b->width <= 0.0f) return 0;
+        local = rd_v(k == 5 ? b->width : -b->width, 0, 0);
+        *radius = b->radius;
+    }
+    *r = rd_qrot(b->q, local);
+    return 1;
+}
+/* Sphere-vs-collider penetration (>0 inside) and outward normal. */
+static float rd_collider_pen(const RdCollider *c, RdVec p, float radius, RdVec *n_out)
+{
+    if (c->type == RD_WORLD_PLANE) {
+        *n_out = c->n;
+        return radius - (rd_dot(c->n, p) - c->d);
+    }
+    if (c->type == RD_WORLD_SPHERE) {
+        RdVec d = rd_sub(p, c->centre);
+        float l = rd_len(d);
+        *n_out = l > 1e-7f ? rd_scale(d, 1.0f/l) : rd_v(0,0,1);
+        return radius + c->radius - l;
+    }
+    int axis_aligned = c->q.w > 0.99999f;
+    RdVec l = axis_aligned ? rd_sub(p, c->centre)
+                           : rd_qrot(rd_qinv(c->q), rd_sub(p, c->centre));
+    RdVec cl = rd_v(rd_clampf(l.x,-c->half.x,c->half.x),
+                    rd_clampf(l.y,-c->half.y,c->half.y),
+                    rd_clampf(l.z,-c->half.z,c->half.z));
+    RdVec d = rd_sub(l, cl);
+    float dist = rd_len(d);
+    if (dist > 1e-7f) {
+        *n_out = axis_aligned ? rd_scale(d, 1.0f/dist)
+                              : rd_qrot(c->q, rd_scale(d, 1.0f/dist));
+        return radius - dist;
+    }
+    /* Centre inside: escape through the nearest face. Correct side
+     * is guaranteed only while per-substep travel stays well under
+     * the box's thinnest half-extent (see limits in rd_step note). */
+    float ex = c->half.x - fabsf(l.x), ey = c->half.y - fabsf(l.y),
+          ez = c->half.z - fabsf(l.z);
+    RdVec n; float e;
+    if (ex < ey && ex < ez)      { n = rd_v(l.x < 0 ? -1.0f : 1.0f,0,0); e = ex; }
+    else if (ey < ez)            { n = rd_v(0, l.y < 0 ? -1.0f : 1.0f,0); e = ey; }
+    else                         { n = rd_v(0,0, l.z < 0 ? -1.0f : 1.0f); e = ez; }
+    *n_out = axis_aligned ? n : rd_qrot(c->q, n);
+    return e + radius;
+}
+static void rd_solve_world(RdSim *s)
+{
+    for (int pi = 0; pi < s->world_pair_n; pi++) {
+        int i = s->world_pair[pi][0], ci = s->world_pair[pi][1];
+        RdBody *b = &s->b[i];
+        const RdCollider *c = &s->world[ci];
+        for (int k = 0; k < RD_WORLD_POINTS; k++) {
+            RdVec r, n; float radius;
+            if (!rd_world_point(b, k, &r, &radius)) continue;
+            float pen = rd_collider_pen(c, rd_add(b->pos, r), radius, &n);
+            if (pen <= 0.0f) continue;
+            rd_note_contact(b, n, c->friction);
+            s->contacts++; s->world_contacts++; s->world_last_id = c->id;
+            if (pen > s->world_allow[i][ci][k])
+                rd_project(b, r, NULL, rd_v(0,0,0),
+                           rd_scale(n, pen - s->world_allow[i][ci][k]), 1.0f);
+        }
+    }
+}
 static void rd_contact_budgets(RdSim *s, float h)
 {
     float ease = RD_RECOVERY_MPS * h;
@@ -588,6 +982,31 @@ static void rd_contact_budgets(RdSim *s, float h)
             RdVec o1, o2;
             float ov = rd_self_pair(s, a, b) ? rd_self_overlap(s, a, b, &o1, &o2) : 0.0f;
             s->self_allow[a][b] = ov > ease ? ov - ease : 0.0f;
+        }
+    /* World broadphase once per substep (body centre vs collider
+     * bound + 0.48 m: longest segment half-length, radius and a
+     * 12 m/s substep of travel), then the same rate-limited
+     * penetration budget as ground/self, per sample point, so a
+     * soldier who died already overlapping a crate eases out
+     * instead of being launched by correction/h. */
+    s->world_pair_n = 0;
+    for (int i = 0; i < RD_BODIES; i++)
+        for (int ci = 0; ci < s->world_n; ci++) {
+            const RdCollider *c = &s->world[ci];
+            int near = c->type == RD_WORLD_PLANE
+                ? fabsf(rd_dot(c->n, s->b[i].pos) - c->d) < 0.55f
+                : rd_len(rd_sub(s->b[i].pos, c->centre)) < c->bound_r + 0.48f;
+            if (!near) continue;
+            s->world_pair[s->world_pair_n][0] = i;
+            s->world_pair[s->world_pair_n][1] = ci;
+            s->world_pair_n++; s->world_pairs++;
+            for (int k = 0; k < RD_WORLD_POINTS; k++) {
+                RdVec r, n; float radius;
+                s->world_allow[i][ci][k] = 0.0f;
+                if (!rd_world_point(&s->b[i], k, &r, &radius)) continue;
+                float pen = rd_collider_pen(c, rd_add(s->b[i].pos, r), radius, &n);
+                if (pen > ease) s->world_allow[i][ci][k] = pen - ease;
+            }
         }
 }
 static void rd_solve_self(RdSim *s)
@@ -608,6 +1027,7 @@ static void rd_solve_self(RdSim *s)
 }
 static void rd_solve_ground(RdSim *s)
 {
+    if (!s->ground_on) return;
     for (int i = 0; i < RD_BODIES; i++) {
         RdBody *b = &s->b[i];
         int n = b->width > 0.0f ? 4 : 2;
@@ -615,7 +1035,7 @@ static void rd_solve_ground(RdSim *s)
             RdVec r;
             float pen = rd_ground_pen(s, b, k, &r);
             if (pen <= 0.0f) continue;
-            b->contact = 1; s->contacts++;
+            rd_note_contact(b, rd_v(0,0,1), -1.0f); s->contacts++;
             if (pen > s->ground_allow[i][k])
                 rd_project(b, r, NULL, rd_v(0,0,0),
                            rd_v(0,0,pen - s->ground_allow[i][k]), 1.0f);
@@ -661,6 +1081,14 @@ static void rd_record_invalid(RdSim *s, int reason, int body)
  * Tone and contact friction are per-second rates, so they no longer
  * change strength with the substep count (the old per-substep 0.82 /
  * 0.86 factors and 0.010 tone step, preserved at their 240 Hz rates).
+ * World tunneling limits (stated, tested): body speed is capped at
+ * 12 m/s and dt at 0.05 s, so a substep moves a point at most
+ * ~19 mm (12.5 mm at the normal 30 Hz). Infinite planes cannot be
+ * tunnelled positionally; boxes are safe while their thinnest
+ * dimension is >= ~0.08 m (tested: 0.10 m wall at the heavy cap);
+ * thinner boxes, knife edges and concave mesh detail are outside
+ * the contract -- integration should fatten thin geometry or use
+ * planes for walls.
  * Returns 0 when validation fails: caller must hand the corpse back
  * to retail and never write this pose. */
 static int rd_step(RdSim *s, float dt)
@@ -670,8 +1098,9 @@ static int rd_step(RdSim *s, float dt)
     dt = rd_clampf(dt, 0.001f, 0.05f);
     const int sub = 32, iters = 3;
     float h = dt / (float)sub;
+    s->cur_h = h;
     float vel_damp = expf(-0.12f*h), ang_damp = expf(-0.6f*h);
-    float friction = expf(-47.6f*h), contact_ang = expf(-36.2f*h);
+    float contact_ang = expf(-36.2f*h);
     float joint_damp = 1.0f - expf(-5.0f*h);
     for (int u = 0; u < sub; u++) {
         rd_contact_budgets(s, h);
@@ -679,7 +1108,7 @@ static int rd_step(RdSim *s, float dt)
         s->tone = expf(-s->time / 0.28f);       /* limp after ~0.8 s */
         for (int i = 0; i < RD_BODIES; i++) {
             RdBody *b = &s->b[i];
-            b->contact = 0;
+            b->contact = 0; b->contact_nn = 0;
             b->vel.z -= 9.81f * h;
             b->vel = rd_scale(b->vel, vel_damp);
             b->angvel = rd_scale(b->angvel, ang_damp);
@@ -691,8 +1120,10 @@ static int rd_step(RdSim *s, float dt)
         for (int it = 0; it < iters; it++) {
             for (int i = 0; i < RD_JOINTS; i++)
                 rd_solve_joint(s, &s->j[i], it == 0 ? tone_step : 0.0f);
+            if (it == 0) rd_solve_planted_feet(s, h);
             if (it >= 2) rd_solve_self(s);
             rd_solve_ground(s);
+            if (s->world_n) rd_solve_world(s);
         }
         for (int i = 0; i < RD_BODIES; i++) {
             RdBody *b = &s->b[i];
@@ -701,11 +1132,28 @@ static int rd_step(RdSim *s, float dt)
             float vl = rd_len(b->vel), al = rd_len(b->angvel);
             if (vl > 12.0f) b->vel = rd_scale(b->vel, 12.0f/vl);
             if (al > 25.0f) b->angvel = rd_scale(b->angvel, 25.0f/al);
-            if (b->contact) {                   /* ground friction */
-                b->vel.x *= friction; b->vel.y *= friction;
-                if (b->vel.z < 0.0f) b->vel.z = 0.0f;
-                b->angvel = rd_scale(b->angvel, contact_ang);
+            /* Contact friction per distinct normal: kill the
+             * into-surface component, damp the tangential one --
+             * grippy on floors (the stage-1 47.6/s), slippery on
+             * walls (3.5/s) so a body slides down instead of
+             * sticking, none at all while separating fast (a
+             * heavy hit must be able to leave the ground it was
+             * standing on; stage-1 friction ate the toss). */
+            int gripped = 0;
+            for (int ci = 0; ci < b->contact_nn; ci++) {
+                RdVec n = b->contact_n[ci];
+                float vn = rd_dot(b->vel, n);
+                if (vn < 0.0f) b->vel = rd_sub(b->vel, rd_scale(n, vn));
+                if (vn > 0.8f) continue;        /* leaving: no grip */
+                gripped = 1;
+                float rate = n.z > 0.5f ? 47.6f : 3.5f;
+                if (b->contact_fric[ci] >= 0.0f)
+                    rate *= rd_clampf(b->contact_fric[ci], 0.0f, 1.0f);
+                float f = expf(-rate * h);
+                RdVec vt = rd_sub(b->vel, rd_scale(n, rd_dot(b->vel, n)));
+                b->vel = rd_sub(b->vel, rd_scale(vt, 1.0f - f));
             }
+            if (gripped) b->angvel = rd_scale(b->angvel, contact_ang);
         }
         /* Joint angular damping (5/s, inertia-weighted): flesh and
          * joint capsules, not free bearings. Without it a trapped
@@ -715,8 +1163,16 @@ static int rd_step(RdSim *s, float dt)
             RdBody *pp = &s->b[s->j[j].parent], *cc = &s->b[s->j[j].child];
             RdVec rel = rd_sub(cc->angvel, pp->angvel);
             float wp = pp->inv_inertia, wc = cc->inv_inertia;
-            cc->angvel = rd_sub(cc->angvel, rd_scale(rel, joint_damp*wc/(wp+wc)));
-            pp->angvel = rd_add(pp->angvel, rd_scale(rel, joint_damp*wp/(wp+wc)));
+            /* Eccentric braking while stationary support lasts. */
+            float jd = joint_damp;
+            float eff = rd_eff_stationary(s);
+            if (eff > 0.01f && (j < 3 || j >= 9)) {
+                float env = 1.0f - rd_smooth(s->crumple_t1 - 0.10f,
+                                             s->support_end, s->time);
+                jd = 1.0f - expf(-(5.0f + eff * env * 11.0f) * h);
+            }
+            cc->angvel = rd_sub(cc->angvel, rd_scale(rel, jd*wc/(wp+wc)));
+            pp->angvel = rd_add(pp->angvel, rd_scale(rel, jd*wp/(wp+wc)));
         }
     }
     float fastest = 0.0f, spin = 0.0f;
@@ -729,7 +1185,7 @@ static int rd_step(RdSim *s, float dt)
         if (rd_len(rd_sub(b->pos, s->origin)) > 12.0f) {
             rd_record_invalid(s, RD_INVALID_RANGE, i); return 0;
         }
-        if (b->pos.z < s->ground_z - 1.0f) {
+        if (b->pos.z < (s->ground_on ? s->ground_z : s->world_min_z) - 1.0f) {
             rd_record_invalid(s, RD_INVALID_BELOW_GROUND, i); return 0;
         }
         if (rd_len(b->vel) > fastest) fastest = rd_len(b->vel);
