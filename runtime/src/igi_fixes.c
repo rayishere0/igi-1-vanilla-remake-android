@@ -3,6 +3,7 @@
 #include "igi_fixes.h"
 #include "igi_cheats.h"
 #include "igi_cigarette.h"
+#include "igi_ragdoll.h"
 #include "igi_controls.h"
 #include "bench.h"
 #include "runtime.h"
@@ -860,6 +861,7 @@ void rt_probe(Ctx *c, uint32_t func)
          * (runtime/src/igi_cigarette.c). Fires every step. */
         igi_cheats_probe(c, func, sp);
         igi_cigarette_probe(c, func, sp);
+        igi_ragdoll_probe(c, func, sp);   /* death poll + sim (ragdoll= cfg) */
         break;
     case 0x0045CF90u:   /* HumanSoldier update */
     case 0x0044F410u:   /* HumanAI update */
@@ -868,6 +870,7 @@ void rt_probe(Ctx *c, uint32_t func)
         /* Cigarette scheduler soldier/AI seams. New GAME_HOOKS entries:
          * gen.py re-runs at CMake configure, full rebuild required. */
         igi_cigarette_probe(c, func, sp);
+        igi_ragdoll_probe(c, func, sp);   /* soldier registry; other funcs no-op */
         return;   /* per soldier per step: kept out of the probe log */
     default:
         break;
