@@ -45,19 +45,19 @@ static float min_point_z(const RdSim *s)
 {
     float m = 1e9f;
     for (int i=0;i<RD_BODIES;i++){
-        float a=rd_point(&s->b[i],s->b[i].a_local).z-s->b[i].radius;
-        float b=rd_point(&s->b[i],s->b[i].b_local).z-s->b[i].radius;
+        float a=rd_point(&s->b[i],s->b[i].a_local).z-s->b[i].radius_a;
+        float b=rd_point(&s->b[i],s->b[i].b_local).z-s->b[i].radius_b;
         if (a<m) m=a;
         if (b<m) m=b;
     }
     return m;
 }
 
-typedef struct Run { float viol, gap, low, top; int wj, slept, valid; float sleep_t; } Run;
-static Run run_fall_b(const float bones[RD_BONES][3], RdVec dir, float speed, RdVec vel, float secs, RdSim *out)
+typedef struct Run { float viol, gap, low, top, maxv; int wj, slept, valid; float sleep_t; } Run;
+static Run run_fall_g(const float bones[RD_BONES][3], float ground, RdVec dir, float speed, RdVec vel, float secs, RdSim *out)
 {
-    RdSim s; Run r = {0,0,1e9f,0,-1,0,1,-1};
-    if (!rd_init(&s, bones, 0.0f)) { r.valid = 0; if (out) *out = s; return r; }
+    RdSim s; Run r = {0,0,1e9f,0,0,-1,0,1,-1};
+    if (!rd_init(&s, bones, ground)) { r.valid = 0; if (out) *out = s; return r; }
     rd_add_velocity(&s, vel);
     rd_impulse(&s, dir, speed);
     for (float t = 0; t < secs; t += 1.0f/30.0f) {
@@ -66,6 +66,8 @@ static Run run_fall_b(const float bones[RD_BONES][3], RdVec dir, float speed, Rd
         if (v > r.viol) { r.viol = v; r.wj = wj; }
         if (max_gap(&s) > r.gap) r.gap = max_gap(&s);
         if (min_point_z(&s) < r.low) r.low = min_point_z(&s);
+        for (int i=0;i<RD_BODIES;i++)
+            if (rd_len(s.b[i].vel) > r.maxv) r.maxv = rd_len(s.b[i].vel);
         if (s.sleeping && r.sleep_t < 0) r.sleep_t = s.time;
     }
     r.slept = s.sleeping;
@@ -74,6 +76,8 @@ static Run run_fall_b(const float bones[RD_BONES][3], RdVec dir, float speed, Rd
     return r;
 }
 
+static Run run_fall_b(const float bones[RD_BONES][3], RdVec dir, float speed, RdVec vel, float secs, RdSim *out)
+{ return run_fall_g(bones, 0.0f, dir, speed, vel, secs, out); }
 static Run run_fall(RdVec dir, float speed, RdVec vel, float secs, RdSim *out)
 { return run_fall_b(STAND, dir, speed, vel, secs, out); }
 
@@ -197,6 +201,133 @@ int main(void)
           "posed gun/stride seed: valid=%d slept=%d transient=%.2f deg settled=%.2f deg (%s) gap=%.4f m",
           q.valid, q.slept, (double)q.viol, (double)vq,
           w3>=0?end.j[w3].name:"none", (double)q.gap);
+
+    /* ---- device regression (2026-12-12, ragdoll=1) ------------------
+     * Three real sims, ground z ~42581.6 m, ankles 0.08-0.12 m over
+     * it, proxy impulse 2.60 m/s, near-zero velocity, all INVALID at
+     * 3.17-5.50 s, none slept. Cause: the sim ran in absolute float32
+     * coordinates, where spacing at 42581 m is 3.90625 mm and PBD's
+     * (pos-prev)/h turned one ulp into 0.9375 m/s. Every earlier host
+     * test sat at the origin and could not see it. These run the exact
+     * device grounds/directions/impulse at large absolute coordinates
+     * (x/y magnitudes are representative; only z was in the log). */
+    float aim[RD_BONES][3]; memcpy(aim, STAND, sizeof(aim));
+    const float aim_edits[][4] = {   /* rifle aim, trunk twisted, toes
+                                        at/below the ground plane */
+        {8,-.18f,.12f,1.44f},{9,-.14f,.38f,1.41f},{10,.01f,.52f,1.50f},
+        {11,.07f,.58f,1.51f},{12,.11f,.58f,1.55f},{13,.12f,.53f,1.62f},
+        {14,.17f,-.10f,1.42f},{15,.32f,.11f,1.40f},{16,.13f,.18f,1.50f},
+        {17,.14f,.27f,1.50f},{18,.12f,.33f,1.50f},{19,.03f,.33f,1.50f},
+        {23,-.06f,.09f,.96f},{24,-.11f,.14f,.53f},{25,-.19f,.13f,.10f},
+        {26,-.21f,.22f,.05f},{27,-.25f,.40f,-.02f},
+        {28,.10f,-.05f,.96f},{29,.12f,-.09f,.53f},{30,.12f,-.14f,.09f},
+        {31,.20f,-.09f,.04f},{32,.34f,.01f,-.02f} };
+    for (unsigned i=0;i<sizeof(aim_edits)/sizeof(aim_edits[0]);i++)
+        for (int k=0;k<3;k++) aim[(int)aim_edits[i][0]][k]=aim_edits[i][k+1];
+    /* No seed snap: one unforced step of the aim pose (bent elbows in
+     * their bend planes, toe penetration eased out) must look like
+     * gravity, not a constraint explosion. Shortest-arc seeding moved
+     * retail aim hands 0.16-0.27 m in this step. */
+    {
+        RdSim a; rd_init(&a, aim, 0.0f);
+        RdVec before[RD_BODIES];
+        for (int i=0;i<RD_BODIES;i++) before[i]=a.b[i].pos;
+        rd_step(&a, 1.0f/30.0f);
+        float dmax=0, vmax=0;
+        for (int i=0;i<RD_BODIES;i++) {
+            if (rd_len(rd_sub(a.b[i].pos,before[i]))>dmax)
+                dmax=rd_len(rd_sub(a.b[i].pos,before[i]));
+            if (rd_len(a.b[i].vel)>vmax) vmax=rd_len(a.b[i].vel);
+        }
+        CHECK(dmax < 0.030f && vmax < 1.0f,
+              "aim seed, first unforced step: max body move %.3f m, max |v| %.2f m/s, "
+              "seed limit widening %.1f deg (%s)",
+              (double)dmax,(double)vmax,(double)a.seed_expand_deg,
+              a.seed_expand_joint>=0?a.j[a.seed_expand_joint].name:"none");
+    }
+    {
+        const double grounds[3] = { 42581.65, 42581.62, 42581.63 };
+        const RdVec dirs[3] = { {-0.88f,0.47f,0}, {1.00f,-0.07f,0}, {0.99f,-0.13f,0} };
+        const float (*poses[2])[3] = { STAND, aim };
+        const char *names[2] = { "stand", "aim" };
+        for (int pi=0; pi<2; pi++)
+            for (int d=0; d<3; d++) {
+                float world[RD_BONES][3];
+                for (int i=0;i<RD_BONES;i++) {
+                    world[i][0]=(float)(30000.25+poses[pi][i][0]);
+                    world[i][1]=(float)(-20000.75+poses[pi][i][1]);
+                    world[i][2]=(float)(grounds[d]+poses[pi][i][2]);
+                }
+                Run w = run_fall_g(world, (float)grounds[d], dirs[d], 2.60f,
+                                   rd_v(0,0,0), 10.0f, &end);
+                double pelvis[3]; rd_to_world_d(&end, end.b[0].pos, pelvis);
+                CHECK(w.valid && w.slept && w.viol < 6.0f && w.gap < 0.02f &&
+                      w.maxv < 9.0f && end.ground_z == 0.0f,
+                      "device %s dir%d ground=%.2f: valid=%d slept=%d at %.2fs "
+                      "transient=%.2f deg gap=%.4f m maxv=%.2f m/s lowest=%.3f m "
+                      "pelvis world z=%.2f",
+                      names[pi], d, grounds[d], w.valid, w.slept,
+                      (double)w.sleep_t,(double)w.viol,(double)w.gap,
+                      (double)w.maxv,(double)w.low, pelvis[2]);
+            }
+        /* Writeback precision at device coordinates: the double map of
+         * an untouched seed bone returns it to sub-mm, where a float
+         * world position can only manage the 3.9 mm float32 grid. */
+        float world[RD_BONES][3];
+        for (int i=0;i<RD_BONES;i++) {
+            world[i][0]=(float)(30000.25+aim[i][0]);
+            world[i][1]=(float)(-20000.75+aim[i][1]);
+            world[i][2]=(float)(42581.65+aim[i][2]);
+        }
+        RdSim a; rd_init(&a, world, 42581.65f);
+        double err=0;
+        for (int i=0;i<RD_BONES;i++) {
+            double seed[3]={world[i][0],world[i][1],world[i][2]}, out[3];
+            rd_body_map_d(&a.b[rd_bone_body[i]], seed, out);
+            for (int k=0;k<3;k++) if (fabs(out[k]-seed[k])>err) err=fabs(out[k]-seed[k]);
+        }
+        CHECK(err < 1e-4, "device-coords seed identity via rd_body_map_d: %.2e m", err);
+    }
+    /* Rotation-vector wrap: a shoulder legally near 180 degrees must
+     * be judged by the representation inside its box, not the flipped
+     * short one (that clamp launched a retail corpse at 12 m/s). */
+    {
+        RdSim a; rd_init(&a, STAND, 0.0f);
+        int j=6;   /* r_shoulder */
+        RdBody *pp=&a.b[a.j[j].parent], *cc=&a.b[a.j[j].child];
+        cc->q = rd_qnorm(rd_qmul(pp->q,
+            rd_qfrom_rv(rd_scale(rd_v(132,-121,24), RD_DEG))));
+        RdVec r = rd_joint_rv_deg(&a, j);
+        CHECK(fabsf(r.x-132)<2 && fabsf(r.y+121)<2 && fabsf(r.z-24)<2,
+              "rv wrap: r_shoulder reads (%.0f,%.0f,%.0f) deg, inside its box, "
+              "not the flipped short vector",
+              (double)r.x,(double)r.y,(double)r.z);
+    }
+    /* Invalid-reason reporting: each gate names itself and its body. */
+    {
+        RdSim a; rd_init(&a, STAND, 0.0f);
+        for (int i=0;i<RD_BODIES;i++) a.b[i].pos.x += 13.0f;
+        int ok = rd_step(&a, 1.0f/30.0f);
+        CHECK(!ok && a.bad.reason==RD_INVALID_RANGE && a.bad.dist > 12.0f,
+              "invalid range: reason=%s body=%s dist=%.2f m t=%.2f gap=%.4f m",
+              rd_invalid_reason_name(a.bad.reason),
+              a.bad.body>=0?rd_body_defs[a.bad.body].name:"?",
+              (double)a.bad.dist,(double)a.bad.time,(double)a.bad.gap);
+        rd_init(&a, STAND, 0.0f);
+        for (int i=0;i<RD_BODIES;i++) a.b[i].pos.z -= 5.0f;
+        ok = rd_step(&a, 1.0f/30.0f);
+        CHECK(!ok && a.bad.reason==RD_INVALID_BELOW_GROUND,
+              "invalid below ground: reason=%s body=%s pos z=%.2f",
+              rd_invalid_reason_name(a.bad.reason),
+              a.bad.body>=0?rd_body_defs[a.bad.body].name:"?",
+              (double)a.bad.pos.z);
+        rd_init(&a, STAND, 0.0f);
+        a.b[3].pos.x = NAN;
+        ok = rd_step(&a, 1.0f/30.0f);
+        CHECK(!ok && a.bad.reason==RD_INVALID_NONFINITE,
+              "invalid nonfinite: reason=%s body=%d",
+              rd_invalid_reason_name(a.bad.reason), a.bad.body);
+    }
     printf(fails ? "%d FAILURES\n" : "all checks passed\n", fails);
     return fails != 0;
 }
