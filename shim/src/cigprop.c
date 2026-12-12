@@ -40,15 +40,22 @@
 /* Guest world/palette positions are engine units, 4096 per metre
  * (anim rest/root tracks, BonePose positions, obj +0x20 -- all
  * units; weapon attach sums obj_pos + bone_t in that space).
- * Everything host-side below is metres: convert at read, and
- * scale vertices back to units at draw if the guest view/proj
- * are in units (near plane tells: ~167 units vs ~0.04 m). The
+ * Everything host-side below is metres: convert at read. D3D
+ * render space is a THIRD space -- camera-relative engine units
+ * times the guest unit factor k (G_UNIT; native_static.c
+ * world_matrix and native_tquad.c both build translation and 3x3
+ * that way) -- so both render conversions use 4096*k, read live,
+ * never guessed. Guessing 1-or-4096 from the near plane landed
+ * the origin on the guard but shrank every local offset by the
+ * missing factor (~4x on device, 2026-12-12): grip 1.61 m in the
+ * log, cigarette and smoke drawn at his thigh. The
  * shape gate's metre spans rejected 100% of captures before
  * this conversion existed (PR #31 census shape=skins). */
 #define UNITS_PER_METRE 4096.0f
 #define HUMAN_STATE  764u   /* body state int (35 = play animation) */
 #define G_CAM_ROT    0x00BCAAE0u /* float[9] world-to-view rows */
 #define G_CAM_POS    0x00BCAB08u /* double[3] world position, engine units */
+#define G_UNIT       0x00BCABECu /* float k: engine units -> D3D render space */
 
 #define MAX_TRACKS 32
 #define MAX_PROPS  4
@@ -96,6 +103,7 @@ static double last_frame_time;
 static float scene_view[16], scene_proj[16];
 static int scene_vp[4];
 static float scene_vp_minz, scene_vp_maxz;
+static float scene_render_scale; /* render units per metre, same pass */
 static int scene_valid;
 static uint32_t player_skel;
 static double player_skel_seen;
@@ -179,6 +187,12 @@ static int finite3(const float a[3])
     return isfinite(a[0]) && isfinite(a[1]) && isfinite(a[2]);
 }
 
+/* D3D render units per metre (4096*k), or 0 if k is not sane yet. */
+static float render_per_metre(void)
+{
+    float k = (float)RDF32(G_UNIT);
+    return (isfinite(k) && k > 0.0f) ? k * UNITS_PER_METRE : 0.0f;
+}
 static void cam_pos_m(float o[3])
 {
     for (int i = 0; i < 3; i++)
@@ -297,6 +311,7 @@ static void capture_scene(void)
     scene_vp[0] = g_rs.vp_x; scene_vp[1] = g_rs.vp_y;
     scene_vp[2] = g_rs.vp_w; scene_vp[3] = g_rs.vp_h;
     scene_vp_minz = g_rs.vp_minz; scene_vp_maxz = g_rs.vp_maxz;
+    scene_render_scale = render_per_metre();
     scene_valid = 1;
 }
 
@@ -368,12 +383,10 @@ void cigprop_skin_capture(uint32_t obj, uint32_t skel)
      * is marked world_valid=0 and the seam log says so -- the
      * scheduler attach then falls back to FK, it does not reject. */
     float world[3] = { g_rs.world[12], g_rs.world[13], g_rs.world[14] };
-    float wscale = 1.0f;
-    if (fabsf(g_rs.proj[10]) > 1e-6f &&
-        -g_rs.proj[14] / g_rs.proj[10] > 10.0f)
-        wscale = UNITS_PER_METRE;   /* guest view in engine units */
-    for (int i = 0; i < 3; i++)
-        world[i] /= wscale;
+    float wscale = render_per_metre();  /* 4096*k, never guessed */
+    if (wscale > 0.0f)
+        for (int i = 0; i < 3; i++)
+            world[i] /= wscale;
     /* Guest D3D world matrices are CAMERA-RELATIVE (native_static.c
      * world_matrix: obj pos - G_CAM_POS, times the unit; native_tquad.c
      * same), while soldier nodes are absolute. Comparing them directly
@@ -386,7 +399,7 @@ void cigprop_skin_capture(uint32_t obj, uint32_t skel)
             for (int i = 0; i < 3; i++)
                 world[i] += cam[i];
     }
-    int world_valid = finite3(world) &&
+    int world_valid = wscale > 0.0f && finite3(world) &&
                       (fabsf(world[0]) + fabsf(world[1]) +
                        fabsf(world[2])) > 0.01f;
     cen_humans++;
@@ -472,15 +485,24 @@ void cigprop_skin_capture(uint32_t obj, uint32_t skel)
                 name[ni++] = (char)ch;
             }
             name[ni] = '\0';
-            rt_log("cigprop: seam v3 skel=%08x meshdesc=%08x name='%s' "
+            float k = (float)RDF32(G_UNIT);
+            float ik = (isfinite(k) && k != 0.0f) ? 1.0f / k : 0.0f;
+            rt_log("cigprop: seam v4 skel=%08x meshdesc=%08x name='%s' "
                    "b0=%.2f,%.2f,%.2f b18=%.2f,%.2f,%.2f "
-                   "world_t=%.2f,%.2f,%.2f world_valid=%d wscale=%.0f "
-                   "world_rot_diag=%.2f,%.2f,%.2f hand-mouth=%.3f",
+                   "world_t=%.2f,%.2f,%.2f world_valid=%d "
+                   "k=%.6g render_per_metre=%.3f proj_near=%.3f "
+                   "world3x3_over_k=[%.2f %.2f %.2f|%.2f %.2f %.2f|"
+                   "%.2f %.2f %.2f] hand-mouth=%.3f",
                    skel, obj, name, lt[0][0], lt[0][1], lt[0][2],
                    lt[18][0], lt[18][1], lt[18][2],
                    world[0], world[1], world[2], world_valid,
-                   (double)wscale, g_rs.world[0], g_rs.world[5],
-                   g_rs.world[10], t.dist);
+                   (double)k, (double)wscale,
+                   fabsf(g_rs.proj[10]) > 1e-6f
+                       ? (double)(-g_rs.proj[14] / g_rs.proj[10]) : 0.0,
+                   g_rs.world[0]*ik, g_rs.world[1]*ik, g_rs.world[2]*ik,
+                   g_rs.world[4]*ik, g_rs.world[5]*ik, g_rs.world[6]*ik,
+                   g_rs.world[8]*ik, g_rs.world[9]*ik, g_rs.world[10]*ik,
+                   t.dist);
         }
     }
     SkinTrack *slot = NULL;
@@ -898,17 +920,14 @@ void cigprop_frame(void)
     }
 
     nverts = 0;
-    /* Guest view/proj units from the projection near plane:
-     * D3D proj _33=zf/(zf-zn), _43=-zn*zf/(zf-zn), so
-     * zn = -proj[14]/proj[10]. ~167 = engine units, ~0.04 = metres. */
-    if (scene_valid && fabsf(scene_proj[10]) > 1e-6f) {
-        float zn = -scene_proj[14] / scene_proj[10];
-        float want = zn > 10.0f ? UNITS_PER_METRE : 1.0f;
-        if (want != vert_scale) {
-            vert_scale = want;
-            rt_log("cigprop: draw scale=%.0f (proj near=%.3f)",
-                   (double)vert_scale, (double)zn);
-        }
+    /* Metres -> D3D render space is 4096*k (G_UNIT), captured with
+     * the scene matrices. No near-plane guess: that shrank every
+     * local offset ~4x and drew the prop at the guard's thigh. */
+    if (scene_valid && scene_render_scale > 0.0f &&
+        scene_render_scale != vert_scale) {
+        vert_scale = scene_render_scale;
+        rt_log("cigprop: draw scale=%.3f render/m (k=%.6g)",
+               (double)vert_scale, RDF32(G_UNIT));
     }
     /* Camera-relative draw, matching guest world matrices. Only when
      * the captured view translation is ~zero (rotation-only); a view
@@ -1102,7 +1121,7 @@ void cigprop_frame(void)
         memset(cen_rej, 0, sizeof(cen_rej));
         cen_hand_mouth_min = 0.0f;
     }
-    if (!any || !scene_valid || nverts == 0)
+    if (!any || !scene_valid || scene_render_scale <= 0.0f || nverts == 0)
         return;
     CigPropCmd cmd;
     memset(&cmd, 0, sizeof(cmd));
