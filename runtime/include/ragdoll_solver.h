@@ -244,6 +244,107 @@ typedef struct RdCollider {
     float bound_r;                /* broadphase, set by rd_set_world */
 } RdCollider;
 
+/* ---- triangle-mesh world collision (LOCAL sim frame, metres) -------
+ * Real nearby world triangles (walls, crates, roofs, doorways) in
+ * the same local frame as the generic colliders above: x/y relative
+ * to the seed pelvis, z relative to the latched ground (ground
+ * z = 0), float metres. Integration extracts them, converts absolute
+ * points in double (rd_from_world_d or equivalent -- absolute
+ * float32 at z ~42581 m would re-import the PR #40 ulp bug), and
+ * installs them with rd_set_triangles()/rd_set_triangles_xyz(),
+ * again between steps if it refreshes a cache. The solver knows
+ * nothing about guest memory, renderer formats or materials.
+ *
+ * Triangles are DOUBLE-SIDED and zero-thickness: retail walls are
+ * routinely one quad with no back face, so winding is ignored for
+ * solidity. Which side is "out" is decided per body sample point
+ * from the side the point was on at the start of the substep, and
+ * latched in a small side cache while the point stays near the
+ * face -- a centre nudged a few mm across the plane by a joint is
+ * pushed back to the side it came from, never sucked through to
+ * the other side (the failure mode of a naive closest-point normal
+ * on a thin wall). The latch is released legitimately: in an
+ * edge/vertex region the current sign wins (the centre is not over
+ * the face, so rounding a crate/wall edge and re-approaching the
+ * other face works), entries expire a couple of steps after the
+ * point leaves the neighbourhood, and a centre found well beyond
+ * capsule radius on the other side is believed rather than yanked
+ * back. On top of the discrete sphere-vs-triangle contact there is
+ * a swept test: the segment from the sample point's substep-start
+ * position to its current position is tested against the triangle
+ * itself, so even the 15 mm toe radius cannot be jumped over.
+ * (Arithmetic: dt <= 0.05 s / 32 substeps, centre speed capped at
+ * 12 m/s, angular at 25 rad/s, so a sample point travels at most
+ * ~28 mm of integration per substep, ~19 mm at the normal 30 Hz --
+ * comparable to the smallest sample radii, which is exactly why
+ * the swept test exists rather than a claim that discrete sampling
+ * is enough.) Penetration that already existed at substep start is
+ * eased out at RD_RECOVERY_MPS like ground/world/self; new impact
+ * penetration is stopped at full stiffness. A sample CENTRE must
+ * start on the correct side of a face: capsule overlap at seed
+ * (died leaning on a wall/crate) eases out, a centre already
+ * through the wall is believed to be on that side.
+ *
+ * Bounded, no allocation: at most RD_TRI_MAX triangles (if more are
+ * supplied, the nearest to the seed pelvis by AABB distance are
+ * kept, so an over-generous extractor degrades coverage, not the
+ * corpse), a static BVH built at install (leaves of <= 4), at most
+ * RD_TRI_PER_POINT nearest candidate triangles per capsule sample
+ * point per substep. RD_TRI_MAX may be redefined before including
+ * this header (e.g. 4096); note RdSim embeds the mesh, so the
+ * default 2048 adds ~245 KB per RdSim (273 KB total, measured) --
+ * integration with
+ * many static soldier slots should count that before raising it. */
+#ifndef RD_TRI_MAX
+#define RD_TRI_MAX 2048
+#endif
+#define RD_TRI_NODE_MAX RD_TRI_MAX
+#define RD_TRI_PER_POINT 12
+#define RD_TRI_CONTACT_MAX (RD_BODIES*RD_WORLD_POINTS*RD_TRI_PER_POINT)
+#define RD_TRI_SIDE_SLOTS 1024
+#define RD_TRI_MARGIN 0.10f      /* candidate reach beyond radius, m */
+typedef struct RdTriangle {
+    RdVec v[3];                   /* local metres, winding ignored */
+    float friction;               /* <0 default by normal, else 0..1 */
+    int id;                       /* caller's, echoed in diagnostics */
+} RdTriangle;
+typedef struct RdTri {            /* internal: + unit normal */
+    RdVec v[3], n;
+    float friction, near_d2;
+    int id;
+} RdTri;
+typedef struct RdTriNode {
+    float lo[3], hi[3];
+    int a, b, n;                  /* n>0: leaf, a=first order index;
+                                     n=0: internal, a/b = children */
+} RdTriNode;
+typedef struct RdTriContact {
+    int tri, body, point;
+    float side, allow;            /* latched face side, pen. budget */
+} RdTriContact;
+typedef struct RdTriSide { int key; unsigned stamp; float side; } RdTriSide;
+/* Caller-owned triangle storage (see note above). One mesh may be
+ * attached to at most one sim at a time; the caller owns lifetime
+ * and must detach (rd_attach_tri_mesh(s, NULL)) before reusing it
+ * for another sim. Counts/stats stay in RdSim. */
+typedef struct RdTriMesh {
+    RdTri tri[RD_TRI_MAX];
+    RdTriNode tri_node[RD_TRI_NODE_MAX];
+    int tri_order[RD_TRI_MAX];
+    RdTriContact tri_contact[RD_TRI_CONTACT_MAX];
+    RdTriSide tri_side[RD_TRI_SIDE_SLOTS];
+} RdTriMesh;
+/* Queryable counts for one log line. Contact counts are solve
+ * counts (a resting contact counts once per constraint pass, the
+ * same convention as world_contacts) and are cumulative since
+ * rd_init, across triangle refreshes; face+edge+ccd = contacts. */
+typedef struct RdTriStats {
+    int triangles, rejected, nodes, contacts_last_substep, last_id;
+    unsigned contacts, face_contacts, edge_contacts, ccd_contacts;
+    unsigned candidates, broadphase_tests, overflow;
+    unsigned ground_contacts, world_contacts;
+} RdTriStats;
+
 typedef struct RdSim {
     RdBody b[RD_BODIES];
     RdJoint j[RD_JOINTS];
@@ -278,6 +379,21 @@ typedef struct RdSim {
     int world_last_id;
     float cur_h;
     int world_pair[RD_BODIES*RD_WORLD_MAX][2], world_pair_n;
+    int world_replace;            /* colliders replace latched plane */
+    float colliders_min_z;
+    unsigned ground_contacts;     /* contacts by type, for logging */
+    /* Triangle mesh (see RdTriangle note). tri_replace mirrors
+     * world_replace; the latched plane is off only while at least
+     * one installed source replaces it (rd_ground_recompute). */
+    RdTriMesh *tri_mesh;          /* caller-owned, may be NULL */
+    int tri_n, tri_rejected, tri_replace;
+    float tri_min_z;
+    int tri_node_n, tri_contact_n;
+    RdVec tri_prev_p[RD_BODIES][RD_WORLD_POINTS]; /* substep start */
+    unsigned tri_stamp, tri_contacts, tri_face_contacts;
+    unsigned tri_edge_contacts, tri_ccd_contacts, tri_candidates;
+    unsigned tri_broadphase_tests, tri_overflow;
+    int tri_last_id;
 } RdSim;
 
 /* bone_a, bone_b, mass kg, self-collision capsule radius, ground
@@ -416,7 +532,9 @@ static void rd_seed_frames(const RdVec p[RD_BONES], RdQuat q[RD_BODIES])
  * input: fail closed. */
 static int rd_init(RdSim *s, const float bones[RD_BONES][3], float ground_z)
 {
+    RdTriMesh *mesh = s->tri_mesh;   /* attachment survives re-seed */
     memset(s, 0, sizeof(*s));
+    s->tri_mesh = mesh;
     s->tone = 1.0f; s->invalid = 1;
     s->bad.reason = RD_INVALID_SEED; s->bad.body = s->bad.joint = -1;
     s->seed_expand_joint = s->seed_expand_axis = -1;
@@ -491,7 +609,7 @@ static int rd_init(RdSim *s, const float bones[RD_BONES][3], float ground_z)
     for (int i = 0; i < RD_JOINTS; i++) s->j[i].crumple_rel = s->j[i].seed_rel;
     s->ground_on = 1;
     s->crumple_t0 = 0.08f; s->crumple_t1 = 0.92f; s->support_end = 1.25f;
-    s->world_last_id = -1;
+    s->world_last_id = -1; s->tri_last_id = -1;
     s->invalid = 0;
     s->bad.reason = RD_OK;
     return 1;
@@ -835,6 +953,21 @@ static inline RdCollider rd_world_sphere(RdVec centre, float radius, int id)
     c.centre = centre; c.radius = radius; c.q = rd_qident();
     return c;
 }
+/* The latched plane is off only while an installed source (generic
+ * colliders and/or triangles) replaces it, so the two installs
+ * compose in either order and clearing one cannot resurrect an
+ * invisible floor under the other. With no triangles this is the
+ * stage-2 behaviour exactly. */
+static inline void rd_ground_recompute(RdSim *s)
+{
+    s->ground_on = !(s->world_replace || s->tri_replace);
+    if (!s->ground_on) {
+        float m = 1e9f;
+        if (s->world_replace) m = s->colliders_min_z;
+        if (s->tri_replace && s->tri_min_z < m) m = s->tri_min_z;
+        s->world_min_z = m < 1e8f ? m : s->ground_z;
+    } else s->world_min_z = s->ground_z;
+}
 /* Install/replace the static collider list (local frame). May be
  * called after rd_init() and again between rd_step() calls if the
  * integration refreshes a cache around a travelling corpse; contact
@@ -848,8 +981,8 @@ static inline RdCollider rd_world_sphere(RdVec centre, float radius, int id)
  * the number accepted. */
 static inline int rd_set_world(RdSim *s, const RdCollider *cols, int n, int replace_ground)
 {
-    s->world_n = 0; s->ground_on = 1; s->world_min_z = s->ground_z;
-    if (!cols || n <= 0) return 0;
+    s->world_n = 0; s->world_replace = 0; s->colliders_min_z = s->ground_z;
+    if (!cols || n <= 0) { rd_ground_recompute(s); return 0; }
     if (n > RD_WORLD_MAX) n = RD_WORLD_MAX;
     float min_z = 1e9f;
     for (int i = 0; i < n; i++) {
@@ -876,13 +1009,15 @@ static inline int rd_set_world(RdSim *s, const RdCollider *cols, int n, int repl
         s->world[s->world_n++] = c;
     }
     if (s->world_n > 0 && replace_ground) {
-        s->ground_on = 0;
-        s->world_min_z = min_z < 1e8f ? min_z : s->ground_z;
+        s->world_replace = 1;
+        s->colliders_min_z = min_z < 1e8f ? min_z : s->ground_z;
     }
+    rd_ground_recompute(s);
     return s->world_n;
 }
 static inline void rd_clear_world(RdSim *s)
-{ s->world_n = 0; s->ground_on = 1; s->world_pair_n = 0; }
+{ s->world_n = 0; s->world_replace = 0; s->world_pair_n = 0;
+  rd_ground_recompute(s); }
 
 static void rd_note_contact(RdBody *b, RdVec n, float friction)
 {
@@ -969,6 +1104,455 @@ static void rd_solve_world(RdSim *s)
         }
     }
 }
+/* ---- triangle mesh: install, BVH, contacts ------------------------ */
+static inline RdTriangle rd_triangle(RdVec a, RdVec b, RdVec c, int id)
+{
+    RdTriangle t; t.v[0] = a; t.v[1] = b; t.v[2] = c;
+    t.friction = -1.0f; t.id = id; return t;
+}
+static inline float rd_comp(RdVec v, int axis)
+{ return axis == 0 ? v.x : axis == 1 ? v.y : v.z; }
+/* Closest point on a triangle (Ericson region test). *face is 1 only
+ * when the closest point is interior, i.e. the centre is over the
+ * face and the latched face side, not the geometric normal, must
+ * decide which way is out. */
+static inline RdVec rd_tri_closest(const RdTri *t, RdVec p, int *face)
+{
+    RdVec a = t->v[0], b = t->v[1], c = t->v[2];
+    RdVec ab = rd_sub(b, a), ac = rd_sub(c, a), ap = rd_sub(p, a);
+    float d1 = rd_dot(ab, ap), d2 = rd_dot(ac, ap);
+    *face = 0;
+    if (d1 <= 0.0f && d2 <= 0.0f) return a;
+    RdVec bp = rd_sub(p, b);
+    float d3 = rd_dot(ab, bp), d4 = rd_dot(ac, bp);
+    if (d3 >= 0.0f && d4 <= d3) return b;
+    float vc = d1*d4 - d3*d2;
+    if (vc <= 0.0f && d1 >= 0.0f && d3 <= 0.0f)
+        return rd_add(a, rd_scale(ab, d1 / (d1 - d3)));
+    RdVec cp = rd_sub(p, c);
+    float d5 = rd_dot(ab, cp), d6 = rd_dot(ac, cp);
+    if (d6 >= 0.0f && d5 <= d6) return c;
+    float vb = d5*d2 - d1*d6;
+    if (vb <= 0.0f && d2 >= 0.0f && d6 <= 0.0f)
+        return rd_add(a, rd_scale(ac, d2 / (d2 - d6)));
+    float va = d3*d6 - d5*d4;
+    if (va <= 0.0f && (d4 - d3) >= 0.0f && (d5 - d6) >= 0.0f)
+        return rd_add(b, rd_scale(rd_sub(c, b),
+                                   (d4 - d3) / ((d4 - d3) + (d5 - d6))));
+    *face = 1;
+    float den = 1.0f / (va + vb + vc);
+    return rd_add(a, rd_add(rd_scale(ab, vb * den), rd_scale(ac, vc * den)));
+}
+/* Squared distance to the triangle's AABB: an exact pre-reject
+ * (never larger than the true distance), so the closest-point test
+ * runs only on triangles that can actually be within reach of this
+ * point, not every triangle in the body's broadphase box. */
+static inline float rd_tri_aabb_d2(const RdTri *t, RdVec p)
+{
+    float d2 = 0.0f;
+    for (int k = 0; k < 3; k++) {
+        float a = rd_comp(t->v[0], k), b = rd_comp(t->v[1], k),
+              c = rd_comp(t->v[2], k), q = rd_comp(p, k);
+        float mn = a < b ? (a < c ? a : c) : (b < c ? b : c);
+        float mx = a > b ? (a > c ? a : c) : (b > c ? b : c);
+        float d = q < mn ? mn - q : q > mx ? q - mx : 0.0f;
+        d2 += d * d;
+    }
+    return d2;
+}
+static inline float rd_tri_centroid(const RdSim *s, int tri, int axis)
+{
+    const RdTri *t = &s->tri_mesh->tri[tri];
+    return (rd_comp(t->v[0], axis) + rd_comp(t->v[1], axis) +
+            rd_comp(t->v[2], axis)) / 3.0f;
+}
+static inline void rd_tri_sort(RdSim *s, int lo, int hi, int axis)
+{
+    while (hi - lo > 1) {
+        float pivot = rd_tri_centroid(s, s->tri_mesh->tri_order[(lo + hi) / 2], axis);
+        int i = lo, j = hi - 1;
+        while (i <= j) {
+            while (rd_tri_centroid(s, s->tri_mesh->tri_order[i], axis) < pivot) i++;
+            while (rd_tri_centroid(s, s->tri_mesh->tri_order[j], axis) > pivot) j--;
+            if (i <= j) {
+                int tmp = s->tri_mesh->tri_order[i];
+                s->tri_mesh->tri_order[i++] = s->tri_mesh->tri_order[j];
+                s->tri_mesh->tri_order[j--] = tmp;
+            }
+        }
+        if (j - lo < hi - i) { rd_tri_sort(s, lo, j + 1, axis); lo = i; }
+        else                 { rd_tri_sort(s, i, hi, axis); hi = j + 1; }
+    }
+}
+/* Balanced BVH by count (median split on the longest centroid axis,
+ * split by count even when centroids coincide): leaves of <= 4, so
+ * nodes <= triangles and RD_TRI_NODE_MAX always suffices. Built once
+ * at install; a sleeping sim never touches it (rd_step returns
+ * before any collision work). */
+static inline int rd_tri_build(RdSim *s, int first, int count)
+{
+    int ni = s->tri_node_n++;
+    RdTriNode *nd = &s->tri_mesh->tri_node[ni];
+    float clo[3], chi[3];
+    for (int k = 0; k < 3; k++) {
+        nd->lo[k] = clo[k] = 1e9f; nd->hi[k] = chi[k] = -1e9f;
+    }
+    for (int i = first; i < first + count; i++) {
+        const RdTri *t = &s->tri_mesh->tri[s->tri_mesh->tri_order[i]];
+        for (int k = 0; k < 3; k++) {
+            for (int v = 0; v < 3; v++) {
+                float c = rd_comp(t->v[v], k);
+                if (c < nd->lo[k]) nd->lo[k] = c;
+                if (c > nd->hi[k]) nd->hi[k] = c;
+            }
+            float c = rd_tri_centroid(s, s->tri_mesh->tri_order[i], k);
+            if (c < clo[k]) clo[k] = c;
+            if (c > chi[k]) chi[k] = c;
+        }
+    }
+    nd->a = first; nd->b = -1; nd->n = count;
+    if (count <= 4) return ni;
+    int axis = 0;
+    for (int k = 1; k < 3; k++)
+        if (chi[k] - clo[k] > chi[axis] - clo[axis]) axis = k;
+    if (chi[axis] - clo[axis] > 1e-9f)
+        rd_tri_sort(s, first, first + count, axis);
+    int mid = count / 2;
+    int l = rd_tri_build(s, first, mid);
+    int r = rd_tri_build(s, first + mid, count - mid);
+    nd = &s->tri_mesh->tri_node[ni];
+    nd->a = l; nd->b = r; nd->n = 0;
+    return ni;
+}
+static inline void rd_tri_install_begin(RdSim *s)
+{
+    s->tri_n = 0; s->tri_node_n = 0; s->tri_contact_n = 0;
+    s->tri_rejected = 0; s->tri_replace = 0; s->tri_min_z = s->ground_z;
+    if (s->tri_mesh) memset(s->tri_mesh->tri_side, 0, sizeof(s->tri_mesh->tri_side));
+}
+static inline void rd_tri_install_add(RdSim *s, RdTriangle in)
+{
+    RdTri t;
+    float lo[3], hi[3];
+    for (int k = 0; k < 3; k++) { lo[k] = 1e9f; hi[k] = -1e9f; }
+    for (int v = 0; v < 3; v++) {
+        /* Local metres only: an absolute-coordinate triangle (z in
+         * the tens of thousands) is rejected whole, fail closed,
+         * rather than silently never colliding. */
+        if (!rd_finite_v(in.v[v]) || fabsf(in.v[v].x) > 250.0f ||
+            fabsf(in.v[v].y) > 250.0f || fabsf(in.v[v].z) > 250.0f) {
+            s->tri_rejected++; return;
+        }
+        t.v[v] = in.v[v];
+        for (int k = 0; k < 3; k++) {
+            float c = rd_comp(in.v[v], k);
+            if (c < lo[k]) lo[k] = c;
+            if (c > hi[k]) hi[k] = c;
+        }
+    }
+    RdVec cr = rd_cross(rd_sub(t.v[1], t.v[0]), rd_sub(t.v[2], t.v[0]));
+    float cl = rd_len(cr);
+    if (!(cl > 1e-8f) || !isfinite(cl)) { s->tri_rejected++; return; }
+    t.n = rd_scale(cr, 1.0f / cl);
+    t.friction = isfinite(in.friction) ? in.friction : -1.0f;
+    t.id = in.id;
+    float d2 = 0.0f;              /* AABB distance to the seed pelvis */
+    for (int k = 0; k < 3; k++) {
+        float o = rd_comp(s->origin, k);
+        float d = o < lo[k] ? lo[k] - o : o > hi[k] ? o - hi[k] : 0.0f;
+        d2 += d * d;
+    }
+    t.near_d2 = d2;
+    if (s->tri_n < RD_TRI_MAX) { s->tri_mesh->tri[s->tri_n++] = t; return; }
+    int far_i = 0;                /* over cap: keep the nearest set */
+    for (int i = 1; i < s->tri_n; i++)
+        if (s->tri_mesh->tri[i].near_d2 > s->tri_mesh->tri[far_i].near_d2) far_i = i;
+    if (d2 < s->tri_mesh->tri[far_i].near_d2) s->tri_mesh->tri[far_i] = t;
+    s->tri_rejected++;            /* dropped or evicted, either way */
+}
+static inline int rd_tri_install_finish(RdSim *s, int replace_ground)
+{
+    if (s->tri_n > 0) {
+        float m = 1e9f;
+        for (int i = 0; i < s->tri_n; i++) {
+            s->tri_mesh->tri_order[i] = i;
+            for (int v = 0; v < 3; v++)
+                if (s->tri_mesh->tri[i].v[v].z < m) m = s->tri_mesh->tri[i].v[v].z;
+        }
+        s->tri_min_z = m;
+        s->tri_replace = replace_ground != 0;
+        rd_tri_build(s, 0, s->tri_n);
+    }
+    rd_ground_recompute(s);
+    return s->tri_n;
+}
+/* Attach caller-owned triangle storage, or NULL to detach. May be
+ * called before rd_init() (the attachment survives it) or between
+ * steps. Changing the mesh clears any installed triangles and
+ * restores the latched plane unless generic colliders replace it,
+ * so a detached sleeping corpse keeps its pose and ground. */
+static inline void rd_attach_tri_mesh(RdSim *s, RdTriMesh *mesh)
+{
+    if (s->tri_mesh == mesh) return;
+    s->tri_mesh = mesh;
+    rd_tri_install_begin(s);
+    rd_ground_recompute(s);
+}
+/* Install/replace the nearby triangle mesh (local frame, see the
+ * RdTriangle note). May be called after rd_init() and again between
+ * rd_step() calls to refresh around a travelling corpse; a refresh
+ * clears the side cache (indices changed), so a point in contact
+ * re-derives its side from its centre, which the solver has kept on
+ * the correct side. replace_ground=1 disables the latched plane
+ * (only when the triangles provably cover the floor under the whole
+ * travel; the below-ground gate then uses the lowest triangle).
+ * The safer default is 0: latched ground plus triangle walls,
+ * crates and roofs. No valid triangles => latched ground stays
+ * unless generic colliders replace it. Returns triangles kept;
+ * s->tri_rejected counts invalid plus over-cap dropped. */
+static inline int rd_set_triangles(RdSim *s, const RdTriangle *tris, int n,
+                                   int replace_ground)
+{
+    rd_tri_install_begin(s);
+    if (!s->tri_mesh) { s->tri_rejected = n > 0 ? n : 0; return rd_tri_install_finish(s, 0); }
+    if (tris && n > 0)
+        for (int i = 0; i < n; i++) rd_tri_install_add(s, tris[i]);
+    return rd_tri_install_finish(s, replace_ground);
+}
+/* Same, from a flat extractor buffer: 9 floats per triangle
+ * (x,y,z x 3, local metres), default friction, id = triangle index. */
+static inline int rd_set_triangles_xyz(RdSim *s, const float *xyz, int n,
+                                       int replace_ground)
+{
+    rd_tri_install_begin(s);
+    if (!s->tri_mesh) { s->tri_rejected = n > 0 ? n : 0; return rd_tri_install_finish(s, 0); }
+    if (xyz && n > 0)
+        for (int i = 0; i < n; i++) {
+            const float *p = xyz + 9 * i;
+            rd_tri_install_add(s, rd_triangle(rd_v(p[0], p[1], p[2]),
+                                              rd_v(p[3], p[4], p[5]),
+                                              rd_v(p[6], p[7], p[8]), i));
+        }
+    return rd_tri_install_finish(s, replace_ground);
+}
+static inline void rd_clear_triangles(RdSim *s)
+{
+    rd_tri_install_begin(s);
+    rd_ground_recompute(s);
+}
+static inline int rd_triangle_count(const RdSim *s) { return s->tri_n; }
+static inline RdTriStats rd_triangle_stats(const RdSim *s)
+{
+    RdTriStats r;
+    r.triangles = s->tri_n; r.rejected = s->tri_rejected;
+    r.nodes = s->tri_node_n; r.contacts_last_substep = s->tri_contact_n;
+    r.last_id = s->tri_last_id; r.contacts = s->tri_contacts;
+    r.face_contacts = s->tri_face_contacts;
+    r.edge_contacts = s->tri_edge_contacts;
+    r.ccd_contacts = s->tri_ccd_contacts;
+    r.candidates = s->tri_candidates;
+    r.broadphase_tests = s->tri_broadphase_tests;
+    r.overflow = s->tri_overflow;
+    r.ground_contacts = s->ground_contacts;
+    r.world_contacts = s->world_contacts;
+    return r;
+}
+/* Which side of a double-sided face is out, for one sample point.
+ * Face region + a recent cache entry + centre still within capsule
+ * radius (+3 cm) of the plane: the latched side wins, so a joint
+ * nudging the centre across cannot flip the normal and suck the
+ * limb through. Edge/vertex region, no recent entry, or a centre
+ * well beyond the plane: the current sign wins (rounding an edge,
+ * first approach, or a centre that must have arrived legitimately).
+ * Entries refresh every substep the point stays within reach and
+ * expire 64 substeps (2 steps) after it leaves. */
+static inline float rd_tri_side_resolve(RdSim *s, int tri, int body, int k,
+                                        int face, float d, float radius)
+{
+    int key = ((tri * RD_BODIES + body) * RD_WORLD_POINTS + k) + 1;
+    unsigned h = ((unsigned)key * 2654435761u) >> 22;
+    RdTriSide *slot = NULL, *reusable = NULL;
+    for (int i = 0; i < 32; i++) {
+        RdTriSide *e = &s->tri_mesh->tri_side[(h + (unsigned)i) &
+                                    (RD_TRI_SIDE_SLOTS - 1)];
+        if (e->key == key) { slot = e; break; }
+        if (!reusable && (e->key == 0 || s->tri_stamp - e->stamp > 64u))
+            reusable = e;
+    }
+    int have = slot && s->tri_stamp - slot->stamp <= 64u;
+    if (!slot) slot = reusable ? reusable
+                               : &s->tri_mesh->tri_side[h & (RD_TRI_SIDE_SLOTS - 1)];
+    float sign = d > 1e-6f ? 1.0f : d < -1e-6f ? -1.0f : 0.0f;
+    float side;
+    if (face && have && fabsf(d) <= radius + 0.03f) side = slot->side;
+    else if (sign != 0.0f) side = sign;
+    else side = have ? slot->side : 1.0f;
+    slot->key = key; slot->stamp = s->tri_stamp; slot->side = side;
+    return side;
+}
+static inline int rd_tri_query(RdSim *s, const float lo[3],
+                               const float hi[3], int *out, int cap)
+{
+    int stack[64], sp = 0, found = 0;
+    if (s->tri_node_n > 0) stack[sp++] = 0;
+    while (sp > 0) {
+        const RdTriNode *nd = &s->tri_mesh->tri_node[stack[--sp]];
+        int overlap = 1;
+        for (int k = 0; k < 3; k++)
+            if (nd->lo[k] > hi[k] || nd->hi[k] < lo[k]) overlap = 0;
+        if (!overlap) continue;
+        if (!nd->n) { stack[sp++] = nd->a; stack[sp++] = nd->b; continue; }
+        for (int i = nd->a; i < nd->a + nd->n; i++) {
+            int tri = s->tri_mesh->tri_order[i];
+            const RdTri *t = &s->tri_mesh->tri[tri];
+            s->tri_broadphase_tests++;
+            int hit = 1;
+            for (int k = 0; k < 3; k++) {
+                float a = rd_comp(t->v[0], k), b = rd_comp(t->v[1], k),
+                      c = rd_comp(t->v[2], k);
+                float mn = a < b ? (a < c ? a : c) : (b < c ? b : c);
+                float mx = a > b ? (a > c ? a : c) : (b > c ? b : c);
+                if (mn > hi[k] || mx < lo[k]) hit = 0;
+            }
+            if (!hit) continue;
+            if (found < cap) out[found++] = tri;
+            else s->tri_overflow++;
+        }
+    }
+    return found;
+}
+/* Per substep, before integration: record every sample point (the
+ * swept test's start), BVH-query each body's point AABB expanded by
+ * the largest radius + RD_TRI_MARGIN, and keep the nearest
+ * RD_TRI_PER_POINT triangles per point within radius + margin, with
+ * latched side and the same rate-limited penetration budget as
+ * ground/world/self. The 10 cm margin covers the <= ~28 mm a point
+ * can integrate in a substep plus constraint corrections several
+ * times over; geometry farther away cannot be reached this substep. */
+static inline void rd_tri_budgets(RdSim *s, float h)
+{
+    s->tri_contact_n = 0;
+    if (!s->tri_n || !s->tri_mesh) return;
+    s->tri_stamp++;
+    float ease = RD_RECOVERY_MPS * h;
+    for (int i = 0; i < RD_BODIES; i++) {
+        RdBody *b = &s->b[i];
+        RdVec pts[RD_WORLD_POINTS];
+        float rad[RD_WORLD_POINTS], lo[3], hi[3];
+        int valid[RD_WORLD_POINTS];
+        for (int k = 0; k < 3; k++) { lo[k] = 1e9f; hi[k] = -1e9f; }
+        for (int k = 0; k < RD_WORLD_POINTS; k++) {
+            RdVec r;
+            valid[k] = rd_world_point(b, k, &r, &rad[k]);
+            pts[k] = valid[k] ? rd_add(b->pos, r) : b->pos;
+            s->tri_prev_p[i][k] = pts[k];
+            if (!valid[k]) continue;
+            for (int a = 0; a < 3; a++) {
+                float c = rd_comp(pts[k], a);
+                if (c < lo[a]) lo[a] = c;
+                if (c > hi[a]) hi[a] = c;
+            }
+        }
+        for (int a = 0; a < 3; a++) { lo[a] -= 0.26f; hi[a] += 0.26f; }
+        int cand[512];
+        int cn = rd_tri_query(s, lo, hi, cand, 512);
+        for (int k = 0; k < RD_WORLD_POINTS; k++) {
+            if (!valid[k]) continue;
+            int bt[RD_TRI_PER_POINT], bn = 0;
+            float bc[RD_TRI_PER_POINT], bs[RD_TRI_PER_POINT],
+                  bp[RD_TRI_PER_POINT];
+            for (int ci = 0; ci < cn; ci++) {
+                const RdTri *t = &s->tri_mesh->tri[cand[ci]];
+                float reach = rad[k] + RD_TRI_MARGIN;
+                if (rd_tri_aabb_d2(t, pts[k]) > reach * reach) continue;
+                int face;
+                RdVec cl = rd_tri_closest(t, pts[k], &face);
+                float dist = rd_len(rd_sub(pts[k], cl));
+                if (dist > rad[k] + RD_TRI_MARGIN) continue;
+                float d = rd_dot(rd_sub(pts[k], t->v[0]), t->n);
+                float side = rd_tri_side_resolve(s, cand[ci], i, k, face,
+                                                 d, rad[k]);
+                float pen = face ? rad[k] - side * d : rad[k] - dist;
+                float clear = pen > 0.0f ? -pen : dist - rad[k];
+                int ins = 0;
+                while (ins < bn && bc[ins] <= clear) ins++;
+                if (ins >= RD_TRI_PER_POINT) continue;
+                if (bn < RD_TRI_PER_POINT) bn++;
+                for (int m = bn - 1; m > ins; m--) {
+                    bt[m] = bt[m-1]; bc[m] = bc[m-1];
+                    bs[m] = bs[m-1]; bp[m] = bp[m-1];
+                }
+                bt[ins] = cand[ci]; bc[ins] = clear;
+                bs[ins] = side; bp[ins] = pen;
+            }
+            for (int m = 0; m < bn; m++) {
+                RdTriContact *c = &s->tri_mesh->tri_contact[s->tri_contact_n++];
+                c->tri = bt[m]; c->body = i; c->point = k;
+                c->side = bs[m];
+                c->allow = bp[m] > ease ? bp[m] - ease : 0.0f;
+                s->tri_candidates++;
+            }
+        }
+    }
+}
+/* Sphere-sample vs double-sided triangle, solved last in each
+ * constraint pass so walls get the final word over joints/self.
+ * Swept first: if the centre segment from substep start crosses the
+ * triangle, it is a face contact on the latched side however far
+ * past the plane (or beyond the edge) the centre now reads -- this
+ * is the anti-tunneling clamp. Then face (latched normal) or
+ * edge/vertex (geometric normal, so limbs slide and drape round
+ * crate edges instead of catching). Friction is the shared
+ * per-normal model via rd_note_contact: grippy floors/roofs,
+ * slippery walls a body slides down, no grip while separating. */
+static inline void rd_solve_triangles(RdSim *s)
+{
+    for (int ci = 0; ci < s->tri_contact_n; ci++) {
+        const RdTriContact *c = &s->tri_mesh->tri_contact[ci];
+        RdBody *b = &s->b[c->body];
+        const RdTri *t = &s->tri_mesh->tri[c->tri];
+        RdVec r; float radius;
+        if (!rd_world_point(b, c->point, &r, &radius)) continue;
+        RdVec p = rd_add(b->pos, r);
+        RdVec prev = s->tri_prev_p[c->body][c->point];
+        float d0 = c->side * rd_dot(rd_sub(prev, t->v[0]), t->n);
+        float d1 = c->side * rd_dot(rd_sub(p, t->v[0]), t->n);
+        int ccd = 0;
+        if (d0 > 0.0f && d1 <= 0.0f) {
+            float u = d0 / (d0 - d1);
+            RdVec q = rd_add(prev, rd_scale(rd_sub(p, prev), u));
+            int qface;
+            ccd = rd_len(rd_sub(q, rd_tri_closest(t, q, &qface))) <= 0.002f;
+        }
+        /* d1 <= 0: centre at/past the latched plane, always solve
+         * (its true distance can exceed the radius precisely when
+         * the latch matters most). */
+        if (!ccd && d1 > 0.0f &&
+            rd_tri_aabb_d2(t, p) > radius * radius) continue;
+        int face;
+        RdVec cl = rd_tri_closest(t, p, &face);
+        float dist = rd_len(rd_sub(p, cl));
+        RdVec n; float pen; int kind;
+        if (ccd) {
+            kind = 2; n = rd_scale(t->n, c->side); pen = radius - d1;
+        } else if (face) {
+            kind = 0; n = rd_scale(t->n, c->side); pen = radius - d1;
+        } else {
+            kind = 1; pen = radius - dist;
+            n = dist > 1e-7f ? rd_scale(rd_sub(p, cl), 1.0f / dist)
+                             : rd_scale(t->n, c->side);
+        }
+        if (pen <= 0.0f) continue;
+        rd_note_contact(b, n, t->friction);
+        s->contacts++; s->tri_contacts++; s->tri_last_id = t->id;
+        if (kind == 2) s->tri_ccd_contacts++;
+        else if (kind == 0) s->tri_face_contacts++;
+        else s->tri_edge_contacts++;
+        if (pen > c->allow)
+            rd_project(b, r, NULL, rd_v(0,0,0),
+                       rd_scale(n, pen - c->allow), 1.0f);
+    }
+}
 static void rd_contact_budgets(RdSim *s, float h)
 {
     float ease = RD_RECOVERY_MPS * h;
@@ -1008,6 +1592,7 @@ static void rd_contact_budgets(RdSim *s, float h)
                 if (pen > ease) s->world_allow[i][ci][k] = pen - ease;
             }
         }
+    rd_tri_budgets(s, h);
 }
 static void rd_solve_self(RdSim *s)
 {
@@ -1035,7 +1620,8 @@ static void rd_solve_ground(RdSim *s)
             RdVec r;
             float pen = rd_ground_pen(s, b, k, &r);
             if (pen <= 0.0f) continue;
-            rd_note_contact(b, rd_v(0,0,1), -1.0f); s->contacts++;
+            rd_note_contact(b, rd_v(0,0,1), -1.0f);
+            s->contacts++; s->ground_contacts++;
             if (pen > s->ground_allow[i][k])
                 rd_project(b, r, NULL, rd_v(0,0,0),
                            rd_v(0,0,pen - s->ground_allow[i][k]), 1.0f);
@@ -1088,7 +1674,10 @@ static void rd_record_invalid(RdSim *s, int reason, int body)
  * dimension is >= ~0.08 m (tested: 0.10 m wall at the heavy cap);
  * thinner boxes, knife edges and concave mesh detail are outside
  * the contract -- integration should fatten thin geometry or use
- * planes for walls.
+ * planes for walls. Triangle mesh is the exception: zero-thickness
+ * double-sided faces get a latched side plus a swept centre test
+ * (see the RdTriangle note), tested at the heavy cap and at the
+ * 12 m/s body cap against a single-quad wall.
  * Returns 0 when validation fails: caller must hand the corpse back
  * to retail and never write this pose. */
 static int rd_step(RdSim *s, float dt)
@@ -1124,6 +1713,7 @@ static int rd_step(RdSim *s, float dt)
             if (it >= 2) rd_solve_self(s);
             rd_solve_ground(s);
             if (s->world_n) rd_solve_world(s);
+            if (s->tri_n && s->tri_mesh) rd_solve_triangles(s);
         }
         for (int i = 0; i < RD_BODIES; i++) {
             RdBody *b = &s->b[i];

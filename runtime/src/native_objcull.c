@@ -22,6 +22,7 @@
 #include "native.h"
 #include "freecam.h"
 #include "recomp_gen.h"
+#include "igi_ragdoll.h"
 
 #if defined(__clang__)
 #pragma STDC FP_CONTRACT OFF
@@ -87,7 +88,10 @@ int rt_native_object_cull(Ctx *c, uint32_t esp, uint32_t ecx, uint32_t eax, uint
     } else {
         big = s2;
     }
-    const float rad = (float)(big * ldf(gm, mesh + 0x3Cu));
+    const float retail_rad = (float)(big * ldf(gm, mesh + 0x3Cu));
+    /* Ragdoll corpse: host-grown sphere (igi_ragdoll.c); retail for
+     * everything else. The guest test below still decides inside. */
+    const float rad = igi_ragdoll_cull_radius(obj, retail_rad, rt_ld32(gm + E), 0);
     stf(gm, E + 4u, rad);
     uint32_t radb;
     memcpy(&radb, &rad, 4);
@@ -99,6 +103,7 @@ int rt_native_object_cull(Ctx *c, uint32_t esp, uint32_t ecx, uint32_t eax, uint
     c->r[2] = radb;
     c->fsw = native_fsw(&fsw);
     const uint64_t rv = f_004D03D0(c, S - 16u, inside, S);
+    igi_ragdoll_cull_result(obj, 0, (uint32_t)rv != 0u);
     *ret = ((uint64_t)(E + 4u) << 32) | (uint32_t)rv;
     return 1;
 }

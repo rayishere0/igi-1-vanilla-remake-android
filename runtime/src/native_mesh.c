@@ -28,6 +28,7 @@
 #include "native.h"
 #include "freecam.h"
 #include "recomp_gen.h"
+#include "igi_ragdoll.h"
 
 #if defined(__clang__)
 /* The guest rounds after every x87 operation: no fused multiply-add. */
@@ -360,6 +361,9 @@ int rt_native_mesh_draw(Ctx *c, uint32_t esp, uint32_t ecx, uint32_t eax, uint64
         scale = sz;
     }
     float radius = (float)(scale * ldf(gm, mesh + MESH_RADIUS));
+    /* Ragdoll corpse: host-grown sphere (igi_ragdoll.c), so F_RADIUS
+     * (and nearz below) bound the drawn body; retail otherwise. */
+    radius = igi_ragdoll_cull_radius(obj, radius, RD32(esp), 1);
     memcpy(fr + F_RADIUS, &radius, 4);
 
     /* sphere_test(&centre, radius, 0) */
@@ -378,6 +382,7 @@ int rt_native_mesh_draw(Ctx *c, uint32_t esp, uint32_t ecx, uint32_t eax, uint64
     ecx = c->r[1];
     edx = c->r[2];
     eax = (uint32_t)rv;
+    igi_ragdoll_cull_result(obj, 1, eax != 0u);
     if (eax != 0) {
         c->r[3] = ebx0;
         c->r[6] = esi0;
