@@ -1,10 +1,31 @@
-/* Cigarette-break scheduler: one idle stationary guard at a time takes
- * a cigarette break (clip 96, non-looping), picked at random every
- * 10-30 s, never while moving, alert (seeing Jones) interrupts into
- * the quick throw (clip 97) and back to the rifle, 60 s global
- * cooldown after each break. igi.cfg: cig_sched=1 (default) / 0 off.
- * Clip times come from shim/include/cig_timing.h (shared with the
- * prop in shim/src/cigprop.c); update that one header for clip v2.
+/* Cigarette-break scheduler: randomised per-soldier breaks (clip 96,
+ * non-looping) for snipers and green-uniform soldiers only, never
+ * red-hat soldiers (Ray 2026-12-12: random times/events, some may
+ * never smoke, some might). Alert (seeing Jones) interrupts into the
+ * quick throw (clip 97) and back to the rifle. igi.cfg: cig_sched=1
+ * (default) / 0 off. Clip times come from shim/include/cig_timing.h
+ * (shared with the prop in shim/src/cigprop.c).
+ *
+ * Class evidence (staged objects.qvm + textures census): snipers are
+ * models 001_01_1 / 001_02_1, exactly AITYPE_SNIPER=2 with Dragunovs;
+ * green uniform is 003_01_1, plus 003_02_1 (same green torso/head,
+ * snow variant -- included); red hat 019_01_1 and red cap 022_01_1
+ * are excluded. All of them use skeleton 1, so clips 96/97 in
+ * 001.iff reach them all. Hard gates: team 1 and skeleton 1
+ * (node+3320, stand clip +3324; AI type HumanAI+15672, old-port RE).
+ * The model-name link from a soldier node is NOT proven: the skin
+ * seam proves a name at descriptor+0x14, scene models hang off
+ * node+0x6C with entry0 = RD32(models), so entry0+0x14,
+ * RD32(entry0+0xC)+0x14 and models+0x14 are candidates, and the
+ * Model String16 may instead sit inline in the node. Classification
+ * therefore reads all three candidates plus a bounded node scan for
+ * an exact ddd_dd_d name, logs every source once per soldier, and
+ * fails closed: conflicting names (different ddd_dd), or an explicit
+ * non-sniper model on an AI-type-2 soldier, classify unknown and
+ * never smoke. Snipers still classify from AI type alone when no
+ * model name is found; green needs a 003_01 / 003_02 name, so if no
+ * name route works the classify log lines settle which source to
+ * trust and only snipers smoke meanwhile.
  *
  * Seam evidence / why not the existing 0x454EE0 probe alone:
  *  - 0x454EE0 is labelled HumanPlayer/HumanSoldier* in the tree, but
@@ -28,7 +49,7 @@
  *    HumanAI child is linked, so at least one write lands after the
  *    AI posts its input frame and before the body machine reads it.
  *    The cigsched: census/start/force-unproven log lines are the
- *    proof: census soldiers=0 means the soldier hook never fired;
+ *    proof: census soldier_nodes=0 means the soldier hook never fired;
  *    start without "state 35" within 2 s logs force-unproven and
  *    aborts that pick instead of freezing a guard for a whole clip.
  *  - Alert proxy: the HumanAI combat record at ai+15016 (non-null =
@@ -36,16 +57,25 @@
  *    body-state leaving 35, damage increase, and movement, checked
  *    on the soldier tick. Whichever fires first throws the cigarette.
  *  - No reliable level/mission id exists in the repo, so there is no
- *    Mission-1 gate: the scheduler runs in any mission where guards
- *    use skeleton 001 clips 96/97 (state in the log line). If a later
- *    mission's guards lack those clips the force-unproven abort
- *    bounds the damage to one 2 s attempt per pick.
+ *    Mission-1 gate: the scheduler runs in any mission, gated by
+ *    class/team/skeleton instead. If a guard lacks clips 96/97 the
+ *    force-unproven abort bounds the damage to one 2 s attempt, a
+ *    300 s defer, then disablement for the run.
  *
- * Eligibility (all must hold): alive, undamaged, body state 0 (stand)
- * continuously for >= 3 s, position drift < 5 cm over that window,
- * forward input slot ~0, no retail animation already in slot 23.
- * One smoker at a time. After a break ends (natural, alert, cancel)
- * the 60 s cooldown runs, then the next 10-30 s pick window starts.
+ * Eligibility (all must hold): classified smoker, team 1, skeleton
+ * 1, alive, undamaged, body state 0 (stand) continuously for >= 3 s,
+ * position drift < 5 cm over that window, forward input slot ~0, no
+ * retail animation already in slot 23, no combat record.
+ * Per-soldier schedule (private RNG seeded run_seed+node, so a run
+ * is stable and runs differ): a sniper is a smoker with 60% chance,
+ * green 50%, everyone else never; first break 20-240 s after
+ * classification; due but ineligible defers 15-60 s; at most 2
+ * simultaneous breaks and >= 8 s between starts; next break
+ * 150-390 s after a natural end, 180-420 s after an alert/cancel
+ * (so the old 60 s cooldown is inherent); a force-unproven attempt
+ * defers that soldier 300 s and a second one disables him for the
+ * run. Toggling cig_sched off cancels live breaks; turning it back
+ * on spreads overdue smokers over 15-90 s.
  */
 #include "igi_cigarette.h"
 
@@ -73,6 +103,7 @@
 #define HUMAN_CHILDREN   0x08u   /* first child node, next at child+0 */
 #define HUMAN_TYPE       0x1Cu   /* u16 task-type id */
 #define HUMAN_POS        0x20u   /* double[3], engine units */
+#define HUMAN_MODELS     0x6Cu   /* scene models array (native_mesh.c) */
 #define HUMAN_TEAM       252u    /* eTeam int */
 #define HUMAN_FORWARD    448u    /* input slot 4 float (inferred) */
 #define HUMAN_SLOT23     524u    /* input slot 23 float (inferred) */
@@ -80,12 +111,16 @@
 #define HUMAN_MAX_HEALTH 0x258u  /* float */
 #define HUMAN_DEAD_FLAG  0x2F4u  /* bit 0x20000 */
 #define HUMAN_STATE      764u    /* body state int: 0 stand, 35 play anim */
+#define HUMAN_SKELETON   3320u   /* skeleton id int (1 = clips 96/97) */
+#define HUMAN_STAND      3324u   /* stand clip id int */
 #define HUMAN_DEAD_BYTE  0xCF5u
 #define HUMAN_SIZE       0xD20u
 #define STATE_STAND      0
 #define STATE_PLAY_ANIM  35
 
 #define AI_COMBAT_RECORD 15016u  /* ptr, non-null = registered target */
+#define AI_TYPE          15672u  /* eAIType int (old-port RE) */
+#define AITYPE_SNIPER    2
 #define AI_SIZE          16100u
 
 #define TASK_TYPES      0x00AF5EE0u
@@ -93,10 +128,22 @@
 #define UNITS_PER_METRE 4096.0
 
 /* Scheduler tuning (Ray's rules; seconds of game time). */
-#define PICK_MIN_S        10.0
-#define PICK_MAX_S        30.0
-#define COOLDOWN_S        60.0
-#define RETRY_S           2.0    /* no eligible guard: re-check soon */
+#define SNIPER_SMOKER_P   0.60f
+#define GREEN_SMOKER_P    0.50f
+#define FIRST_MIN_S       20.0
+#define FIRST_MAX_S       240.0
+#define DEFER_MIN_S       15.0    /* due but ineligible */
+#define DEFER_MAX_S       60.0
+#define NATURAL_MIN_S     150.0   /* after a finished break */
+#define NATURAL_MAX_S     390.0
+#define INTERRUPT_MIN_S   180.0   /* after an alert throw / cancel */
+#define INTERRUPT_MAX_S   420.0
+#define OVERDUE_MIN_S     15.0    /* toggle-on spread of overdue smokers */
+#define OVERDUE_MAX_S     90.0
+#define FORCE_DEFER_S     300.0   /* first force-unproven; second disables */
+#define CLASSIFY_WAIT_S   3.0     /* let ai/skeleton/models settle first */
+#define MAX_ACTIVE        2
+#define START_GAP_S       8.0
 #define STILL_DWELL_S     3.0    /* state 0 + stationary before eligible */
 #define STILL_DRIFT_M     0.05
 #define MOVE_CANCEL_M     0.35   /* drift from break start = moving */
@@ -105,16 +152,32 @@
 #define MAX_SOLDIERS      64
 #define MAX_AI            64
 
+enum CigClass { CLS_UNCLASSIFIED, CLS_SNIPER, CLS_GREEN, CLS_REDHAT,
+                CLS_OTHER, CLS_UNKNOWN };
+enum CigPhase { PH_IDLE, PH_ACTIVE, PH_ALERT, PH_CANCEL };
+
 typedef struct Soldier {
     uint32_t node, ai;
     uint32_t type;
-    int32_t team, state;
+    int32_t team, state, skeleton, stand, aitype;
     double pos[3];          /* metres */
     double still_since;     /* game time state-0/stationary began, -1 no */
     double still_pos[3];
-    double last_seen;
-    double exclude_until;   /* per-soldier retry exclusion */
+    double first_seen, last_seen;
     int children_logged;
+    enum CigClass cls;
+    char model[9];          /* agreed ddd_dd_d name, "" if none/conflict */
+    int smoker, disabled;   /* disabled: two force-unproven attempts */
+    int force_failures;
+    unsigned rng;           /* private, seeded run_seed+node */
+    double next_at;         /* next break due, -1 never */
+    enum CigPhase phase;
+    double break_started, phase_started, phase_until;
+    double start_pos[3];
+    float damage0;
+    int state35_seen, body_writes;
+    int alert_pending;      /* set on AI tick, acted on soldier/player tick */
+    const char *alert_reason, *phase_reason;
 } Soldier;
 
 typedef struct AiNode {
@@ -123,23 +186,13 @@ typedef struct AiNode {
     int combat;             /* combat record non-null at last AI tick */
 } AiNode;
 
-enum SchedState { SCH_IDLE, SCH_ACTIVE, SCH_ALERT, SCH_CANCEL, SCH_COOLDOWN };
-
 static Soldier soldiers[MAX_SOLDIERS];
 static AiNode ais[MAX_AI];
-static enum SchedState sched;
 static uint32_t player_node;
-static uint32_t active_node, active_ai;
 static double game_time;            /* accumulated player-tick time */
 static double last_wall;
-static double next_pick_at, phase_until, break_started, phase_started;
-static double active_start_pos[3];
-static float active_damage0;
-static int active_state35_seen;
-static int active_body_writes;
-static int alert_pending;           /* set on AI tick, acted on soldier tick */
-static const char *alert_reason;
-static unsigned rng_state = 0x2545F491u;
+static double last_start_at = -1e9; /* START_GAP_S between any two starts */
+static unsigned run_seed;           /* fresh per mission: runs differ */
 static unsigned cen_player, cen_soldier, cen_ai;
 static double cen_last_log;
 static int sched_was_on;
@@ -151,12 +204,43 @@ static double now_wall(void)
     return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
 }
 
-static float frand(void)
+static const char *class_name(enum CigClass cls)
 {
-    rng_state ^= rng_state << 13;
-    rng_state ^= rng_state >> 17;
-    rng_state ^= rng_state << 5;
-    return (float)(rng_state & 0xFFFFFFu) / 16777216.0f;
+    switch (cls) {
+    case CLS_SNIPER: return "sniper";
+    case CLS_GREEN:  return "green";
+    case CLS_REDHAT: return "redhat";
+    case CLS_OTHER:  return "other";
+    case CLS_UNKNOWN: return "unknown";
+    default:         return "unclassified";
+    }
+}
+
+/* Private per-soldier RNG: seed is run_seed+node run through a
+ * finaliser mix (neighbouring node addresses must not give
+ * neighbouring schedules), then xorshift32. Stable within a run
+ * because the soldier slot and its stream persist; a new mission
+ * re-seeds run_seed from the wall clock. */
+static unsigned seed_for(uint32_t node)
+{
+    unsigned x = run_seed + node;
+    x ^= x >> 16; x *= 0x7FEB352Du;
+    x ^= x >> 15; x *= 0x846CA68Bu;
+    x ^= x >> 16;
+    return x ? x : 0x2545F491u;
+}
+
+static float soldier_rand(Soldier *s)
+{
+    s->rng ^= s->rng << 13;
+    s->rng ^= s->rng >> 17;
+    s->rng ^= s->rng << 5;
+    return (float)(s->rng & 0xFFFFFFu) / 16777216.0f;
+}
+
+static double rand_range(Soldier *s, double lo, double hi)
+{
+    return lo + (double)soldier_rand(s) * (hi - lo);
 }
 
 static int guest_ok(uint32_t a, uint32_t n)
@@ -225,6 +309,10 @@ static Soldier *soldier_for(uint32_t node, int create)
     memset(s, 0, sizeof(*s));
     s->node = node;
     s->still_since = -1.0;
+    s->first_seen = game_time;
+    s->aitype = -1;
+    s->next_at = -1.0;
+    s->rng = seed_for(node);
     return s;
 }
 
@@ -292,11 +380,165 @@ static void link_ai(Soldier *s)
     }
 }
 
+/* ---- classification ---------------------------------------------------- */
+
+/* Exact model name ddd_dd_d at a guest address, terminated by NUL or
+ * an extension dot. Anything else (random bytes, longer names) is
+ * not a model name and is ignored. */
+static int model_at(uint32_t addr, char out[9])
+{
+    if (!guest_ok(addr, 9u))
+        return 0;
+    char b[9];
+    for (int i = 0; i < 9; i++)
+        b[i] = (char)RD8(addr + (uint32_t)i);
+    for (int i = 0; i < 8; i++) {
+        if (i == 3 || i == 6) {
+            if (b[i] != '_') return 0;
+        } else if (b[i] < '0' || b[i] > '9') {
+            return 0;
+        }
+    }
+    if (b[8] != '\0' && b[8] != '.')
+        return 0;
+    memcpy(out, b, 8);
+    out[8] = '\0';
+    return 1;
+}
+
+/* Raw candidate string for the classify log: 16 bytes at ptr+0x14,
+ * printable only, so the log shows what each unproven source holds
+ * even when it is not a model name. */
+static void raw_name(uint32_t ptr, char out[17])
+{
+    int n = 0;
+    if (ptr && guest_ok(ptr + 0x14u, 16u))
+        for (int i = 0; i < 16; i++) {
+            unsigned ch = RD8(ptr + 0x14u + (uint32_t)i);
+            if (!ch)
+                break;
+            out[n++] = (ch >= 32u && ch <= 126u && ch != '\'')
+                           ? (char)ch : '.';
+        }
+    if (!n)
+        out[n++] = '-';
+    out[n] = '\0';
+}
+
+/* Fold one exact name into the agreed model. Identity is ddd_dd:
+ * the trailing _d may differ between descriptors of the same soldier
+ * (LOD), but a different ddd_dd from any source is a conflict and
+ * the soldier fails closed as unknown. */
+static void note_model(char model[9], int *conflict, const char *name)
+{
+    if (!model[0])
+        memcpy(model, name, 9);
+    else if (strncmp(model, name, 6) != 0)
+        *conflict = 1;
+}
+
+static int model_is(const char *model, const char *prefix)
+{
+    return model[0] && strncmp(model, prefix, 6) == 0;
+}
+
+/* Classify once per soldier, cached, with one decisive log line.
+ * Waits up to CLASSIFY_WAIT_S for the AI child / skeleton / models
+ * pointer to settle so an early tick cannot cache a false unknown.
+ * Precedence, fail closed (see header comment): conflicting names
+ * are unknown; AI type 2 is a sniper unless an explicit model name
+ * says otherwise (red hat included), which is unknown, never a
+ * smoker; otherwise the agreed model decides, and no name at all is
+ * unknown. The smoker roll and first break are set here, only for
+ * sniper/green soldiers that also pass the team/skeleton/type gates. */
+static void classify(Soldier *s)
+{
+    if (s->cls != CLS_UNCLASSIFIED)
+        return;
+    uint32_t models = RD32(s->node + HUMAN_MODELS);
+    if ((!s->ai || s->skeleton == 0 || !guest_ok(models, 4u)) &&
+        game_time - s->first_seen < CLASSIFY_WAIT_S)
+        return;
+    uint32_t entry = guest_ok(models, 4u) ? RD32(models) : 0;
+    uint32_t entry_c = entry && guest_ok(entry + 0xCu, 4u)
+                           ? RD32(entry + 0xCu) : 0;
+    const uint32_t cand[3] = { entry, entry_c, models };
+    char raw[3][17], model[9] = "", name[9];
+    int conflict = 0;
+    for (int i = 0; i < 3; i++) {
+        raw_name(cand[i], raw[i]);
+        if (cand[i] && model_at(cand[i] + 0x14u, name))
+            note_model(model, &conflict, name);
+    }
+    /* Bounded inline scan: the Model String16 may live in the node
+     * itself. Exact pattern only, and the byte before it must not be
+     * alphanumeric/underscore, so random digit runs do not count. */
+    char scan[192];
+    int scan_off = 0, scan_hits = 0;
+    scan[0] = '\0';
+    for (uint32_t off = 0; off + 9u <= HUMAN_SIZE; off++) {
+        unsigned prev = off ? RD8(s->node + off - 1u) : 0;
+        if ((prev >= '0' && prev <= '9') || (prev >= 'a' && prev <= 'z') ||
+            (prev >= 'A' && prev <= 'Z') || prev == '_')
+            continue;
+        if (!model_at(s->node + off, name))
+            continue;
+        note_model(model, &conflict, name);
+        if (scan_hits < 8 && scan_off < (int)sizeof(scan) - 24)
+            scan_off += snprintf(scan + scan_off,
+                                 sizeof(scan) - (size_t)scan_off,
+                                 "%s+%u:%s", scan_hits ? "," : "", off, name);
+        scan_hits++;
+        off += 7u;   /* do not re-scan inside a hit */
+    }
+    s->aitype = s->ai && guest_ok(s->ai, AI_SIZE)
+                    ? (int32_t)RD32(s->ai + AI_TYPE) : -1;
+    int sniper_model = model_is(model, "001_01") || model_is(model, "001_02");
+    if (conflict) {
+        s->cls = CLS_UNKNOWN;
+    } else if (s->aitype == AITYPE_SNIPER) {
+        s->cls = (!model[0] || sniper_model) ? CLS_SNIPER : CLS_UNKNOWN;
+    } else if (sniper_model) {
+        s->cls = CLS_SNIPER;
+    } else if (model_is(model, "003_01") || model_is(model, "003_02")) {
+        s->cls = CLS_GREEN;
+    } else if (model_is(model, "019_01") || model_is(model, "022_01")) {
+        s->cls = CLS_REDHAT;
+    } else {
+        s->cls = model[0] ? CLS_OTHER : CLS_UNKNOWN;
+    }
+    if (!conflict)
+        memcpy(s->model, model, sizeof(s->model));
+    uint32_t want = soldier_type();
+    int gates = s->team == 1 && s->skeleton == 1 &&
+                (want == 0xFFFFu || s->type == want);
+    if (gates && (s->cls == CLS_SNIPER || s->cls == CLS_GREEN)) {
+        s->smoker = soldier_rand(s) < (s->cls == CLS_SNIPER
+                                           ? SNIPER_SMOKER_P
+                                           : GREEN_SMOKER_P);
+        if (s->smoker)
+            s->next_at = game_time + rand_range(s, FIRST_MIN_S, FIRST_MAX_S);
+    }
+    rt_log("cigsched: classify node=%08x team=%d skel=%d stand=%d "
+           "aitype=%d ai=%08x type=%u models=%08x entry=%08x entryC=%08x "
+           "name_entry='%s' name_entryC='%s' name_models='%s' "
+           "scan=[%s] scan_hits=%d model=%s conflict=%d class=%s "
+           "gates=%d smoker=%d first_in=%.1fs",
+           s->node, s->team, s->skeleton, s->stand, s->aitype, s->ai,
+           s->type, models, entry, entry_c, raw[0], raw[1], raw[2],
+           scan, scan_hits,
+           conflict ? "conflict" : model[0] ? model : "-",
+           conflict, class_name(s->cls), gates, s->smoker,
+           s->smoker ? s->next_at - game_time : -1.0);
+}
+
 static int eligible(const Soldier *s)
 {
-    if (!s->node || game_time - s->last_seen > 1.0)
+    if (!s->node || !s->smoker || s->disabled || s->phase != PH_IDLE)
         return 0;
-    if (game_time < s->exclude_until)
+    if (s->team != 1 || s->skeleton != 1)
+        return 0;   /* hard gates, rechecked live */
+    if (game_time - s->last_seen > 1.0)
         return 0;
     if (soldier_type() != 0xFFFFu && s->type != soldier_type())
         return 0;
@@ -319,6 +561,12 @@ static int eligible(const Soldier *s)
     return 1;
 }
 
+static int due(const Soldier *s)
+{
+    return s->node && s->smoker && !s->disabled && s->phase == PH_IDLE &&
+           s->next_at >= 0.0 && game_time >= s->next_at;
+}
+
 static void write_clip(Ctx *c, uint32_t sp, uint32_t node, uint32_t ai,
                        float clip)
 {
@@ -336,166 +584,196 @@ static void write_clip(Ctx *c, uint32_t sp, uint32_t node, uint32_t ai,
     }
 }
 
-static void enter_cooldown(const char *why)
-{
-    sched = SCH_COOLDOWN;
-    phase_until = game_time + COOLDOWN_S;
-    rt_log("cigsched: cooldown %.0fs (%s) node=%08x", COOLDOWN_S, why,
-           active_node);
-    active_node = 0;
-    active_ai = 0;
-    alert_pending = 0;
-}
-
 static void start_break(Ctx *c, uint32_t sp, Soldier *s)
 {
-    active_node = s->node;
-    active_ai = s->ai;
-    break_started = game_time;
-    active_state35_seen = 0;
-    active_body_writes = 0;
-    alert_pending = 0;
-    active_damage0 = (float)RDF32(s->node + HUMAN_DAMAGE);
-    memcpy(active_start_pos, s->pos, sizeof(active_start_pos));
-    sched = SCH_ACTIVE;
-    write_clip(c, sp, active_node, active_ai, CIG_CLIP_ID);
-    cigprop_scheduler_start(active_node);
-    rt_log("cigsched: start node=%08x ai=%08x type=%u:%s team=%d "
-           "state=%d slot23=%.1f clip=%.0f len=%.1fs",
-           active_node, active_ai, s->type, type_name(s->type), s->team,
+    s->break_started = game_time;
+    s->state35_seen = 0;
+    s->body_writes = 0;
+    s->alert_pending = 0;
+    s->phase_reason = NULL;
+    s->damage0 = (float)RDF32(s->node + HUMAN_DAMAGE);
+    memcpy(s->start_pos, s->pos, sizeof(s->start_pos));
+    s->phase = PH_ACTIVE;
+    last_start_at = game_time;
+    write_clip(c, sp, s->node, s->ai, CIG_CLIP_ID);
+    cigprop_scheduler_start(s->node);
+    rt_log("cigsched: start node=%08x class=%s model=%s ai=%08x "
+           "type=%u:%s team=%d skel=%d state=%d slot23=%.1f clip=%.0f "
+           "len=%.1fs",
+           s->node, class_name(s->cls), s->model[0] ? s->model : "-",
+           s->ai, s->type, type_name(s->type), s->team, s->skeleton,
            s->state, (double)RDF32(s->node + HUMAN_SLOT23),
            (double)CIG_CLIP_ID, (double)CIG_CLIP_SECONDS);
 }
 
-static void interrupt_break(const char *why)
+static void interrupt_break(Soldier *s, const char *why)
 {
-    sched = SCH_ALERT;
-    phase_started = game_time;
-    phase_until = game_time + (double)CIG_ALERT_CLIP_SECONDS;
-    cigprop_scheduler_alert(active_node);
-    rt_log("cigsched: interrupt node=%08x reason=%s after=%.1fs "
-           "throw clip=%.0f", active_node, why,
-           game_time - break_started, (double)CIG_ALERT_CLIP_ID);
+    s->phase = PH_ALERT;
+    s->phase_reason = why;
+    s->phase_started = game_time;
+    s->phase_until = game_time + (double)CIG_ALERT_CLIP_SECONDS;
+    s->alert_pending = 0;
+    cigprop_scheduler_alert(s->node);
+    rt_log("cigsched: interrupt node=%08x class=%s reason=%s "
+           "after=%.1fs throw clip=%.0f", s->node, class_name(s->cls),
+           why, game_time - s->break_started, (double)CIG_ALERT_CLIP_ID);
 }
 
-static void cancel_break(const char *why)
+static void cancel_break(Soldier *s, const char *why)
 {
-    sched = SCH_CANCEL;
-    phase_until = game_time + CANCEL_WRITE_S;
-    cigprop_scheduler_alert(active_node);   /* prop throws away too */
-    rt_log("cigsched: cancel node=%08x reason=%s after=%.1fs",
-           active_node, why, game_time - break_started);
+    s->phase = PH_CANCEL;
+    s->phase_reason = why;
+    s->phase_started = game_time;
+    s->phase_until = game_time + CANCEL_WRITE_S;
+    s->alert_pending = 0;
+    cigprop_scheduler_alert(s->node);   /* prop throws away too */
+    rt_log("cigsched: cancel node=%08x class=%s reason=%s after=%.1fs",
+           s->node, class_name(s->cls), why,
+           game_time - s->break_started);
 }
 
-/* Pick / phase transitions, run on the player tick (the scheduler
- * clock). Force writes also happen here so a write lands even if the
- * soldier tick runs before the AI frame post. */
+/* A break is over: back to idle with this soldier's own next time. */
+static void finish_break(Soldier *s, const char *why, double lo, double hi)
+{
+    s->phase = PH_IDLE;
+    s->alert_pending = 0;
+    s->next_at = game_time + rand_range(s, lo, hi);
+    rt_log("cigsched: end node=%08x class=%s reason=%s next_in=%.1fs",
+           s->node, class_name(s->cls), why, s->next_at - game_time);
+}
+
+/* Per-soldier phase transitions and due starts, run on the player
+ * tick (the scheduler clock). Force writes also happen here so a
+ * write lands even if the soldier tick runs before the AI frame post. */
 static void sched_tick(Ctx *c, uint32_t sp)
 {
     if (!sched_enabled()) {
-        if (sched_was_on && (sched == SCH_ACTIVE || sched == SCH_ALERT)) {
-            write_clip(c, sp, active_node, active_ai, -1.0f);
-            cigprop_scheduler_alert(active_node);
-            rt_log("cigsched: cancel node=%08x reason=cig_sched off",
-                   active_node);
-        }
-        sched = SCH_IDLE;
-        active_node = 0;
-        active_ai = 0;
+        if (sched_was_on)
+            for (int i = 0; i < MAX_SOLDIERS; i++) {
+                Soldier *s = &soldiers[i];
+                if (!s->node || s->phase == PH_IDLE)
+                    continue;
+                write_clip(c, sp, s->node, s->ai, -1.0f);
+                cigprop_scheduler_alert(s->node);
+                finish_break(s, "cig_sched off",
+                             INTERRUPT_MIN_S, INTERRUPT_MAX_S);
+            }
         sched_was_on = 0;
         return;
     }
     if (!sched_was_on) {
         sched_was_on = 1;
-        sched = SCH_IDLE;
-        next_pick_at = game_time + PICK_MIN_S +
-                       frand() * (float)(PICK_MAX_S - PICK_MIN_S);
-        rt_log("cigsched: on (cig_sched=1) first pick in %.1fs "
-               "soldiers=%u ai=%u", next_pick_at - game_time,
-               cen_soldier, cen_ai);
-    }
-
-    switch (sched) {
-    case SCH_IDLE:
-        if (game_time >= next_pick_at) {
-            Soldier *cand[MAX_SOLDIERS];
-            int n = 0;
-            for (int i = 0; i < MAX_SOLDIERS; i++)
-                if (eligible(&soldiers[i]))
-                    cand[n++] = &soldiers[i];
-            if (n == 0) {
-                next_pick_at = game_time + RETRY_S;
-                rt_log("cigsched: pick retry eligible=0 soldiers=%u "
-                       "ai=%u next=%.0fs", cen_soldier, cen_ai, RETRY_S);
-            } else {
-                Soldier *s = cand[(unsigned)(frand() * (float)n) % (unsigned)n];
-                rt_log("cigsched: pick node=%08x eligible=%d", s->node, n);
-                start_break(c, sp, s);
+        int spread = 0;
+        for (int i = 0; i < MAX_SOLDIERS; i++) {
+            Soldier *s = &soldiers[i];
+            if (due(s)) {
+                s->next_at = game_time +
+                             rand_range(s, OVERDUE_MIN_S, OVERDUE_MAX_S);
+                spread++;
             }
         }
-        break;
-    case SCH_ACTIVE:
-        write_clip(c, sp, active_node, active_ai, CIG_CLIP_ID);
-        if (alert_pending)
-            interrupt_break(alert_reason ? alert_reason : "alert");
-        else if (game_time - break_started >= (double)CIG_CLIP_SECONDS) {
-            rt_log("cigsched: end node=%08x natural len=%.1fs",
-                   active_node, (double)CIG_CLIP_SECONDS);
-            enter_cooldown("break finished");
-        } else if (!active_state35_seen &&
-                   game_time - break_started >= FORCE_PROVE_S) {
-            Soldier *s = soldier_for(active_node, 0);
-            rt_log("cigsched: force-unproven node=%08x state=%d "
-                   "slot23=%.1f after=%.1fs (slot23 offset/timing or "
-                   "clip missing; aborting pick)",
-                   active_node, s ? s->state : -1,
-                   guest_ok(active_node, HUMAN_SIZE)
-                       ? (double)RDF32(active_node + HUMAN_SLOT23) : -1.0,
-                   game_time - break_started);
-            if (s)
-                s->exclude_until = game_time + COOLDOWN_S;
-            cigprop_scheduler_alert(active_node);
-            /* v3: abort takes the same 60 s cooldown. v2 re-armed a
-             * 10-30 s pick here, so Ray's log showed a fresh attach
-             * every ~15-18 s, each dying at the 2 s prove window. */
-            enter_cooldown("force-unproven abort");
+        rt_log("cigsched: on (cig_sched=1) overdue_spread=%d "
+               "soldiers=%u ai=%u", spread, cen_soldier, cen_ai);
+    }
+
+    for (int i = 0; i < MAX_SOLDIERS; i++) {
+        Soldier *s = &soldiers[i];
+        if (!s->node || s->phase == PH_IDLE)
+            continue;
+        if (s->phase == PH_ACTIVE) {
+            write_clip(c, sp, s->node, s->ai, CIG_CLIP_ID);
+            if (s->alert_pending) {
+                interrupt_break(s, s->alert_reason ? s->alert_reason
+                                                    : "alert");
+            } else if (game_time - s->break_started >=
+                       (double)CIG_CLIP_SECONDS) {
+                finish_break(s, "natural", NATURAL_MIN_S, NATURAL_MAX_S);
+            } else if (!s->state35_seen &&
+                       game_time - s->break_started >= FORCE_PROVE_S) {
+                s->force_failures++;
+                s->phase = PH_IDLE;
+                s->alert_pending = 0;
+                s->disabled = s->force_failures >= 2;
+                s->next_at = s->disabled ? -1.0
+                                         : game_time + FORCE_DEFER_S;
+                cigprop_scheduler_alert(s->node);
+                rt_log("cigsched: force-unproven node=%08x class=%s "
+                       "state=%d slot23=%.1f after=%.1fs failures=%d "
+                       "disabled=%d next_in=%.1fs (slot23 offset/timing "
+                       "or clip missing; aborting this soldier)",
+                       s->node, class_name(s->cls), s->state,
+                       guest_ok(s->node, HUMAN_SIZE)
+                           ? (double)RDF32(s->node + HUMAN_SLOT23) : -1.0,
+                       game_time - s->break_started, s->force_failures,
+                       s->disabled,
+                       s->disabled ? -1.0 : s->next_at - game_time);
+            }
+        } else if (game_time >= s->phase_until) {
+            finish_break(s, s->phase_reason ? s->phase_reason : "done",
+                         INTERRUPT_MIN_S, INTERRUPT_MAX_S);
+        } else {
+            write_clip(c, sp, s->node, s->ai,
+                       s->phase == PH_ALERT ? CIG_ALERT_CLIP_ID : -1.0f);
         }
-        break;
-    case SCH_ALERT:
-        write_clip(c, sp, active_node, active_ai, CIG_ALERT_CLIP_ID);
-        if (game_time >= phase_until)
-            enter_cooldown("alert throw done");
-        break;
-    case SCH_CANCEL:
-        write_clip(c, sp, active_node, active_ai, -1.0f);
-        if (game_time >= phase_until)
-            enter_cooldown("cancelled");
-        break;
-    case SCH_COOLDOWN:
-        if (game_time >= phase_until) {
-            sched = SCH_IDLE;
-            next_pick_at = game_time + PICK_MIN_S +
-                           frand() * (float)(PICK_MAX_S - PICK_MIN_S);
-            rt_log("cigsched: cooldown done next pick in %.1fs",
-                   next_pick_at - game_time);
+    }
+
+    /* Due smokers: ineligible ones defer on their own stream (that
+     * defer is the throttle on the log line); the earliest-due
+     * eligible one starts if a slot and the start gap allow. An
+     * eligible soldier blocked only by the cap/gap stays due. */
+    Soldier *pick = NULL;
+    int busy = 0;
+    for (int i = 0; i < MAX_SOLDIERS; i++) {
+        Soldier *s = &soldiers[i];
+        if (!s->node)
+            continue;
+        if (s->phase != PH_IDLE) {
+            busy++;
+            continue;
         }
-        break;
+        if (!due(s))
+            continue;
+        if (!eligible(s)) {
+            s->next_at = game_time + rand_range(s, DEFER_MIN_S, DEFER_MAX_S);
+            rt_log("cigsched: defer node=%08x class=%s ineligible "
+                   "next_in=%.1fs", s->node, class_name(s->cls),
+                   s->next_at - game_time);
+        } else if (!pick || s->next_at < pick->next_at) {
+            pick = s;
+        }
+    }
+    if (pick && busy < MAX_ACTIVE &&
+        game_time - last_start_at >= START_GAP_S) {
+        rt_log("cigsched: pick node=%08x class=%s busy=%d",
+               pick->node, class_name(pick->cls), busy);
+        start_break(c, sp, pick);
     }
 
     if (game_time - cen_last_log >= 10.0) {
         cen_last_log = game_time;
-        int n_elig = 0, n_soldiers = 0, n_ai = 0;
+        int n[6] = { 0 }, n_soldiers = 0, n_recent = 0, n_ai = 0;
+        int n_smokers = 0, n_elig = 0, n_due = 0, n_active = 0;
         for (int i = 0; i < MAX_SOLDIERS; i++) {
-            n_soldiers += soldiers[i].node != 0 &&
-                          game_time - soldiers[i].last_seen < 2.0;
-            n_elig += eligible(&soldiers[i]);
+            Soldier *s = &soldiers[i];
+            if (!s->node)
+                continue;
+            n_soldiers++;
+            n_recent += game_time - s->last_seen < 2.0;
+            n[s->cls]++;
+            n_smokers += s->smoker && !s->disabled;
+            n_elig += eligible(s);
+            n_due += due(s);
+            n_active += s->phase == PH_ACTIVE;
         }
         for (int i = 0; i < MAX_AI; i++)
             n_ai += ais[i].node != 0 && game_time - ais[i].last_seen < 2.0;
         rt_log("cigsched: census player_ticks=%u soldier_nodes=%d "
-               "ai_nodes=%d eligible=%d state=%d next_in=%.1fs",
-               cen_player, n_soldiers, n_ai, n_elig, (int)sched,
-               sched == SCH_IDLE ? next_pick_at - game_time : 0.0);
+               "recent=%d ai_nodes=%d sniper=%d green=%d redhat=%d "
+               "other=%d unknown=%d unclassified=%d smokers=%d "
+               "eligible=%d due=%d active=%d",
+               cen_player, n_soldiers, n_recent, n_ai, n[CLS_SNIPER],
+               n[CLS_GREEN], n[CLS_REDHAT], n[CLS_OTHER], n[CLS_UNKNOWN],
+               n[CLS_UNCLASSIFIED], n_smokers, n_elig, n_due, n_active);
     }
 }
 
@@ -504,14 +782,11 @@ static void reset_mission(uint32_t node)
     memset(soldiers, 0, sizeof(soldiers));
     memset(ais, 0, sizeof(ais));
     player_node = node;
-    active_node = 0;
-    active_ai = 0;
-    alert_pending = 0;
-    sched = SCH_IDLE;
+    last_start_at = -1e9;
     sched_was_on = 0;   /* sched_tick re-arms + logs */
     cen_player = cen_soldier = cen_ai = 0;
     cen_last_log = game_time;
-    rng_state ^= (unsigned)(now_wall() * 1e6) ^ node;
+    run_seed = (unsigned)(now_wall() * 1e6) ^ (node * 2654435761u);
     rt_log("cigsched: mission reset player=%08x cig_sched=%d",
            node, sched_enabled());
 }
@@ -534,8 +809,8 @@ void igi_cigarette_probe(Ctx *c, uint32_t func, uint32_t sp)
          * 0x45D080 is the Human's own update AFTER the AI child: body
          * machine 0x4EC1E0, then turn/move. Writing slot 23 at its
          * entry is after the post, before the machine reads it. The
-         * argument identity is not assumed: the active guard's slot
-         * is written on every body call, which includes his own;
+         * argument identity is not assumed: every live break's slot
+         * is written on every body call, which includes its own;
          * extra writes are the same value the AI post would wipe.
          * 0x45CCF0 (soldier signal handler) is hooked too: it packs
          * the frame into the machine flag word (slot 23 nonzero ->
@@ -551,30 +826,34 @@ void igi_cigarette_probe(Ctx *c, uint32_t func, uint32_t sp)
          * State +764 and frame +432 are directly cited in old-port
          * RE (HumanBodyMachine/HumanBodyInput), and census eligible
          * counts varied, so neither offset is the suspect. */
-        if (!sched_enabled() || !active_node ||
-            !guest_ok(active_node, HUMAN_SIZE))
+        if (!sched_enabled())
             return;
         /* State 35 ignores a new request id (entry already consumed
          * it); -1 is the cancel that ends it, so alert writes -1
-         * for 0.1 s first, then 97 from stand. */
-        float clip = sched == SCH_ACTIVE ? CIG_CLIP_ID :
-                     sched == SCH_ALERT ? (game_time - phase_started < 0.1
-                                               ? -1.0f : CIG_ALERT_CLIP_ID) :
-                     sched == SCH_CANCEL ? -1.0f : 0.0f;
-        if (clip == 0.0f)
-            return;
-        if (active_body_writes < 6) {
-            rt_log("cigsched: body-write fn=%08x node=%08x clip=%.0f "
-                   "slot23_before=%.1f state=%d req3340=%.1f arg=%08x n=%d",
-                   func,
-                   active_node, (double)clip,
-                   (double)RDF32(active_node + HUMAN_SLOT23),
-                   (int32_t)RD32(active_node + HUMAN_STATE),
-                   (double)RDF32(active_node + 3340u), node,
-                   active_body_writes);
+         * for 0.1 s first, then 97 from stand. Every soldier with a
+         * live break gets his own clip: up to MAX_ACTIVE at once. */
+        for (int i = 0; i < MAX_SOLDIERS; i++) {
+            Soldier *s = &soldiers[i];
+            if (!s->node || s->phase == PH_IDLE ||
+                !guest_ok(s->node, HUMAN_SIZE))
+                continue;
+            float clip = s->phase == PH_ACTIVE ? CIG_CLIP_ID :
+                         s->phase == PH_ALERT
+                             ? (game_time - s->phase_started < 0.1
+                                    ? -1.0f : CIG_ALERT_CLIP_ID)
+                             : -1.0f;
+            if (s->body_writes < 6)
+                rt_log("cigsched: body-write fn=%08x node=%08x class=%s "
+                       "clip=%.0f slot23_before=%.1f state=%d "
+                       "req3340=%.1f arg=%08x n=%d",
+                       func, s->node, class_name(s->cls), (double)clip,
+                       (double)RDF32(s->node + HUMAN_SLOT23),
+                       (int32_t)RD32(s->node + HUMAN_STATE),
+                       (double)RDF32(s->node + 3340u), node,
+                       s->body_writes);
+            s->body_writes++;
+            WRF32(s->node + HUMAN_SLOT23, (double)clip);
         }
-        active_body_writes++;
-        WRF32(active_node + HUMAN_SLOT23, (double)clip);
         return;
     }
 
@@ -605,11 +884,13 @@ void igi_cigarette_probe(Ctx *c, uint32_t func, uint32_t sp)
             cen_ai++;
         a->last_seen = game_time;
         int combat = RD32(node + AI_COMBAT_RECORD) != 0u;
-        if (combat && !a->combat && sched == SCH_ACTIVE &&
-            node == active_ai) {
-            alert_pending = 1;
-            alert_reason = "saw Jones (combat record)";
-        }
+        if (combat && !a->combat)
+            for (int i = 0; i < MAX_SOLDIERS; i++)
+                if (soldiers[i].node && soldiers[i].ai == node &&
+                    soldiers[i].phase == PH_ACTIVE) {
+                    soldiers[i].alert_pending = 1;
+                    soldiers[i].alert_reason = "saw Jones (combat record)";
+                }
         a->combat = combat;
         return;
     }
@@ -625,11 +906,14 @@ void igi_cigarette_probe(Ctx *c, uint32_t func, uint32_t sp)
     s->type = RD16(node + HUMAN_TYPE);
     s->team = (int32_t)RD32(node + HUMAN_TEAM);
     s->state = (int32_t)RD32(node + HUMAN_STATE);
+    s->skeleton = (int32_t)RD32(node + HUMAN_SKELETON);
+    s->stand = (int32_t)RD32(node + HUMAN_STAND);
     for (int i = 0; i < 3; i++)
         s->pos[i] = RDF64(node + HUMAN_POS + 8u * (uint32_t)i) /
                     UNITS_PER_METRE;
     if (!s->ai)
         link_ai(s);
+    classify(s);
 
     /* Stationary/idle dwell tracking. */
     if (s->state == STATE_STAND && soldier_alive(node)) {
@@ -642,35 +926,36 @@ void igi_cigarette_probe(Ctx *c, uint32_t func, uint32_t sp)
         s->still_since = -1.0;
     }
 
-    if (node != active_node || !sched_enabled())
+    if (s->phase == PH_IDLE || !sched_enabled())
         return;
 
-    /* The smoker: force the clip and watch for interrupt/cancel. */
-    if (sched == SCH_ACTIVE) {
-        write_clip(c, sp, node, active_ai, CIG_CLIP_ID);
-        if (s->state == STATE_PLAY_ANIM && !active_state35_seen) {
-            active_state35_seen = 1;
-            rt_log("cigsched: start confirmed node=%08x state=35 "
-                   "after=%.2fs", node, game_time - break_started);
+    /* This smoker: force the clip and watch for interrupt/cancel. */
+    if (s->phase == PH_ACTIVE) {
+        write_clip(c, sp, node, s->ai, CIG_CLIP_ID);
+        if (s->state == STATE_PLAY_ANIM && !s->state35_seen) {
+            s->state35_seen = 1;
+            rt_log("cigsched: start confirmed node=%08x class=%s "
+                   "state=35 after=%.2fs", node, class_name(s->cls),
+                   game_time - s->break_started);
         }
         if (!soldier_alive(node)) {
-            cancel_break("death");
+            cancel_break(s, "death");
         } else if ((float)RDF32(node + HUMAN_DAMAGE) >
-                   active_damage0 + 0.001f) {
-            interrupt_break("damaged");
-        } else if (alert_pending) {
-            interrupt_break(alert_reason ? alert_reason : "alert");
-        } else if (dist_m(s->pos, active_start_pos) > MOVE_CANCEL_M) {
-            cancel_break("moved");
-        } else if (active_state35_seen && s->state != STATE_PLAY_ANIM &&
-                   game_time - break_started <
+                   s->damage0 + 0.001f) {
+            interrupt_break(s, "damaged");
+        } else if (s->alert_pending) {
+            interrupt_break(s, s->alert_reason ? s->alert_reason : "alert");
+        } else if (dist_m(s->pos, s->start_pos) > MOVE_CANCEL_M) {
+            cancel_break(s, "moved");
+        } else if (s->state35_seen && s->state != STATE_PLAY_ANIM &&
+                   game_time - s->break_started <
                        (double)CIG_CLIP_SECONDS - 1.0) {
             /* Body left play-animation early: combat/movement owns it. */
-            interrupt_break("state left 35");
+            interrupt_break(s, "state left 35");
         }
-    } else if (sched == SCH_ALERT) {
-        write_clip(c, sp, node, active_ai, CIG_ALERT_CLIP_ID);
-    } else if (sched == SCH_CANCEL) {
-        write_clip(c, sp, node, active_ai, -1.0f);
+    } else if (s->phase == PH_ALERT) {
+        write_clip(c, sp, node, s->ai, CIG_ALERT_CLIP_ID);
+    } else if (s->phase == PH_CANCEL) {
+        write_clip(c, sp, node, s->ai, -1.0f);
     }
 }

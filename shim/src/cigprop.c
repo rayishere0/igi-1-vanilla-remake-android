@@ -523,8 +523,11 @@ void cigprop_skin_capture(uint32_t obj, uint32_t skel)
     if (player_skel && t.seen - player_skel_seen > 2.0)
         player_skel = 0;   /* stale: skeleton address may be reused */
     /* Late claim: scheduler attached FK before this guard was drawn;
-     * bind the first world-valid track at the node position. */
-    if (t.world_valid)
+     * bind the first world-valid track at the node position. A
+     * skeleton another prop already claimed is never taken: with up
+     * to two simultaneous breaks, the second guard must not steal
+     * the first guard's hand. */
+    if (t.world_valid && !prop_for_skel(skel))
         for (int i = 0; i < MAX_PROPS; i++)
             if (props[i].active && !props[i].skel && !props[i].thrown &&
                 props[i].node) {
@@ -652,8 +655,8 @@ static void attach_for_node(uint32_t node, const char *how)
     double t = now_s();
     for (int i = 0; i < MAX_TRACKS; i++) {
         if (!tracks[i].skel || !tracks[i].world_valid ||
-            t - tracks[i].seen > 1.0)
-            continue;
+            t - tracks[i].seen > 1.0 || prop_for_skel(tracks[i].skel))
+            continue;   /* claimed by another break: nearest FREE track */
         float d[3] = { tracks[i].root[0] - (float)np[0],
                        tracks[i].root[1] - (float)np[1],
                        tracks[i].root[2] - (float)np[2] };
